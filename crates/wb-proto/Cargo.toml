@@ -1,0 +1,16 @@
+[package]
+name = "wb-proto"
+version = "0.1.0"
+edition.workspace = true
+description = "The whitebox wire protocol (v1): typed, versioned messages for camera ↔ hub ↔ viewer and the WebRTC control channel. TypeScript bindings generated with --features ts."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ts-rs = { version = "12", optional = true }
+
+[features]
+ts = ["dep:ts-rs"]
+
+[lints]
+workspace = true

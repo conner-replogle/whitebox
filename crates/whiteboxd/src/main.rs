@@ -1,8 +1,10 @@
 //! whiteboxd: the whitebox camera daemon for the Wyze Cam Pan v3.
 //!
-//! Live 1080p H.264 + Opus to browsers over P2P WebRTC (str0m), with
-//! signaling through the cloud hub and PTZ / night-vision control on a data
-//! channel. Configuration via environment (see `Config::from_env`).
+//! Live 1080p H.264 + Opus to browsers over P2P WebRTC (str0m), signaling
+//! through the cloud hub (wb-proto `whitebox.v1`), continuous recording with
+//! motion bookmarks, per-viewer playback over a second track pair, talk-back
+//! to the speaker, and PTZ / night-vision control on a data channel.
+//! Configuration: environment (normally `/etc/whitebox/env`), see `Settings`.
 #![forbid(unsafe_code)]
 
 mod media;
@@ -10,51 +12,82 @@ mod peer;
 mod signaling;
 mod stun;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use media::{NightMode, Options};
-use wb_device_t31::{AudioSettings, Config, PanV3, VideoSettings};
+use media::Options;
+use wb_device_t31::{AudioSettings, Config, MotionSettings, PanV3, VideoSettings};
+use wb_media::{Recorder, RecorderConfig};
+use wb_proto::NightMode;
 
 struct Settings {
     server: String,
     token: String,
     fps: u32,
     bitrate_kbps: u32,
+    motion: bool,
+    talkback: bool,
+    rec: Option<RecorderConfig>,
     options: Options,
 }
 
 impl Settings {
     fn from_env() -> Result<Self, String> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let num = |k: &str, d: u32| env(k).and_then(|v| v.parse().ok()).unwrap_or(d);
-        let server = env("WB_SERVER")
-            .ok_or("WB_SERVER not set (e.g. https://whitebox-cloud.<acct>.workers.dev)")?;
+        let num = |k: &str, d: u64| env(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let on = |k: &str, d: bool| env(k).map_or(d, |v| !matches!(v.as_str(), "0" | "false" | "off"));
+        let server = env("WB_SERVER").ok_or("WB_SERVER not set (e.g. https://whitebox-cloud.<acct>.workers.dev)")?;
         let token_file = env("WB_TOKEN_FILE").unwrap_or_else(|| "/etc/whitebox/token".into());
         let token = match env("WB_TOKEN") {
             Some(t) => t,
-            None => std::fs::read_to_string(&token_file)
-                .map_err(|e| format!("{token_file}: {e}"))?
-                .trim()
-                .to_string(),
+            None => std::fs::read_to_string(&token_file).map_err(|e| format!("{token_file}: {e}"))?.trim().to_string(),
         };
         let night = match env("WB_NIGHT").as_deref() {
             Some("day") => NightMode::Day,
             Some("night") => NightMode::Night,
             _ => NightMode::Auto,
         };
+        let (fps, bitrate_kbps) = (num("WB_FPS", 30) as u32, num("WB_BITRATE", 2000) as u32);
+        // Recording: on when a store directory is given (an SD card mount, or tmpfs for testing).
+        let rec = env("WB_REC_DIR").map(|dir| RecorderConfig {
+            dir: PathBuf::from(dir),
+            segment: Duration::from_secs(num("WB_REC_SECS", 60)),
+            max_bytes: num("WB_REC_MB", 1024) << 20,
+            h265: false,
+            width: 1920,
+            height: 1080,
+        });
         Ok(Self {
             server,
             token,
-            fps: num("WB_FPS", 30),
-            bitrate_kbps: num("WB_BITRATE", 2000),
+            fps,
+            bitrate_kbps,
+            motion: on("WB_MOTION", true),
+            talkback: on("WB_TALKBACK", true),
             options: Options {
-                audio: env("WB_AUDIO").as_deref() != Some("0"),
+                audio: on("WB_AUDIO", true),
                 opus_complexity: num("WB_OPUS_COMPLEXITY", 3) as u8,
                 max_viewers: num("WB_MAX_VIEWERS", 3) as usize,
                 night,
                 stun_server: env("WB_STUN").unwrap_or_else(|| "stun.cloudflare.com:3478".into()),
+                rec_dir: rec.as_ref().map(|r| r.dir.clone()),
             },
+            rec,
         })
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        let mut c = vec!["webrtc", "ptz", "night"];
+        if self.rec.is_some() {
+            c.extend(["recording", "playback"]);
+        }
+        if self.motion {
+            c.push("motion");
+        }
+        if self.talkback {
+            c.push("talkback");
+        }
+        c.into_iter().map(String::from).collect()
     }
 }
 
@@ -81,17 +114,16 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = Config {
         video: Some(VideoSettings::h264_1080p(s.fps, s.bitrate_kbps)),
         mic: s.options.audio.then(AudioSettings::default),
+        speaker: s.talkback.then(AudioSettings::default),
+        motion: s.motion.then(MotionSettings::default),
         night_vision: true,
         ptz: true,
-        ..Default::default()
     };
     let cam = match PanV3::open(&cfg) {
         Ok(c) => c,
-        Err(wb_core::Error::Busy(what)) => {
-            // Most likely thingino's motors-daemon still owns /dev/motor.
-            log::warn!("{what} busy; running without PTZ");
+        Err(wb_core::Error::Busy(what)) if what.contains("motor") => {
+            log::warn!("{what}; running without PTZ");
             cfg.ptz = false;
-            std::thread::sleep(Duration::from_millis(100));
             PanV3::open(&cfg)?
         }
         Err(e) => return Err(e.into()),
@@ -99,11 +131,9 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
     lock.outlive_hardware()?;
     // After vendor init: libimp/libalog may install their own handlers.
     let stop = wb_os::stop_flag();
-    let sig = signaling::spawn(&s.server, s.token)?;
-    let result = media::run(cam, sig, s.options, stop);
-    let t = std::time::Instant::now();
-    // `cam` was moved into media::run and is dropped (torn down) on return.
-    log::info!("whiteboxd: teardown finished in {:?}", t.elapsed());
+    let recorder = s.rec.clone().map(Recorder::spawn).transpose()?;
+    let sig = signaling::spawn(&s.server, s.token.clone(), s.capabilities())?;
+    media::run(cam, sig, recorder, s.options, stop)?;
     drop(lock);
-    result.map_err(Into::into)
+    Ok(())
 }

@@ -8,6 +8,8 @@ description = "The camera daemon: live WebRTC (str0m, single poll loop) + cloud 
 wb-core = { path = "../wb-core" }
 wb-device-t31 = { path = "../wb-device-t31" }
 wb-os = { path = "../wb-os" }
+wb-proto = { path = "../wb-proto" }
+wb-media = { path = "../wb-media" }
 opus = { path = "../opus" }
 str0m = { version = "0.25", default-features = false, features = ["rust-crypto"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

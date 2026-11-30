@@ -25,20 +25,49 @@
     <header>
       <span class="title">Pan Cam</span>
       <span id="status" class="pill">connecting…</span>
+      <span id="mode" class="pill">live</span>
+      <span id="motion" class="pill motion" hidden>motion</span>
       <button id="logout" class="link">Sign out</button>
     </header>
+
     <div class="stage">
       <video id="video" autoplay playsinline muted></video>
       <div id="overlay" class="overlay"></div>
     </div>
+
     <div class="controls">
       <button id="reconnect">Reconnect</button>
       <button id="unmute">Unmute</button>
+      <button id="talk" title="Hold to talk through the camera">🎙 Hold to talk</button>
       <span class="sep"></span>
-      <button data-night="day">Day</button>
-      <button data-night="night">Night</button>
+      <div class="seg" role="group" aria-label="Night mode">
+        <button data-night="auto">Auto</button>
+        <button data-night="day">Day</button>
+        <button data-night="night">Night</button>
+      </div>
       <span id="stats" class="stats"></span>
     </div>
+
+    <div class="timeline-wrap">
+      <div class="timeline-head">
+        <span id="window">Last 24 hours</span>
+        <span id="cursor" class="stats"></span>
+        <button id="refresh" class="link">refresh</button>
+      </div>
+      <div id="timeline" class="timeline" title="Click to play from that moment"><div id="playhead" class="playhead" hidden></div></div>
+      <div id="playback-bar" class="controls" hidden>
+        <button id="pb-toggle">Pause</button>
+        <div class="seg" role="group" aria-label="Speed">
+          <button data-speed="1">1×</button>
+          <button data-speed="2">2×</button>
+          <button data-speed="4">4×</button>
+          <button data-speed="8">8×</button>
+        </div>
+        <button id="pb-live">Back to live</button>
+        <span id="pb-pos" class="stats"></span>
+      </div>
+    </div>
+
     <div class="ptz">
       <button data-ptz="0,150" aria-label="Tilt up">▲</button>
       <div>

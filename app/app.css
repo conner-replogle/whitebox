@@ -25,3 +25,17 @@ video { width:100%; height:100%; object-fit:contain; display:block; }
 .ptz { display:flex; flex-direction:column; align-items:center; gap:6px; padding:6px 0 18px; }
 .ptz div { display:flex; gap:6px; }
 .ptz button { width:52px; height:44px; font-size:18px; }
+.seg { display:inline-flex; }
+.seg button { border-radius:0; margin-left:-1px; }
+.seg button:first-child { border-radius:8px 0 0 8px; }
+.seg button:last-child { border-radius:0 8px 8px 0; }
+.seg button.on, button.on { border-color: var(--accent); color: var(--accent); }
+.pill.motion { background:#3b2a0d; color:#ffc46b; }
+#talk.active { background:#3b0d0d; border-color:#ff6b6b; color:#ffb3b3; }
+.timeline-wrap { padding: 4px 0 8px; }
+.timeline-head { display:flex; gap:10px; align-items:center; color:var(--muted); font-size:13px; padding-bottom:6px; }
+.timeline-head .link { margin-left:auto; }
+.timeline { position:relative; height:34px; background:#14181d; border:1px solid #2a2f37; border-radius:8px; overflow:hidden; cursor:pointer; }
+.timeline .span { position:absolute; top:6px; bottom:6px; background:#2e4f86; border-radius:3px; }
+.timeline .mark { position:absolute; top:0; bottom:0; width:3px; background:#ff6b6b; opacity:.85; }
+.timeline .playhead { position:absolute; top:0; bottom:0; width:2px; background:#fff; }

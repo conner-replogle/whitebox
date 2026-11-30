@@ -2,6 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "whitebox-cloud",
   "main": "src/index.ts",
+  "build": { "command": "npm run build:app" },
   "compatibility_date": "2026-11-01",
   "account_id": "c6f8f04408d88cfe47437164e1c4ace2",
   "assets": {
@@ -14,6 +15,7 @@
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "version_metadata": { "binding": "CF_VERSION" },
   "vars": {
     "CAMERA_ID": "pan"
   }

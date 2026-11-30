@@ -7,6 +7,8 @@ members = [
     "crates/opus",
     "crates/wb-core",
     "crates/wb-device-t31",
+    "crates/wb-proto",
+    "crates/wb-media",
     "crates/wb-tools",
     "crates/wb-os",
     "crates/whiteboxd",

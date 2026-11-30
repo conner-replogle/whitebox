@@ -5,10 +5,12 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p ../app",
+    "build:app": "esbuild ../app/src/main.ts --bundle --format=esm --target=es2022 --minify --sourcemap --outfile=../app/app.js"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.0",
     "wrangler": "^4.169.1"
   }
