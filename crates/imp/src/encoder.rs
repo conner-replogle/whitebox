@@ -366,7 +366,7 @@ impl Encoder {
             return Ok(None);
         }
         let mut raw = sys::IMPEncoderStream::default();
-        let r = unsafe { sys::IMP_Encoder_GetStream(self.chn, &mut raw, true) };
+        let r = unsafe { sys::IMP_Encoder_GetStream(self.chn, &mut raw, 1) };
         if r != 0 {
             return Err(crate::Error {
                 op: "IMP_Encoder_GetStream",
@@ -383,6 +383,18 @@ impl Encoder {
         // a frame whose packs do not fit its buffer is dropped (and released by
         // Drop) here, before anything can read past the mapping. Seen once on a
         // Pan v3: a ~1.9 GB "frame" that aborted the daemon on allocation.
+        // libimp writes C bools that are not 0/1 (see imp-sys/wrapper.h); they
+        // are plain bytes now. Note the first one seen, as evidence.
+        if stream.raw.isVI > 1 || stream.packs_raw().iter().any(|p| p.frameEnd > 1) {
+            static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            if !SEEN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                log::info!(
+                    "imp: libimp wrote non-0/1 C bools (isVI {}, frameEnd {:?}); read as bytes",
+                    stream.raw.isVI,
+                    stream.packs_raw().iter().map(|p| p.frameEnd).collect::<Vec<_>>()
+                );
+            }
+        }
         if let Err(why) = stream.validate() {
             log::warn!(
                 "imp: encoder chn {}: dropping malformed frame seq {} ({why}; {} packs, buffer {} bytes)",
@@ -566,7 +578,7 @@ impl<'a> Stream<'a> {
                 second,
                 timestamp_us: p.timestamp,
                 nal_type,
-                frame_end: p.frameEnd,
+                frame_end: p.frameEnd != 0,
             }
         })
     }
