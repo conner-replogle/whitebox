@@ -237,6 +237,9 @@ pub enum ControlMsg {
     },
     PlaybackEnded,
     Motion { active: bool },
+    /// Pushed to every viewer whenever the counts change: connected streams
+    /// watching live, and watching a recording. Includes the receiver.
+    Viewers { live: u8, playback: u8 },
 
     #[serde(other)]
     Unknown,
@@ -268,8 +271,12 @@ pub struct CameraState {
     pub recording: bool,
     #[serde(default)]
     pub talkback: bool,
+    /// Viewers with a connected stream (live or playback).
     #[serde(default)]
     pub viewers: u8,
+    /// Of `viewers`, how many are watching a recording rather than live.
+    #[serde(default)]
+    pub playback_viewers: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

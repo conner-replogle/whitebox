@@ -109,6 +109,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
     let mut fake_stall = false;
     let mut next_stall_check = Instant::now();
     let mut heartbeat: u64 = 0;
+    let mut sent_viewers = ViewerCounts::default();
 
     let mut motion = MotionEvents::new(MotionEventsConfig::default());
     let motion_warmup = started + Duration::from_secs(3);
@@ -141,7 +142,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                     }
                     PeerEvent::KeyframeRequest => want_idr = true,
                     PeerEvent::Control(data) => {
-                        let ctx = Ctx { rec_dir: opts.rec_dir.as_deref(), viewers: peers.len(), recording: rec.is_some() };
+                        let ctx = Ctx { rec_dir: opts.rec_dir.as_deref(), viewers: ViewerCounts::of(&peers), recording: rec.is_some() };
                         let replies = control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &ctx, &data, now);
                         for r in replies {
                             peers[i].send_control(&r);
@@ -361,6 +362,18 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         }
         stats.maybe_report(now, &peers, rec.as_ref());
 
+        // Tell every viewer when who-is-watching changes (join, leave, playback
+        // start/end). A viewer whose control channel opens later gets the counts
+        // from its first get_state.
+        let viewers = ViewerCounts::of(&peers);
+        if viewers != sent_viewers {
+            sent_viewers = viewers;
+            let msg = ControlFrame::new(ControlMsg::Viewers { live: viewers.live, playback: viewers.playback });
+            for p in peers.iter_mut() {
+                p.send_control(&msg);
+            }
+        }
+
         // 11. Stall watchdog: the encoder has been seen to go silent with no kernel
         //     error, and libimp teardown then hangs. Keep the recording, skip the
         //     vendor teardown and exit for the supervisor to restart us. Exiting from
@@ -425,8 +438,29 @@ fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peer
 
 struct Ctx<'a> {
     rec_dir: Option<&'a std::path::Path>,
-    viewers: usize,
+    viewers: ViewerCounts,
     recording: bool,
+}
+
+/// Connected viewer streams, by what they are watching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ViewerCounts {
+    live: u8,
+    playback: u8,
+}
+
+impl ViewerCounts {
+    fn of(peers: &[Peer]) -> Self {
+        let mut c = Self::default();
+        for p in peers.iter().filter(|p| p.connected) {
+            if p.playback.is_some() {
+                c.playback = c.playback.saturating_add(1);
+            } else {
+                c.live = c.live.saturating_add(1);
+            }
+        }
+        c
+    }
 }
 
 /// Handle one control frame from a viewer; returns the frames to send back.
@@ -489,7 +523,8 @@ fn control(
                 ptz,
                 recording: ctx.recording,
                 talkback: cam.speaker().is_some(),
-                viewers: ctx.viewers.min(255) as u8,
+                viewers: ctx.viewers.live.saturating_add(ctx.viewers.playback),
+                playback_viewers: ctx.viewers.playback,
             };
             vec![ControlFrame::reply_to(id, ControlMsg::State { state })]
         }

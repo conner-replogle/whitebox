@@ -34,6 +34,12 @@ export interface PlaybackState {
   paused: boolean;
 }
 
+/** Connected streams on the camera right now, including this one. */
+export interface ViewerCounts {
+  live: number;
+  playback: number;
+}
+
 export interface SessionState {
   status: StreamStatus;
   /** Human-readable detail for the current status (shown over the video). */
@@ -47,6 +53,8 @@ export interface SessionState {
   playback: PlaybackState | null;
   talking: boolean;
   stats: StreamStats | null;
+  /** Null until the camera has reported them (or while not connected). */
+  viewers: ViewerCounts | null;
 }
 
 export interface SessionOptions {
@@ -67,6 +75,7 @@ const INITIAL: SessionState = {
   playback: null,
   talking: false,
   stats: null,
+  viewers: null,
 };
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -242,7 +251,7 @@ export class CameraSession {
     this.pc = null;
     this.control = null;
     this.session = null;
-    this.set({ mode: "live", playback: null, stream: null, stats: null });
+    this.set({ mode: "live", playback: null, stream: null, stats: null, viewers: null });
   }
 
   private retry(ms: number) {
@@ -313,6 +322,9 @@ export class CameraSession {
       case "playback":
         this.patchPlayback({ positionMs: m.position_ms, speed: m.speed, paused: m.paused });
         break;
+      case "viewers":
+        this.set({ viewers: { live: m.live, playback: m.playback } });
+        break;
       case "playback_ended":
         this.opts.onNotice?.("info", "Reached the end of the recording.");
         this.setMode("live");
@@ -335,7 +347,10 @@ export class CameraSession {
 
   private async refreshState() {
     const r = await this.call({ type: "get_state" });
-    if (r?.type === "state") this.set({ camera: r.state });
+    if (r?.type === "state") {
+      const { viewers = 0, playback_viewers = 0 } = r.state;
+      this.set({ camera: r.state, viewers: { live: viewers - playback_viewers, playback: playback_viewers } });
+    }
   }
 
   private setMode(mode: ViewMode, playback: PlaybackState | null = null) {

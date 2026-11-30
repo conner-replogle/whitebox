@@ -6,4 +6,12 @@ export type CameraState = {
 /**
  * Firmware/app version, e.g. `whiteboxd 0.1.0`.
  */
-version: string, night?: NightMode | null, ptz?: PtzState | null, recording: boolean, talkback: boolean, viewers: number, };
+version: string, night?: NightMode | null, ptz?: PtzState | null, recording: boolean, talkback: boolean, 
+/**
+ * Viewers with a connected stream (live or playback).
+ */
+viewers: number, 
+/**
+ * Of `viewers`, how many are watching a recording rather than live.
+ */
+playback_viewers: number, };

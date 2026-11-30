@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { StatusBadge } from "@/components/status-badge";
+import { ViewerCount } from "@/components/viewer-count";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isUnauthorized, queryKeys, useIceServers } from "@/lib/api";
@@ -53,6 +54,7 @@ export function CameraPage({ cameraId }: { cameraId: string }) {
 
 function CameraView({ name }: { name: string }) {
   const status = useSessionState((s) => s.status);
+  const viewers = useSessionState((s) => s.viewers);
 
   return (
     <AppShell>
@@ -61,6 +63,7 @@ function CameraView({ name }: { name: string }) {
           <>
             <h1 className="font-heading text-xl font-semibold tracking-tight">{name}</h1>
             <StatusBadge status={status} />
+            {status === "live" && viewers && <ViewerCount viewers={viewers} />}
           </>
         }
         main={
