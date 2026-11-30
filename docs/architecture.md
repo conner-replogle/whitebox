@@ -97,6 +97,8 @@ Vendored patches (in `vendor/`, see each README): `getrandom` 0.2 uClibc fallbac
 
 ## Cloud and app
 
-`cloud/` is a Worker with a Durable Object hub that relays signaling between the
-camera and browsers; `app/` is the PWA viewer (live view, PTZ pad, day/night).
-Playback over the recorded track pair arrives with `wb-media`.
+`web/` is a single Cloudflare Worker: a Hono API with a Durable Object hub that
+relays signaling between the camera and browsers, plus the React PWA viewer (live
+view, talk-back, PTZ, day/night, recordings timeline and playback over the recorded
+track pair) served as its static assets. Vite builds both; `npm run deploy` ships
+them as one deployment. See [web/README.md](../web/README.md).
