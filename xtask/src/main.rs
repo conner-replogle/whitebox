@@ -196,9 +196,17 @@ fn build(bins: &[String]) {
     run("cargo", &a);
 }
 
+/// Strip a copy of a release binary for the camera; returns its path.
+fn stripped(bin: &str) -> String {
+    let out = format!("{TARGET_DIR}/{bin}.stripped");
+    let strip = workspace_root().join(".toolchain/mipsel-thingino-linux-uclibc_sdk-buildroot/bin/mipsel-linux-strip");
+    run(strip.to_str().unwrap(), &["-o", &out, &format!("{TARGET_DIR}/{bin}")]);
+    out
+}
+
 fn deploy(bin: &str, host: &str) {
     // thingino's dropbear has no sftp-server: stream over an ssh pipe.
-    let local = format!("{TARGET_DIR}/{bin}");
+    let local = stripped(bin);
     let f = std::fs::File::open(&local).unwrap_or_else(|e| {
         eprintln!("[xtask] open {local}: {e}");
         exit(1)
@@ -227,7 +235,13 @@ fn install(host: &str) {
     build(&["whiteboxd".to_string()]);
     let root = workspace_root();
     let scripts = root.join("deploy/thingino");
-    upload(&format!("{TARGET_DIR}/whiteboxd"), "/usr/bin/whiteboxd", host);
+    let bin = stripped("whiteboxd");
+    // Keep the unstripped twin of what the camera runs, to resolve crash addresses:
+    // mipsel-linux-addr2line -fipCe target/deployed/whiteboxd <addr>
+    let keep = root.join("target/deployed");
+    std::fs::create_dir_all(&keep).expect("target/deployed");
+    std::fs::copy(format!("{TARGET_DIR}/whiteboxd"), keep.join("whiteboxd")).expect("keep unstripped whiteboxd");
+    upload(&bin, "/usr/bin/whiteboxd", host);
     upload(scripts.join("whitebox-supervise").to_str().unwrap(), "/usr/sbin/whitebox-supervise", host);
     upload(scripts.join("S95whitebox").to_str().unwrap(), "/etc/init.d/S95whitebox", host);
     ssh_status(

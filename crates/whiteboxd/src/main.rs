@@ -7,6 +7,10 @@
 //! Configuration: environment (normally `/etc/whitebox/env`), see `Settings`.
 #![forbid(unsafe_code)]
 
+/// Logs a stack trace before an absurd allocation aborts us (see wb_os::ProbeAlloc).
+#[global_allocator]
+static ALLOC: wb_os::ProbeAlloc = wb_os::ProbeAlloc;
+
 mod media;
 mod peer;
 mod signaling;

@@ -121,6 +121,103 @@ pub fn fs_space(path: &std::path::Path) -> io::Result<FsSpace> {
     Ok(FsSpace { total: st.f_blocks as u64 * frsize, avail: st.f_bavail as u64 * frsize })
 }
 
+// ──────────────────── allocation-failure probe ──────────────────
+
+/// Global allocator that refuses absurd requests (≥ [`HUGE_ALLOC`]) and, before
+/// refusing, logs the raw call stack and the executable's load address to
+/// stderr. Rust then aborts as it would have anyway ("memory allocation of N
+/// bytes failed"), but the addresses can be resolved on the host with
+/// `addr2line -e <unstripped build> <addr - base>`. Install from an app:
+/// `#[global_allocator] static A: wb_os::ProbeAlloc = wb_os::ProbeAlloc;`
+#[derive(Debug)]
+pub struct ProbeAlloc;
+
+/// No single allocation on a 64 MB camera is legitimately this large.
+pub const HUGE_ALLOC: usize = 256 << 20;
+
+static PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
+
+// SAFETY: forwards to the system allocator unchanged, except that oversized
+// requests return null, which GlobalAlloc permits for any failure.
+unsafe impl std::alloc::GlobalAlloc for ProbeAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if l.size() >= HUGE_ALLOC {
+            probe_report(l.size());
+            return std::ptr::null_mut();
+        }
+        // SAFETY: same contract as ours.
+        unsafe { std::alloc::System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if l.size() >= HUGE_ALLOC {
+            probe_report(l.size());
+            return std::ptr::null_mut();
+        }
+        // SAFETY: same contract as ours.
+        unsafe { std::alloc::System.alloc_zeroed(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        // SAFETY: `p` came from System via alloc/alloc_zeroed/realloc above.
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        if new_size >= HUGE_ALLOC {
+            probe_report(new_size);
+            return std::ptr::null_mut();
+        }
+        // SAFETY: same contract as ours; `p` came from System.
+        unsafe { std::alloc::System.realloc(p, l, new_size) }
+    }
+}
+
+type UnwindCtx = std::ffi::c_void;
+extern "C" {
+    fn _Unwind_Backtrace(trace: extern "C" fn(*mut UnwindCtx, *mut std::ffi::c_void) -> i32, arg: *mut std::ffi::c_void) -> i32;
+    fn _Unwind_GetIP(ctx: *mut UnwindCtx) -> usize;
+}
+
+struct Frames {
+    ips: [usize; 40],
+    n: usize,
+}
+
+extern "C" fn probe_frame(ctx: *mut UnwindCtx, arg: *mut std::ffi::c_void) -> i32 {
+    // SAFETY: `arg` is the `Frames` passed by probe_report, alive for the walk;
+    // `ctx` is the unwinder's context for this frame.
+    let f = unsafe { &mut *(arg as *mut Frames) };
+    if f.n < f.ips.len() {
+        f.ips[f.n] = unsafe { _Unwind_GetIP(ctx) };
+        f.n += 1;
+        0 // _URC_NO_REASON: keep going
+    } else {
+        5 // _URC_END_OF_STACK
+    }
+}
+
+/// Log once per process (the report itself allocates, but only small amounts).
+fn probe_report(size: usize) {
+    if PROBE_REPORTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut frames = Frames { ips: [0; 40], n: 0 };
+    // SAFETY: the callback only writes into `frames`, which outlives the call.
+    unsafe { _Unwind_Backtrace(probe_frame, &mut frames as *mut Frames as *mut std::ffi::c_void) };
+    // Load base of our own executable: the first mapping of it in /proc/self/maps.
+    let exe = std::fs::read_link("/proc/self/exe").ok();
+    let base = std::fs::read_to_string("/proc/self/maps").ok().and_then(|maps| {
+        let exe = exe.as_ref()?.to_str()?.to_owned();
+        maps.lines()
+            .find(|l| l.ends_with(&exe))
+            .and_then(|l| usize::from_str_radix(l.split('-').next()?, 16).ok())
+    });
+    let base = base.unwrap_or(0);
+    let rel: Vec<String> = frames.ips[..frames.n]
+        .iter()
+        .map(|&ip| format!("{:#x}", ip.wrapping_sub(base)))
+        .collect();
+    eprintln!("[E] wb_os::alloc: refusing a {size}-byte allocation; exe base {base:#x}; stack (exe-relative): {}", rel.join(" "));
+}
+
 // ─────────────────────── getrandom backend ──────────────────────
 
 static URANDOM: OnceLock<io::Result<File>> = OnceLock::new();

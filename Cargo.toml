@@ -35,7 +35,11 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
+# Symbols and line tables stay in the build so crash addresses can be resolved
+# on the host (addr2line); xtask strips the copy it uploads, so the camera's
+# flash and RAM see the same small binary. Stripping never moves code.
+strip = false
+debug = "line-tables-only"
 
 # str0m's RustCrypto backend without aws-lc (see vendor/str0m-rust-crypto/README.md).
 [patch.crates-io]
