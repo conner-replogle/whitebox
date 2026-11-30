@@ -373,12 +373,27 @@ impl Encoder {
                 code: r,
             });
         }
-        Ok(Some(Stream {
+        let stream = Stream {
             chn: self.chn,
             codec: self.codec,
             raw,
             _enc: PhantomData,
-        }))
+        };
+        // Every slice we hand out is built from these vendor-supplied numbers, so
+        // a frame whose packs do not fit its buffer is dropped (and released by
+        // Drop) here, before anything can read past the mapping. Seen once on a
+        // Pan v3: a ~1.9 GB "frame" that aborted the daemon on allocation.
+        if let Err(why) = stream.validate() {
+            log::warn!(
+                "imp: encoder chn {}: dropping malformed frame seq {} ({why}; {} packs, buffer {} bytes)",
+                self.chn,
+                stream.raw.seq,
+                stream.raw.packCount,
+                stream.raw.streamSize
+            );
+            return Ok(None);
+        }
+        Ok(Some(stream))
     }
 
     fn ready_now(&self) -> Result<bool> {
@@ -475,7 +490,43 @@ impl Pack<'_> {
     }
 }
 
+/// Sanity caps for one encoded frame. A 1080p H.264/H.265 I-frame is a few
+/// hundred KB; the T31 stream ring is a few MB.
+const MAX_FRAME_BYTES: usize = 4 << 20;
+const MAX_STREAM_BUFFER: usize = 32 << 20;
+const MAX_PACKS: u32 = 64;
+
 impl<'a> Stream<'a> {
+    /// Check the vendor's pack table against its buffer before any slice is
+    /// made from it. `packs`/`contiguous` rely on this having passed.
+    fn validate(&self) -> core::result::Result<(), &'static str> {
+        let size = self.raw.streamSize as usize;
+        if self.raw.packCount == 0 {
+            return Ok(());
+        }
+        if self.raw.packCount > MAX_PACKS {
+            return Err("too many packs");
+        }
+        if self.raw.pack.is_null() || self.raw.virAddr == 0 {
+            return Err("null pack table or buffer");
+        }
+        if size > MAX_STREAM_BUFFER {
+            return Err("implausible buffer size");
+        }
+        let mut total = 0usize;
+        for p in self.packs_raw() {
+            let (off, len) = (p.offset as usize, p.length as usize);
+            if len > MAX_FRAME_BYTES || (size != 0 && (off >= size || len > size)) {
+                return Err("pack outside the stream buffer");
+            }
+            total += len;
+        }
+        if total > MAX_FRAME_BYTES {
+            return Err("frame too large");
+        }
+        Ok(())
+    }
+
     fn packs_raw(&self) -> &[sys::IMPEncoderPack] {
         if self.raw.pack.is_null() || self.raw.packCount == 0 {
             return &[];
@@ -533,10 +584,10 @@ impl<'a> Stream<'a> {
             end += p.length as usize;
         }
         let size = self.raw.streamSize as usize;
-        if size != 0 && end > size {
+        let start = first.offset as usize;
+        if (size != 0 && end > size) || end - start > MAX_FRAME_BYTES {
             return None;
         }
-        let start = first.offset as usize;
         // SAFETY: as in `packs`.
         Some(unsafe {
             core::slice::from_raw_parts(
