@@ -51,19 +51,10 @@ fn main() {
             let cmdline = format!("cd /tmp && ./{bin} {}", extra.join(" "));
             ssh_status(host, &cmdline);
         }
-        "daemon" => {
-            let host = rest.first().map_or(default_host.as_str(), String::as_str);
-            build(&["whiteboxd".to_string()]);
-            deploy("whiteboxd", host);
-            ssh_status(
-                host,
-                "P=$(pidof whiteboxd); if [ -n \"$P\" ]; then kill -TERM $P; \
-                 for i in $(seq 1 100); do [ -d /proc/$P ] || break; sleep 0.2; done; fi; \
-                 [ -n \"$(pidof whiteboxd)\" ] && { echo 'old whiteboxd did not exit; not starting'; exit 1; }; \
-                 set -a; . /etc/whitebox/env; set +a; cd /tmp && nohup ./whiteboxd > /tmp/whiteboxd.log 2>&1 & \
-                 sleep 8; grep -v 'FPGA\\|Board\\|-----' /tmp/whiteboxd.log | head -20",
-            );
-        }
+        // Install whiteboxd as the camera's boot service (S95whitebox + supervisor)
+        // and restart it. `daemon` is the same: a hand-started instance would
+        // fight the supervisor for the instance lock.
+        "install" | "daemon" => install(rest.first().map_or(default_host.as_str(), String::as_str)),
         "proto" => {
             let out = workspace_root().join("proto/ts");
             let _ = std::fs::remove_dir_all(&out);
@@ -96,7 +87,7 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: cargo xtask [sdk|build|deploy|run|stop-stock] ...  (see xtask/src/main.rs)");
+    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|stop-stock|proto] ...  (see xtask/src/main.rs)");
     exit(2)
 }
 
@@ -230,6 +221,45 @@ fn deploy(bin: &str, host: &str) {
         exit(1);
     }
     println!("[xtask] deployed /tmp/{bin} to {host}");
+}
+
+fn install(host: &str) {
+    build(&["whiteboxd".to_string()]);
+    let root = workspace_root();
+    let scripts = root.join("deploy/thingino");
+    upload(&format!("{TARGET_DIR}/whiteboxd"), "/usr/bin/whiteboxd", host);
+    upload(scripts.join("whitebox-supervise").to_str().unwrap(), "/usr/sbin/whitebox-supervise", host);
+    upload(scripts.join("S95whitebox").to_str().unwrap(), "/etc/init.d/S95whitebox", host);
+    ssh_status(
+        host,
+        "set -e; [ -s /etc/whitebox/env ] || { echo 'no /etc/whitebox/env: create it first (see docs/architecture.md)'; exit 1; }; \
+         for s in /etc/init.d/S31raptor /etc/init.d/S32raptor-motion; do \
+           [ -x \"$s\" ] && { $s stop >/dev/null 2>&1 || true; chmod -x \"$s\"; echo \"disabled $s\"; }; done; \
+         /etc/init.d/S95whitebox restart; rm -f /tmp/whiteboxd /tmp/whiteboxd.log; \
+         for i in $(seq 1 40); do logread | grep -q 'whiteboxd.*welcome from' && break; sleep 0.5; done; \
+         /etc/init.d/S95whitebox status; logread | grep whitebox | grep -v 'FPGA\\|Board\\|-----' | tail -12",
+    );
+}
+
+/// Stream a local file to `remote` over ssh (no sftp on thingino), atomically
+/// and executable. Writing beside the target then renaming is safe while the
+/// old binary is running.
+fn upload(local: &str, remote: &str, host: &str) {
+    let f = std::fs::File::open(local).unwrap_or_else(|e| {
+        eprintln!("[xtask] open {local}: {e}");
+        exit(1)
+    });
+    let ok = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", &format!("root@{host}"), &format!("cat > {remote}.new && chmod 755 {remote}.new && mv {remote}.new {remote}")])
+        .stdin(Stdio::from(f))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!("[xtask] upload {local} -> {remote} failed");
+        exit(1);
+    }
+    println!("[xtask] installed {remote}");
 }
 
 fn stop_stock(host: &str) {

@@ -1,0 +1,77 @@
+#!/bin/sh
+# S95whitebox: run whiteboxd under whitebox-supervise at boot.
+# Installed by `cargo xtask install`, which also disables thingino's own
+# streamer (chmod -x S31raptor S32raptor-motion). To go back to stock:
+#   rm /etc/init.d/S95whitebox; chmod +x /etc/init.d/S31raptor /etc/init.d/S32raptor-motion; reboot
+
+SUP=/usr/sbin/whitebox-supervise
+PIDFILE=/run/whitebox-supervise.pid
+RUN=/run/whitebox
+
+running() {
+	pid=$(cat "$PIDFILE" 2>/dev/null) && [ -n "$pid" ] && [ -d "/proc/$pid" ]
+}
+
+start() {
+	if running; then
+		echo "whitebox: already running (supervisor $pid)"
+		return 0
+	fi
+	if [ ! -s /etc/whitebox/env ]; then
+		echo "whitebox: /etc/whitebox/env missing; not starting" >&2
+		exit 1
+	fi
+	mkdir -p "$RUN"
+	rm -f "$RUN/stop"
+	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$SUP"
+	echo "whitebox: started"
+}
+
+stop() {
+	mkdir -p "$RUN"
+	touch "$RUN/stop"
+	if running; then
+		# The supervisor stops whiteboxd (TERM, then KILL after 15 s).
+		i=0
+		while [ -d "/proc/$pid" ] && [ "$i" -lt 150 ]; do
+			sleep 0.2
+			i=$((i + 1))
+		done
+		[ -d "/proc/$pid" ] && kill -KILL "$pid" 2>/dev/null
+	fi
+	rm -f "$PIDFILE"
+	# Strays: a whiteboxd started by hand, or one the supervisor lost.
+	for p in $(pidof whiteboxd); do
+		kill -TERM "$p" 2>/dev/null
+		i=0
+		while [ -d "/proc/$p" ] && [ "$i" -lt 75 ]; do
+			sleep 0.2
+			i=$((i + 1))
+		done
+		[ -d "/proc/$p" ] && kill -KILL "$p" 2>/dev/null
+	done
+	echo "whitebox: stopped"
+}
+
+status() {
+	if running; then
+		echo "whitebox: running (supervisor $pid, whiteboxd $(pidof whiteboxd || echo none))"
+	else
+		echo "whitebox: stopped"
+		return 3
+	fi
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart)
+		stop
+		start
+		;;
+	status) status ;;
+	*)
+		echo "Usage: $0 {start|stop|restart|status}"
+		exit 1
+		;;
+esac

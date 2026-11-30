@@ -80,6 +80,7 @@ impl Settings {
                 night,
                 stun_server: env("WB_STUN").unwrap_or_else(|| "stun.cloudflare.com:3478".into()),
                 rec_dir: rec.as_ref().map(|r| r.dir.clone()),
+                stall_after: Some(num("WB_STALL_SECS", 10)).filter(|&n| n > 0).map(Duration::from_secs),
             },
             rec,
         })

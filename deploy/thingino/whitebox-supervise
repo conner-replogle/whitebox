@@ -1,0 +1,122 @@
+#!/bin/sh
+# whitebox-supervise: keep whiteboxd running. Started and stopped by
+# /etc/init.d/S95whitebox; installed by `cargo xtask install`.
+#
+# * Restarts whiteboxd whenever it exits, with backoff (1 s doubling to 60 s,
+#   reset after a run of 60 s or more).
+# * Restarts it if its heartbeat (a counter the media loop rewrites every
+#   second) stops changing for HEARTBEAT_MAX seconds: a hung loop.
+# * A stop that does not finish in STOP_GRACE seconds becomes SIGKILL: libimp
+#   teardown can hang after an encoder stall; the kernel frees the hardware.
+# * Logs go to syslog (`logread | grep whitebox`), never to a growing file.
+# * Kills thingino's motors-daemon before each start so whiteboxd gets
+#   /dev/motor (S59motor still loads the driver and homes the motors).
+# Hardware lockups are covered by thingino's own watchdog daemon.
+
+RUN=/run/whitebox
+BIN=/usr/bin/whiteboxd
+ENV=/etc/whitebox/env
+HEARTBEAT=$RUN/heartbeat
+HEARTBEAT_MAX=30
+STOP_GRACE=15
+CLOCK_WAIT=180
+
+log() { logger -t whitebox-supervise "$*"; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+# Wait (bounded) for a process to exit; returns 1 if it is still there.
+wait_gone() {
+	i=0
+	while [ -d "/proc/$1" ] && [ "$i" -lt "$(($2 * 5))" ]; do
+		sleep 0.2
+		i=$((i + 1))
+	done
+	[ ! -d "/proc/$1" ]
+}
+
+# TERM, then KILL after STOP_GRACE seconds.
+stop_child() {
+	kill -TERM "$1" 2>/dev/null
+	wait_gone "$1" "$STOP_GRACE" && return 0
+	log "whiteboxd $1 did not stop in ${STOP_GRACE}s; killing it"
+	kill -KILL "$1" 2>/dev/null
+	wait_gone "$1" 10 || log "whiteboxd $1 survived SIGKILL (stuck in the kernel?)"
+}
+
+stop_motors_daemon() {
+	for p in $(pidof motors-daemon); do
+		kill -TERM "$p" 2>/dev/null
+		wait_gone "$p" 3 || kill -KILL "$p" 2>/dev/null
+	done
+}
+
+# Recording names, motion bookmarks and TLS certificate checks all need the
+# real time. This camera boots with its clock at the firmware build date (not
+# 1970), so "is the year plausible" proves nothing: wait until the clock is past
+# the install time of the binary, which was copied with a correct clock. NTP
+# takes ~100 s after boot here; TLS cannot work before it anyway.
+clock_ok() { [ "$(date +%s)" -ge "$(stat -c %Y "$BIN")" ]; }
+wait_clock() {
+	i=0
+	while ! clock_ok && [ "$i" -lt "$CLOCK_WAIT" ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if clock_ok; then
+		[ "$i" -gt 0 ] && log "clock set after ${i}s"
+	else
+		log "clock still not set after ${CLOCK_WAIT}s ($(date)); starting anyway"
+	fi
+}
+
+mkdir -p "$RUN"
+rm -f "$RUN/stop"
+wait_clock
+backoff=1
+
+while [ ! -f "$RUN/stop" ]; do
+	stop_motors_daemon
+	rm -f "$RUN/log.fifo" "$HEARTBEAT"
+	mkfifo "$RUN/log.fifo"
+	logger -t whiteboxd <"$RUN/log.fifo" &
+	(
+		set -a
+		. "$ENV"
+		set +a
+		exec "$BIN"
+	) >"$RUN/log.fifo" 2>&1 &
+	pid=$!
+	echo "$pid" >"$RUN/whiteboxd.pid"
+	started=$(uptime_s)
+	last_beat=""
+	beat_at=$started
+
+	while [ -d "/proc/$pid" ]; do
+		sleep 2
+		if [ -f "$RUN/stop" ]; then
+			stop_child "$pid"
+			break
+		fi
+		beat=$(cat "$HEARTBEAT" 2>/dev/null)
+		now=$(uptime_s)
+		if [ "$beat" != "$last_beat" ]; then
+			last_beat=$beat
+			beat_at=$now
+		elif [ $((now - beat_at)) -gt "$HEARTBEAT_MAX" ]; then
+			log "no heartbeat from whiteboxd $pid for $((now - beat_at))s; restarting it"
+			stop_child "$pid"
+		fi
+	done
+	wait "$pid"
+	rc=$?
+	rm -f "$RUN/whiteboxd.pid"
+	[ -f "$RUN/stop" ] && break
+
+	ran=$(($(uptime_s) - started))
+	[ "$ran" -ge 60 ] && backoff=1
+	log "whiteboxd exited (status $rc) after ${ran}s; restarting in ${backoff}s"
+	sleep "$backoff"
+	backoff=$((backoff * 2))
+	[ "$backoff" -gt 60 ] && backoff=60
+done
+log "stopped"

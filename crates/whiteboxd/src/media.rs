@@ -37,7 +37,37 @@ pub struct Options {
     pub stun_server: String,
     /// Recording store, if recording is enabled.
     pub rec_dir: Option<PathBuf>,
+    /// Exit if the encoder delivers no frame for this long (`None`: never).
+    pub stall_after: Option<Duration>,
 }
+
+/// Exit status after a video stall. The supervisor restarts us.
+pub const EXIT_STALLED: i32 = 3;
+/// Exit status after a hardware/OS error inside the media loop.
+pub const EXIT_LOOP_ERROR: i32 = 4;
+
+/// Inside the media loop: on error, record what failed and leave the loop.
+/// The error is logged *before* anything is torn down (libimp teardown has
+/// been seen to hang after such errors, which used to hide the error).
+macro_rules! or_fatal {
+    ($fatal:ident, $label:lifetime, $what:expr, $e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => {
+                $fatal = Some(($what, e.to_string()));
+                break $label;
+            }
+        }
+    };
+}
+
+/// While this file exists the loop stops draining the encoder, so the stall
+/// path can be tested on a real camera (`touch` it, watch the restart).
+const FAKE_STALL_FILE: &str = "/run/whitebox/fake-stall";
+
+/// A counter rewritten every second from the media loop. The supervisor
+/// restarts us if it stops changing (a hung loop never reaches the stall check).
+const HEARTBEAT_FILE: &str = "/run/whitebox/heartbeat";
 
 pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options, stop: &AtomicBool) -> Result<()> {
     let udp = UdpSocket::bind("0.0.0.0:0")?;
@@ -75,6 +105,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         n.set_mode(if night_mode == NightMode::Night { DayNight::Night } else { DayNight::Day })?;
     }
     let mut next_light = Instant::now() + Duration::from_secs(2);
+    let mut last_video = Instant::now();
+    let mut fake_stall = false;
+    let mut next_stall_check = Instant::now();
+    let mut heartbeat: u64 = 0;
 
     let mut motion = MotionEvents::new(MotionEventsConfig::default());
     let motion_warmup = started + Duration::from_secs(3);
@@ -85,8 +119,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
     let mut buf = vec![0u8; 2048];
     let mut stats = Stats::new();
     let mut scratch = Vec::new();
+    let mut fatal: Option<(&str, String)> = None;
 
-    while !stop.load(Ordering::SeqCst) {
+    'main: while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
 
         // 1. Drain every viewer: transmits, events, next timeout.
@@ -147,7 +182,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         if opus.is_some() {
             wait = wait.min(10);
         }
-        wb_os::poll_readable(&mut fds, wait.max(0))?;
+        or_fatal!(fatal, 'main, "poll", wb_os::poll_readable(&mut fds, wait.max(0)));
         let now = Instant::now();
 
         // 3. Signaling.
@@ -196,10 +231,11 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
 
         // 5. Video: always drain the encoder (a full stream buffer stalls it);
         //    fan each frame out live (zero-copy until str0m) and to the recorder.
-        if let Some(video) = cam.video() {
+        if let Some(video) = cam.video().filter(|_| !fake_stall) {
             for _ in 0..8 {
-                let Some(frame) = video.next_frame(false)? else { break };
+                let Some(frame) = or_fatal!(fatal, 'main, "video", video.next_frame(false)) else { break };
                 stats.frames += 1;
+                last_video = now;
                 let live = peers.iter().any(|p| p.wants_live());
                 if !live && rec.is_none() {
                     continue;
@@ -228,7 +264,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         // 6. Audio: drain the mic ring every pass; encode only if someone listens or records.
         if let (Some(mic), Some(enc)) = (cam.mic(), opus.as_mut()) {
             for _ in 0..16 {
-                let Some(f) = mic.read(0)? else { break };
+                let Some(f) = or_fatal!(fatal, 'main, "mic", mic.read(0)) else { break };
                 let listeners = peers.iter().any(|p| p.wants_live_audio());
                 if !listeners && rec.is_none() {
                     continue;
@@ -287,7 +323,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
             next_motion = now + Duration::from_millis(100);
             if let Some(m) = cam.motion() {
                 let t = Instant::now();
-                let sample = m.poll(1)?;
+                let sample = or_fatal!(fatal, 'main, "motion", m.poll(1));
                 if t.elapsed() > Duration::from_millis(20) {
                     log::warn!("motion: poll(1) blocked for {:?}", t.elapsed());
                 }
@@ -320,6 +356,33 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
             }
         }
         stats.maybe_report(now, &peers, rec.as_ref());
+
+        // 11. Stall watchdog: the encoder has been seen to go silent with no kernel
+        //     error, and libimp teardown then hangs. Keep the recording, skip the
+        //     vendor teardown and exit for the supervisor to restart us. Exiting from
+        //     here (not returning) keeps the instance lock until the kernel has closed
+        //     the hardware fds, so the next instance cannot start too early.
+        if now >= next_stall_check {
+            next_stall_check = now + Duration::from_secs(1);
+            fake_stall = std::path::Path::new(FAKE_STALL_FILE).exists();
+            heartbeat += 1;
+            let _ = std::fs::write(HEARTBEAT_FILE, heartbeat.to_string());
+            if let Some(limit) = opts.stall_after {
+                if cam.video().is_some() && now.duration_since(last_video) >= limit {
+                    log::error!("media: no video frame for {:?}; exiting for a restart", now.duration_since(last_video));
+                    drop(peers);
+                    drop(rec); // closes the open segment cleanly
+                    std::process::exit(EXIT_STALLED);
+                }
+            }
+        }
+    }
+    if let Some((what, e)) = fatal {
+        // Same exit as a stall: keep the recording, skip the vendor teardown.
+        log::error!("media: {what}: {e}; exiting for a restart");
+        drop(peers);
+        drop(rec);
+        std::process::exit(EXIT_LOOP_ERROR);
     }
     log::info!("media: stopping; tearing down {} viewers, recorder and camera", peers.len());
     drop(peers);
