@@ -1,0 +1,24 @@
+# No global [build] target: host builds (xtask, unit tests) stay native.
+# Camera builds go through `cargo xtask build` / the `xbuild` alias.
+
+[target.mipsel-thingino-linux-uclibc]
+linker = "/home/therion/Projects/whitebox-wyze/.toolchain/mipsel-thingino-linux-uclibc_sdk-buildroot/bin/mipsel-linux-gcc"
+# Linux 3.10 predates getrandom(2): crates that need randomness use our
+# /dev/urandom-backed custom getrandom backend (see crates/camera).
+rustflags = [
+    '--cfg', 'getrandom_backend="custom"',
+    # libimp's NEEDED libs: uClibc-ng 1.0.59 folds libpthread/libdl into libc;
+    # .sdk/lib carries the same compat symlinks the device has.
+    '-C', 'link-arg=-Wl,-rpath-link,/home/therion/Projects/whitebox-wyze/.sdk/lib',
+]
+
+[alias]
+xtask = "run --package xtask --"
+xbuild = "build --release --target targets/mipsel-thingino-linux-uclibc.json -Z build-std=std,panic_abort -Z json-target-spec"
+
+[env]
+# Vendor SDK pieces, fetched by `cargo xtask sdk` (not committed: Ingenic's
+# headers carry no license grant; libs are copied off the device).
+WB_IMP_INCLUDE = { value = ".sdk/include", relative = true }
+WB_IMP_LIBS = { value = ".sdk/lib", relative = true }
+WB_SYSROOT = { value = ".toolchain/mipsel-thingino-linux-uclibc_sdk-buildroot/mipsel-thingino-linux-uclibc/sysroot", relative = true }

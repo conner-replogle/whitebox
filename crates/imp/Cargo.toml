@@ -1,0 +1,13 @@
+[package]
+name = "imp"
+version = "0.1.0"
+edition.workspace = true
+description = "Safe RAII wrapper over Ingenic libimp (T31): ISP, FrameSource, Encoder, IVS, Audio."
+
+[dependencies]
+imp-sys = { path = "../imp-sys" }
+libc.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

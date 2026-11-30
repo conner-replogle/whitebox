@@ -1,0 +1,12 @@
+[package]
+name = "t31-hal"
+version = "0.1.0"
+edition.workspace = true
+description = "Kernel-interface hardware for the Wyze Cam Pan v3 (T31): motors, IR cut, IR LED, LEDs, button, watchdog. No libimp."
+
+[dependencies]
+libc.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

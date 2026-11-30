@@ -1,0 +1,36 @@
+[package]
+name = "wb-tools"
+version = "0.1.0"
+edition.workspace = true
+description = "Bring-up and diagnostic binaries. May use L1 drivers directly (diagnostics only)."
+
+[[bin]]
+name = "h264dump"
+path = "src/bin/h264dump.rs"
+
+[[bin]]
+name = "motiontest"
+path = "src/bin/motiontest.rs"
+
+[[bin]]
+name = "audiotest"
+path = "src/bin/audiotest.rs"
+
+[[bin]]
+name = "opusbench"
+path = "src/bin/opusbench.rs"
+
+[[bin]]
+name = "hwtest"
+path = "src/bin/hwtest.rs"
+
+[dependencies]
+wb-core = { path = "../wb-core" }
+wb-device-t31 = { path = "../wb-device-t31" }
+t31-hal = { path = "../t31-hal" }
+opus = { path = "../opus" }
+libc.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

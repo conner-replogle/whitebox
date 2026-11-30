@@ -1,0 +1,11 @@
+[package]
+name = "opus"
+version = "0.1.0"
+edition.workspace = true
+description = "Safe Opus encoder/decoder over the device's libopus (1.6.x), RAII."
+
+[dependencies]
+log.workspace = true
+
+[lints]
+workspace = true

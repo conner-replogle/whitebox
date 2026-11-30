@@ -1,0 +1,4 @@
+[toolchain]
+channel = "nightly-2026-11-11"
+components = ["rust-src", "rustfmt", "clippy"]
+# Tier-3 target built via -Zbuild-std; no rustup target needed.

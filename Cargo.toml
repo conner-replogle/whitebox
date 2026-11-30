@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/imp-sys",
+    "crates/imp",
+    "crates/t31-hal",
+    "crates/opus",
+    "crates/wb-core",
+    "crates/wb-device-t31",
+    "crates/wb-tools",
+    "crates/wb-os",
+    "crates/whiteboxd",
+    "xtask",
+]
+
+[workspace.package]
+edition = "2021"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "allow"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[workspace.dependencies]
+libc = "0.2"
+log = "0.4"
+
+# Small, deterministic binaries for a 16 MB-flash single-core camera.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# str0m's RustCrypto backend without aws-lc (see vendor/str0m-rust-crypto/README.md).
+[patch.crates-io]
+str0m-rust-crypto = { path = "vendor/str0m-rust-crypto" }
+# getrandom 0.2 (used by ring/rustls) without the /dev/urandom fallback on uClibc (see vendor/getrandom-0.2/README.md).
+getrandom = { path = "vendor/getrandom-0.2" }

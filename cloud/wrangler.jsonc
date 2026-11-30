@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "whitebox-cloud",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "account_id": "c6f8f04408d88cfe47437164e1c4ace2",
+  "assets": {
+    "directory": "../app",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "HUB", "class_name": "Hub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "vars": {
+    "CAMERA_ID": "pan"
+  }
+  // Secrets (wrangler secret put): CAMERA_TOKEN, VIEWER_PASSWORD, SESSION_SECRET
+}

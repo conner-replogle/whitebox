@@ -1,0 +1,11 @@
+[package]
+name = "wb-core"
+version = "0.1.0"
+edition.workspace = true
+description = "Hardware-agnostic camera contracts (traits + types) and pure policy logic. No unsafe, no vendor deps."
+
+[dependencies]
+log.workspace = true
+
+[lints]
+workspace = true
