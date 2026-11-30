@@ -4,6 +4,8 @@
   "main": "src/index.ts",
   "build": { "command": "npm run build:app" },
   "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "dash.whitebox.sh", "custom_domain": true }],
+  "workers_dev": true,
   "account_id": "c6f8f04408d88cfe47437164e1c4ace2",
   "assets": {
     "directory": "../app",

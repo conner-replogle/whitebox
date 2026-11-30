@@ -94,6 +94,21 @@ impl Reader {
         (len <= MAX_RECORD).then_some((kind, r[1] & 1 != 0, pts, len))
     }
 
+    /// First and last frame pts (µs) by scanning record headers only; `None`
+    /// if the file holds no complete record header. Used to salvage segments
+    /// cut short by a crash or power loss.
+    pub fn pts_span(&mut self) -> io::Result<Option<(u64, u64)>> {
+        self.rdr.seek(SeekFrom::Start(HEADER_LEN))?;
+        let mut span: Option<(u64, u64)> = None;
+        while let Some((_, _, pts, len)) = self.read_rec_header() {
+            span = Some(span.map_or((pts, pts), |(a, b)| (a.min(pts), b.max(pts))));
+            if self.rdr.seek_relative(len as i64).is_err() {
+                break;
+            }
+        }
+        Ok(span)
+    }
+
     /// Next frame; `None` at end of file or at a truncated/corrupt tail.
     pub fn next_frame(&mut self) -> Option<MediaFrame> {
         let (kind, keyframe, pts_us, len) = self.read_rec_header()?;

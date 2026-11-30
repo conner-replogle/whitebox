@@ -107,7 +107,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                     PeerEvent::KeyframeRequest => want_idr = true,
                     PeerEvent::Control(data) => {
                         let ctx = Ctx { rec_dir: opts.rec_dir.as_deref(), viewers: peers.len(), recording: rec.is_some() };
-                        let replies = control(&mut cam, &mut peers[i], &mut night_mode, &ctx, &data, now);
+                        let replies = control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &ctx, &data, now);
                         for r in replies {
                             peers[i].send_control(&r);
                         }
@@ -363,7 +363,15 @@ struct Ctx<'a> {
 }
 
 /// Handle one control frame from a viewer; returns the frames to send back.
-fn control(cam: &mut PanV3, peer: &mut Peer, night_mode: &mut NightMode, ctx: &Ctx, data: &[u8], now: Instant) -> Vec<ControlFrame> {
+fn control(
+    cam: &mut PanV3,
+    peer: &mut Peer,
+    night_mode: &mut NightMode,
+    auto: &mut AutoDayNight,
+    ctx: &Ctx,
+    data: &[u8],
+    now: Instant,
+) -> Vec<ControlFrame> {
     let frame = match ControlFrame::decode(data) {
         Ok(f) if f.v == wb_proto::VERSION => f,
         Ok(f) => return vec![ControlFrame::err(f.id, ErrorCode::UnsupportedVersion, format!("camera speaks v{}", wb_proto::VERSION))],
@@ -385,7 +393,13 @@ fn control(cam: &mut PanV3, peer: &mut Peer, night_mode: &mut NightMode, ctx: &C
             let Some(n) = cam.night() else { return fail(ErrorCode::Unavailable, "no night vision".into()) };
             *night_mode = mode;
             let apply = match mode {
-                NightMode::Auto => return ok(), // the auto policy takes over next second
+                // Restart the policy from Day, as at startup: it only ever leaves the mode it
+                // believes it is in, so resuming while a manual Night is applied would stick.
+                // If it is dark, the policy goes back to night after its hold time.
+                NightMode::Auto => {
+                    *auto = AutoDayNight::new(AutoDayNightConfig::default(), DayNight::Day);
+                    DayNight::Day
+                }
                 NightMode::Day => DayNight::Day,
                 NightMode::Night => DayNight::Night,
             };

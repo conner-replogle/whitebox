@@ -49,13 +49,22 @@ impl Settings {
         };
         let (fps, bitrate_kbps) = (num("WB_FPS", 30) as u32, num("WB_BITRATE", 2000) as u32);
         // Recording: on when a store directory is given (an SD card mount, or tmpfs for testing).
-        let rec = env("WB_REC_DIR").map(|dir| RecorderConfig {
-            dir: PathBuf::from(dir),
-            segment: Duration::from_secs(num("WB_REC_SECS", 60)),
-            max_bytes: num("WB_REC_MB", 1024) << 20,
-            h265: false,
-            width: 1920,
-            height: 1080,
+        // Default budget: the whole filesystem minus WB_REC_FREE_MB; WB_REC_MB caps it.
+        // Unless WB_REC_ON_ROOTFS=1 the store is never written on the root filesystem,
+        // so a missing SD card pauses recording instead of filling the flash.
+        let rec = env("WB_REC_DIR").map(|dir| {
+            use std::os::unix::fs::MetadataExt;
+            let mut c = RecorderConfig::new(
+                PathBuf::from(dir),
+                Duration::from_secs(num("WB_REC_SECS", 60)),
+                env("WB_REC_MB").and_then(|v| v.parse::<u64>().ok()).map_or(u64::MAX, |mb| mb << 20),
+            );
+            c.min_free_bytes = num("WB_REC_FREE_MB", 512) << 20;
+            c.free_bytes = Some(|p| wb_os::fs_space(p).ok().map(|s| s.avail));
+            if !on("WB_REC_ON_ROOTFS", false) {
+                c.guard_dev = std::fs::metadata("/").ok().map(|m| m.dev());
+            }
+            c
         });
         Ok(Self {
             server,

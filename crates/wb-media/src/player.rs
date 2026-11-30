@@ -272,15 +272,8 @@ mod tests {
     #[test]
     fn recorder_thread_writes_keyframe_aligned_segments() {
         let dir = tmpdir("rec");
-        let rec = Recorder::spawn(RecorderConfig {
-            dir: dir.clone(),
-            segment: Duration::from_secs(1),
-            max_bytes: u64::MAX,
-            h265: false,
-            width: 640,
-            height: 360,
-        })
-        .unwrap();
+        let rec = Recorder::spawn(RecorderConfig { width: 640, height: 360, ..RecorderConfig::new(dir.clone(), Duration::from_secs(1), u64::MAX) })
+            .unwrap();
         // Starts with a non-keyframe (must be skipped), then 3 s of media.
         rec.send(MediaFrame::video(0, false, vec![1; 10]));
         for f in frames(3, 10_000) {
@@ -296,5 +289,64 @@ mod tests {
             assert!(f.keyframe, "segment must start on a keyframe");
         }
         assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "part")));
+    }
+
+    #[test]
+    fn make_room_keeps_a_free_space_floor() {
+        let dir = tmpdir("free");
+        for i in 0..4 {
+            write_segment(&dir, 2_000_000 + i * 10_000, 1, 0);
+        }
+        let one = list_segments(&dir)[0].bytes;
+        // A filesystem whose free space never grows: deletes everything once, then stops.
+        let deleted = crate::store::make_room(&dir, u64::MAX, one * 3, Some(|| Some(one)));
+        assert_eq!(deleted, 4);
+        for i in 0..4 {
+            write_segment(&dir, 3_000_000 + i * 10_000, 1, 0);
+        }
+        // A filesystem that frees space as files go: deletes exactly 2.
+        let d = dir.clone();
+        let deleted = crate::store::make_room(&dir, u64::MAX, one * 3, Some(move || {
+            let left = list_segments(&d).len() as u64;
+            Some(one * (5 - left))
+        }));
+        assert_eq!(deleted, 2);
+        assert_eq!(list_segments(&dir)[0].start_ms, 3_020_000);
+    }
+
+    #[test]
+    fn guarded_store_is_never_created_on_the_guarded_device() {
+        use std::os::unix::fs::MetadataExt;
+        let parent = tmpdir("guard");
+        let dir = parent.join("store");
+        let dev = std::fs::metadata(&parent).unwrap().dev();
+        let cfg = RecorderConfig { guard_dev: Some(dev), ..RecorderConfig::new(dir.clone(), Duration::from_secs(1), u64::MAX) };
+        let rec = Recorder::spawn(cfg).unwrap();
+        for f in frames(2, 10_000) {
+            rec.send(f);
+        }
+        drop(rec);
+        assert!(!dir.exists(), "must not create the store on the guarded device");
+    }
+
+    #[test]
+    fn torn_partial_segments_are_salvaged_not_deleted() {
+        let dir = tmpdir("salvage");
+        write_segment(&dir, 4_000_000, 3, 0);
+        let full = dir.join("4000000-4003000.wbrec");
+        let part = dir.join("4000000.wbrec.part");
+        // Simulate a power cut: drop the last 1000 bytes mid-record.
+        let bytes = std::fs::read(&full).unwrap();
+        std::fs::write(&part, &bytes[..bytes.len() - 1000]).unwrap();
+        std::fs::remove_file(&full).unwrap();
+        std::fs::write(dir.join("4100000.wbrec.part"), b"WBR1").unwrap(); // torn header: removed
+        assert_eq!(crate::store::recover_partials(&dir), 1);
+        let segs = list_segments(&dir);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].start_ms, 4_000_000);
+        assert!((2_500..3_000).contains(&(segs[0].end_ms - segs[0].start_ms)), "{segs:?}");
+        assert!(!dir.join("4100000.wbrec.part").exists());
+        let mut r = Reader::open(&segs[0].path).unwrap();
+        assert!(r.next_frame().unwrap().keyframe);
     }
 }

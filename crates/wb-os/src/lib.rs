@@ -96,6 +96,31 @@ pub fn process_cpu_time() -> Duration {
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
+// ──────────────────────────── filesystems ───────────────────────
+
+/// Size and free space of the filesystem holding a path, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsSpace {
+    pub total: u64,
+    /// Available to unprivileged writers (`f_bavail`).
+    pub avail: u64,
+}
+
+/// `statvfs(2)` on `path`.
+pub fn fs_space(path: &std::path::Path) -> io::Result<FsSpace> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path has a NUL byte"))?;
+    // SAFETY: an all-zero statvfs is a valid value of a plain C struct.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated string and `st` a valid out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let frsize = if st.f_frsize != 0 { st.f_frsize } else { st.f_bsize } as u64;
+    Ok(FsSpace { total: st.f_blocks as u64 * frsize, avail: st.f_bavail as u64 * frsize })
+}
+
 // ─────────────────────── getrandom backend ──────────────────────
 
 static URANDOM: OnceLock<io::Result<File>> = OnceLock::new();
