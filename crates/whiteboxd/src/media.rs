@@ -122,8 +122,13 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
     let mut scratch = Vec::new();
     let mut fatal: Option<(&str, String)> = None;
 
+    let mut pass_start = Instant::now();
+    let mut poll_wait = Duration::ZERO;
     'main: while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
+        // Busy time of the previous pass (excludes the poll wait, measured below).
+        stats.note_pass(busy_since(pass_start, now, &mut poll_wait));
+        pass_start = now;
 
         // 1. Drain every viewer: transmits, events, next timeout.
         let mut next_wake = now + Duration::from_millis(500);
@@ -187,7 +192,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         if opus.is_some() {
             wait = wait.min(10);
         }
+        let waited = Instant::now();
         or_fatal!(fatal, 'main, "poll", wb_os::poll_readable(&mut fds, wait.max(0)));
+        poll_wait += waited.elapsed();
         let now = Instant::now();
 
         // 3. Signaling.
@@ -386,7 +393,14 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
             let _ = std::fs::write(HEARTBEAT_FILE, heartbeat.to_string());
             if let Some(limit) = opts.stall_after {
                 if cam.video().is_some() && now.duration_since(last_video) >= limit {
-                    log::error!("media: no video frame for {:?}; exiting for a restart", now.duration_since(last_video));
+                    log::error!(
+                        "media: no video frame for {:?} (night {:?}, {} viewers, {} in playback, slowest recent pass {:?}); exiting for a restart",
+                        now.duration_since(last_video),
+                        cam.night().and_then(|n| n.mode()),
+                        peers.len(),
+                        peers.iter().filter(|p| p.playback.is_some()).count(),
+                        stats.max_pass,
+                    );
                     drop(peers);
                     drop(rec); // closes the open segment cleanly
                     std::process::exit(EXIT_STALLED);
@@ -602,11 +616,22 @@ struct Stats {
     frames: u64,
     tx_bytes: u64,
     rx_bytes: u64,
+    /// Longest loop pass (excluding the poll wait) since the last report.
+    max_pass: Duration,
+}
+
+/// Wall time of a loop pass minus what it spent waiting in poll (consumed).
+fn busy_since(start: Instant, now: Instant, poll_wait: &mut Duration) -> Duration {
+    now.duration_since(start).saturating_sub(std::mem::take(poll_wait))
 }
 
 impl Stats {
     fn new() -> Self {
-        Self { since: Instant::now(), cpu0: wb_os::process_cpu_time(), frames: 0, tx_bytes: 0, rx_bytes: 0 }
+        Self { since: Instant::now(), cpu0: wb_os::process_cpu_time(), frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO }
+    }
+
+    fn note_pass(&mut self, busy: Duration) {
+        self.max_pass = self.max_pass.max(busy);
     }
 
     fn maybe_report(&mut self, now: Instant, peers: &[Peer], rec: Option<&Recorder>) {
@@ -629,14 +654,15 @@ impl Stats {
             )
         });
         log::info!(
-            "stats: cpu {:.0}% | {:.1} fps | viewers {} ({} playing) | tx {:.0} kbps rx {:.0} kbps{rec_line}",
+            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | viewers {} ({} playing) | tx {:.0} kbps rx {:.0} kbps{rec_line}",
             (cpu - self.cpu0).as_secs_f64() / secs * 100.0,
             self.frames as f64 / secs,
+            self.max_pass.as_millis(),
             peers.iter().filter(|p| p.connected).count(),
             peers.iter().filter(|p| p.playback.is_some()).count(),
             self.tx_bytes as f64 * 8.0 / 1000.0 / secs,
             self.rx_bytes as f64 * 8.0 / 1000.0 / secs,
         );
-        *self = Self { since: now, cpu0: cpu, frames: 0, tx_bytes: 0, rx_bytes: 0 };
+        *self = Self { since: now, cpu0: cpu, frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO };
     }
 }
