@@ -41,6 +41,28 @@ pub struct Options {
     pub stall_after: Option<Duration>,
 }
 
+/// Describe an error without trusting its string fields. A loop error once
+/// carried a `&'static str` with a ~1.98 GB length (memory corruption), and
+/// `to_string()` aborted on the allocation. Print each string's address and
+/// length (resolvable against the binary's .rodata) and its text only when
+/// the length is sane.
+fn describe_error(e: &wb_core::Error) -> String {
+    fn s(v: &'static str) -> String {
+        if v.len() <= 128 {
+            format!("{v:?}")
+        } else {
+            format!("<corrupt &str at {:p}, len {}>", v.as_ptr(), v.len())
+        }
+    }
+    match e {
+        wb_core::Error::Hardware { op, code } => format!("hardware: {} failed ({code})", s(op)),
+        wb_core::Error::Io(io) => format!("io: kind {:?}, os error {:?}", io.kind(), io.raw_os_error()),
+        wb_core::Error::Busy(w) => format!("busy: {}", s(w)),
+        wb_core::Error::Invalid(w) => format!("invalid: {}", s(w)),
+        wb_core::Error::Unsupported(w) => format!("unsupported: {}", s(w)),
+    }
+}
+
 /// Exit status after a video stall. The supervisor restarts us.
 pub const EXIT_STALLED: i32 = 3;
 /// Exit status after a hardware/OS error inside the media loop.
@@ -54,7 +76,9 @@ macro_rules! or_fatal {
         match $e {
             Ok(v) => v,
             Err(e) => {
-                $fatal = Some(($what, e.to_string()));
+                // Name the call first: formatting a corrupted error has aborted us.
+                log::error!("media: {} returned an error", $what);
+                $fatal = Some(($what, describe_error(&e)));
                 break $label;
             }
         }
@@ -193,7 +217,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
             wait = wait.min(10);
         }
         let waited = Instant::now();
-        or_fatal!(fatal, 'main, "poll", wb_os::poll_readable(&mut fds, wait.max(0)));
+        or_fatal!(fatal, 'main, "poll", wb_os::poll_readable(&mut fds, wait.max(0)).map_err(wb_core::Error::Io));
         poll_wait += waited.elapsed();
         let now = Instant::now();
 
