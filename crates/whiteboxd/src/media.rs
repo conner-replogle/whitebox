@@ -160,6 +160,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                 }
             }
         }
+        // A viewer can report Gone more than once in one poll (ICE Disconnected,
+        // then Closed or an rtc error): removing its index twice panicked.
+        // Indices were pushed in ascending order, so duplicates are adjacent.
+        gone.dedup();
         for i in gone.into_iter().rev() {
             let p = peers.remove(i);
             log::info!("media: viewer {} left ({} remaining)", p.session, peers.len());
