@@ -121,6 +121,18 @@ pub fn set_send_buffer(fd: RawFd, bytes: usize) -> io::Result<usize> {
     Ok(got.max(0) as usize)
 }
 
+// ──────────────────────────── threads ───────────────────────────
+
+/// Lower the calling thread's CPU priority (Linux per-thread nice, +10), for
+/// background work that must not compete with the media loop on a single core.
+pub fn lower_thread_priority() {
+    // SAFETY: plain syscalls on the calling thread's own id; no pointers.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+    }
+}
+
 // ──────────────────────────── filesystems ───────────────────────
 
 /// Size and free space of the filesystem holding a path, in bytes.

@@ -151,6 +151,7 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
     // media loop and the recorder thread; after startup has settled.
     if let Some(dir) = s.rec.as_ref().map(|r| r.dir.clone()) {
         let _ = std::thread::Builder::new().name("indexer".into()).spawn(move || {
+            wb_os::lower_thread_priority();
             std::thread::sleep(Duration::from_secs(30));
             let t = std::time::Instant::now();
             let n = wb_media::store::build_missing_indexes(&dir);

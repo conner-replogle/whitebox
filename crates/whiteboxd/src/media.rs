@@ -119,6 +119,18 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         .ok_or(wb_core::Error::Invalid("DTLS certificate generation failed"))?;
     log::info!("media: DTLS certificate generated in {:?}", t.elapsed());
 
+    // Ready-made Rtc instances, so answering a viewer doesn't stall the loop for
+    // the ~250 ms str0m spends creating one (measured). A low-priority thread keeps
+    // two spares; when it can't keep up the loop builds one inline, as before.
+    let (spare_tx, spares) = std::sync::mpsc::sync_channel::<str0m::Rtc>(2);
+    {
+        let cert = dtls_cert.clone();
+        std::thread::Builder::new().name("rtc-pool".into()).spawn(move || {
+            wb_os::lower_thread_priority();
+            while spare_tx.send(Peer::new_rtc(&cert)).is_ok() {}
+        })?;
+    }
+
     let mut stun = Stun::new();
     let mut stun_addr: Option<SocketAddr> = None;
     let mut next_stun = Instant::now();
@@ -264,9 +276,17 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                         continue;
                     }
                     let t = Instant::now();
-                    match Peer::answer(session.clone(), &sdp, host, stun.mapped, &dtls_cert) {
+                    let (rtc, pooled) = match spares.try_recv() {
+                        Ok(rtc) => (rtc, true),
+                        Err(_) => (Peer::new_rtc(&dtls_cert), false),
+                    };
+                    match Peer::answer(session.clone(), &sdp, host, stun.mapped, rtc) {
                         Ok((peer, answer)) => {
-                            log::info!("media: answering viewer {session} (answer built in {:?})", t.elapsed());
+                            log::info!(
+                                "media: answering viewer {session} (answer built in {:?}, {})",
+                                t.elapsed(),
+                                if pooled { "pooled rtc" } else { "rtc built inline" }
+                            );
                             peers.push(peer);
                             let _ = sig.tx.send(FromMedia::Answer { to: from, session, sdp: answer });
                         }

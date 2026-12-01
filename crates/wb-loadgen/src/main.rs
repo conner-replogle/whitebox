@@ -45,6 +45,10 @@ struct Phase {
 }
 
 fn main() {
+    // WB_LOADGEN_LOG=str0m=debug,dimpl=debug prints the WebRTC stack's own log.
+    if let Ok(filter) = std::env::var("WB_LOADGEN_LOG") {
+        tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new(filter)).with_writer(std::io::stderr).init();
+    }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut opt = |name: &str, default: &str| -> String {
         match args.iter().position(|a| a == name) {

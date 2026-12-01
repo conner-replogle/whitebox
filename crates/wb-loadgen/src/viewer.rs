@@ -186,7 +186,7 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
                 HubMsg::Answer { session: s, sdp } if s == session => {
                     r.answer_ms = Some(ms(offer_at.elapsed()));
                     if trace {
-                        let cands: Vec<&str> = sdp.lines().filter(|l| l.starts_with("a=candidate")).collect();
+                        let cands: Vec<&str> = sdp.lines().filter(|l| l.starts_with("a=candidate") || l.starts_with("a=setup")).collect();
                         eprintln!("    [{}] +{:>5.0} ms answer, candidates {cands:?}", r.name, r.answer_ms.unwrap_or(0.0));
                     }
                     let answer = SdpAnswer::from_sdp_string(&sdp).map_err(|e| format!("bad answer: {e}"))?;

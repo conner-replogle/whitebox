@@ -43,11 +43,22 @@ pub enum PeerEvent {
 }
 
 impl Peer {
-    /// `cert` is generated once per process: creating one per viewer (ECDSA in
-    /// software on this core) was part of a 0.4-2 s connection setup.
-    pub fn answer(session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>, cert: &DtlsCert) -> Result<(Peer, String), String> {
+    /// A fresh `Rtc` for one viewer. Costs ~250 ms of CPU on the camera (str0m's
+    /// DTLS instance setup in software), so the media loop takes these from a
+    /// pool built ahead of time on a background thread (see media.rs).
+    /// `cert` is shared by every viewer of the process.
+    pub fn new_rtc(cert: &DtlsCert) -> Rtc {
+        Rtc::builder().set_rtp_mode(false).set_dtls_cert(cert.clone()).build(Instant::now())
+    }
+
+    pub fn answer(session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>, mut rtc: Rtc) -> Result<(Peer, String), String> {
         let now = Instant::now();
-        let mut rtc = Rtc::builder().set_rtp_mode(false).set_dtls_cert(cert.clone()).build(now);
+        // A pooled Rtc may have been built long ago, and its DTLS clock (dimpl's
+        // `last_now`) is the build instant until it sees a timeout. The handshake
+        // deadline (40 s) and retransmit timers are armed from that clock, so a
+        // spare older than 40 s failed every handshake ("DTLS error: timeout:
+        // connect"). Nothing is armed yet, so moving the clock to now is enough.
+        let _ = rtc.handle_input(str0m::Input::Timeout(now));
         rtc.add_local_candidate(Candidate::host(host, Protocol::Udp).map_err(|e| format!("host candidate: {e}"))?);
         if let Some(public) = srflx {
             if let Ok(c) = Candidate::server_reflexive(public, host, Protocol::Udp) {
@@ -55,7 +66,7 @@ impl Peer {
             }
         }
         let offer = SdpOffer::from_sdp_string(offer_sdp).map_err(|e| format!("bad offer: {e}"))?;
-        let answer = rtc.sdp_api().accept_offer(offer).map_err(|e| format!("accept offer: {e}"))?;
+        let answer_sdp = rtc.sdp_api().accept_offer(offer).map_err(|e| format!("accept offer: {e}"))?.to_sdp_string();
         let peer = Peer {
             session,
             rtc,
@@ -68,7 +79,7 @@ impl Peer {
             created: now,
             playback: None,
         };
-        Ok((peer, answer.to_sdp_string()))
+        Ok((peer, answer_sdp))
     }
 
     /// Drain str0m: collect transmits and events. Returns the next wakeup.
