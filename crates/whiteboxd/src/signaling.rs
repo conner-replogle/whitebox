@@ -177,12 +177,13 @@ impl Worker {
         let mut last_announce = Instant::now();
         self.build = None;
         loop {
-            // After setup: tell the phone it owns the camera until it confirms.
-            if last_announce.elapsed() > Duration::from_secs(3) {
+            // After reading a setup code: hello at its rendezvous until the phone claims us.
+            if last_announce.elapsed() > Duration::from_secs(2) {
                 last_announce = Instant::now();
-                let announcement = self.trust().setup_announcement();
-                if let Some(a) = announcement {
-                    self.act(&mut ws, a)?;
+                let hello = self.trust().setup_hello();
+                if let Some((to, hello)) = hello {
+                    let f = HubFrame::new(HubMsg::SetupHello { hello }).to(to);
+                    ws.send(Message::text(f.encode())).map_err(|e| format!("send: {e}"))?;
                 }
             }
             loop {

@@ -3,9 +3,10 @@
 //! (docs/security.md). On while the camera has no owner, or for 5 minutes
 //! after the button is held for 5 s (thingino-button touches [`SETUP_FLAG`]).
 //!
-//! The media loop snaps a frame about once a second (cheap for it); a
-//! low-priority thread searches it for QR codes (slow on this core) so video
-//! never waits on decoding.
+//! The media loop snaps a frame about three times a second (a copy, cheap
+//! for it); a low-priority thread searches a half-resolution copy for QR codes
+//! (rxing, a ZXing port) so video never waits on decoding. The code is
+//! small (QR version 3–5) so a blurry close-up still reads.
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,7 +16,7 @@ use wb_trust::setup::SetupCode;
 /// Touched by thingino-button when the button is held for 5 seconds.
 pub const SETUP_FLAG: &str = "/run/whitebox/setup";
 const FLAG_FOR: Duration = Duration::from_secs(5 * 60);
-const SNAP_EVERY: Duration = Duration::from_millis(900);
+const SNAP_EVERY: Duration = Duration::from_millis(350);
 
 pub enum Event {
     Entered,
@@ -37,7 +38,15 @@ pub struct Setup {
     snap: Vec<u8>,
     next: Instant,
     active: bool,
+    /// Exposure: the camera's own AE target, restored when setup ends.
+    ae_default: Option<u8>,
+    /// Snaps taken in setup mode (cycles the exposure target).
+    snaps: u32,
 }
+
+/// AE targets to cycle through, relative to darkest: a phone screen in a dark
+/// room is far brighter than the room, and the normal target blows it out.
+const AE_CYCLE: [Option<u8>; 3] = [None, Some(48), Some(16)];
 
 impl Setup {
     pub fn spawn() -> std::io::Result<Self> {
@@ -50,7 +59,14 @@ impl Setup {
             for f in frame_rx {
                 let t = Instant::now();
                 let found = decode(&f);
-                if searched % 60 == 0 {
+                // Diagnostics: `touch /run/whitebox/setup-dump` keeps the last
+                // frames searched as /tmp/setup-N.pgm (what the camera sees).
+                if std::path::Path::new("/run/whitebox/setup-dump").exists() {
+                    let mut pgm = format!("P5\n{} {}\n255\n", f.width, f.height).into_bytes();
+                    pgm.extend_from_slice(&f.luma);
+                    let _ = std::fs::write(format!("/tmp/setup-{}.pgm", searched % 4), pgm);
+                }
+                if searched % 100 == 0 {
                     log::info!("setup: searching for a code ({}x{} frame in {:?})", f.width, f.height, t.elapsed());
                 }
                 searched = searched.wrapping_add(1);
@@ -67,12 +83,12 @@ impl Setup {
                 }
             }
         })?;
-        Ok(Self { frames, results, snap: Vec::new(), next: Instant::now(), active: false })
+        Ok(Self { frames, results, snap: Vec::new(), next: Instant::now(), active: false, ae_default: None, snaps: 0 })
     }
 
-    /// Run about once a second from the media loop. `owned` says whether the
-    /// camera has an owner (asked only when due).
-    pub fn tick(&mut self, now: Instant, cam: &mut PanV3, owned: impl FnOnce() -> bool) -> Option<Event> {
+    /// Run from the media loop. `waiting` says whether the camera wants a
+    /// setup code on its own (no owner, and none read yet); asked only when due.
+    pub fn tick(&mut self, now: Instant, cam: &mut PanV3, waiting: impl FnOnce() -> bool) -> Option<Event> {
         if let Ok(r) = self.results.try_recv() {
             return Some(match r {
                 Ok(code) => Event::Code(code),
@@ -83,27 +99,41 @@ impl Setup {
             return None;
         }
         self.next = now + SNAP_EVERY;
-        let want = !owned() || flag_is_fresh();
+        let want = waiting() || flag_is_fresh();
         if want != self.active {
             self.active = want;
+            if !want {
+                self.restore_exposure(cam);
+            }
             return Some(if want { Event::Entered } else { Event::Left });
         }
         if !want {
             return None;
         }
+        // Change the exposure target every other snap (AE needs a moment to
+        // settle), so some frames suit a bright screen and some the room.
+        self.snaps = self.snaps.wrapping_add(1);
+        if self.snaps % 2 == 0 {
+            if let Some(isp) = cam.isp() {
+                let default = *self.ae_default.get_or_insert_with(|| isp.ae_comp().unwrap_or(128));
+                let target = AE_CYCLE[(self.snaps as usize / 2) % AE_CYCLE.len()].unwrap_or(default);
+                let _ = isp.set_ae_comp(target);
+            }
+        }
         let video = cam.video()?;
         match video.snap_luma(&mut self.snap) {
             Ok((w, h)) => {
-                // Half resolution is plenty for a phone held up to the lens, and
-                // four times less work for the decoder.
+                // Half resolution (2×2 average): a quarter of the decoding work, and
+                // the code's modules are still several pixels wide.
                 let (w, h) = (w as usize, h as usize);
                 let (hw, hh) = (w / 2, h / 2);
                 let mut luma = Vec::with_capacity(hw * hh);
                 for y in 0..hh {
-                    let row = &self.snap[y * 2 * w..y * 2 * w + w];
-                    luma.extend(row.iter().step_by(2));
+                    let (r0, r1) = (&self.snap[2 * y * w..2 * y * w + w], &self.snap[(2 * y + 1) * w..(2 * y + 1) * w + w]);
+                    luma.extend((0..hw).map(|x| ((r0[2 * x] as u16 + r0[2 * x + 1] as u16 + r1[2 * x] as u16 + r1[2 * x + 1] as u16) / 4) as u8));
                 }
-                match self.frames.try_send(Frame { luma, width: hw, height: hh }) {
+                let frame = Frame { luma, width: hw, height: hh };
+                match self.frames.try_send(frame) {
                     Ok(()) | Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => log::error!("setup: decoder thread is gone"),
                 }
@@ -118,8 +148,15 @@ impl Setup {
     }
 
     /// Setup finished (or was abandoned): leave setup mode.
-    pub fn done(&mut self) {
+    pub fn done(&mut self, cam: &mut PanV3) {
         let _ = std::fs::remove_file(SETUP_FLAG);
+        self.restore_exposure(cam);
+    }
+
+    fn restore_exposure(&mut self, cam: &mut PanV3) {
+        if let (Some(d), Some(isp)) = (self.ae_default.take(), cam.isp()) {
+            let _ = isp.set_ae_comp(d);
+        }
     }
 }
 
@@ -131,10 +168,13 @@ fn flag_is_fresh() -> bool {
         .is_some_and(|age| age < FLAG_FOR)
 }
 
-/// Every QR code's text in the frame.
+/// The QR code's text in the frame, if one reads.
 fn decode(f: &Frame) -> Vec<String> {
-    let mut img = rqrr::PreparedImage::prepare_from_greyscale(f.width, f.height, |x, y| f.luma[y * f.width + x]);
-    img.detect_grids().into_iter().filter_map(|g| g.decode().ok().map(|(_, text)| text)).collect()
+    let mut hints = rxing::DecodeHints::default().with(rxing::DecodeHintValue::TryHarder(true));
+    match rxing::helpers::detect_in_luma_with_hints(f.luma.clone(), f.width as u32, f.height as u32, Some(rxing::BarcodeFormat::QR_CODE), &mut hints) {
+        Ok(r) => vec![r.getText().to_string()],
+        Err(_) => vec![],
+    }
 }
 
 /// Join the Wi-Fi network a setup code names, unless already on it. Changing
@@ -179,6 +219,8 @@ pub struct Tones {
 pub enum Tone {
     /// Setup mode is on: show the code.
     Ready,
+    /// Still looking (every few seconds in setup mode).
+    Tick,
     /// Read the code; set up.
     Success,
     /// Read a code that can't be used.
@@ -193,6 +235,7 @@ impl Tones {
     pub fn play(&mut self, t: Tone) {
         let notes: &[(f32, u32)] = match t {
             Tone::Ready => &[(660.0, 120), (0.0, 60), (880.0, 160)],
+            Tone::Tick => &[(1320.0, 40)],
             Tone::Success => &[(660.0, 110), (0.0, 40), (880.0, 110), (0.0, 40), (1175.0, 220)],
             Tone::Error => &[(330.0, 180), (0.0, 80), (262.0, 320)],
         };

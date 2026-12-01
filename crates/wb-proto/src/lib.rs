@@ -119,6 +119,11 @@ pub enum HubMsg {
     /// closes the sockets of devices no longer listed.
     Devices { devices: Vec<HubDevice> },
 
+    /// Setup: camera → the phone waiting at `to: "rv:<rendezvous>"`. The
+    /// camera's info, sealed with a key derived from the setup code's secret
+    /// (see wb-trust setup.rs).
+    SetupHello { hello: String },
+
     /// A message type this build doesn't know (newer peer). Ignore it.
     #[serde(other)]
     Unknown,
@@ -220,8 +225,8 @@ pub enum SealedMsg {
     // device → camera
     Offer { session: String, sdp: String },
     Hangup { session: String },
-    /// The phone that set the camera up got `paired` (stops the camera repeating it).
-    SetupDone,
+    /// Setup: claim the camera with the secret from the setup code it read.
+    Claim { secret: String, device: DeviceInfo },
     /// Ask to join, with the secret from an owner's invite.
     Join { secret: String, device: DeviceInfo },
 
@@ -233,15 +238,8 @@ pub enum SealedMsg {
         code: ErrorCode,
         message: String,
     },
-    /// Pairing finished, or a join was approved. After setup (the camera read
-    /// the phone's QR code) it carries that code's secret: the phone's proof
-    /// that this camera, and no one else, read it.
-    Paired {
-        camera: CameraInfo,
-        role: DeviceRole,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        setup: Option<String>,
-    },
+    /// Setup or a join finished: the device is registered.
+    Paired { camera: CameraInfo, role: DeviceRole },
     JoinPending { request_id: String, safety: String },
     JoinDenied { request_id: String },
     /// To owners: someone asks to join.

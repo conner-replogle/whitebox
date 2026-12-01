@@ -31,6 +31,8 @@ interface Attachment {
 	/** Guests: when the socket must close (ms), and frames sent so far. */
 	expires?: number;
 	frames?: number;
+	/** Guests mid-setup: the rendezvous they wait at. */
+	rv?: string;
 }
 
 const GUEST_MAX = 4;
@@ -114,6 +116,8 @@ export class Hub extends DurableObject<HubEnv> {
 			}
 			case "guest": {
 				id = `g-${crypto.randomUUID()}`;
+				// A phone mid-setup waits at the rendezvous its setup code names.
+				const rv = req.headers.get("X-Rendezvous");
 				const guests = this.ctx.getWebSockets("guest");
 				// Oldest first: make room for this one.
 				for (const old of guests.slice(0, Math.max(0, guests.length - GUEST_MAX + 1))) {
@@ -121,7 +125,7 @@ export class Hub extends DurableObject<HubEnv> {
 						old.close(4008, "too many guests");
 					} catch {}
 				}
-				attachment = { kind, id, expires: Date.now() + GUEST_TTL_MS, frames: 0 };
+				attachment = { kind, id, expires: Date.now() + GUEST_TTL_MS, frames: 0, ...(rv ? { rv } : {}) };
 				const alarm = await this.ctx.storage.getAlarm();
 				if (alarm == null || alarm > attachment.expires!) await this.ctx.storage.setAlarm(attachment.expires!);
 				break;
@@ -131,7 +135,9 @@ export class Hub extends DurableObject<HubEnv> {
 		}
 
 		const [client, server] = Object.values(new WebSocketPair());
-		this.ctx.acceptWebSocket(server, [tagOf(attachment.kind, id), attachment.kind]);
+		const tags = [tagOf(attachment.kind, id), attachment.kind];
+		if (attachment.rv) tags.push(`rv:${attachment.rv}`);
+		this.ctx.acceptWebSocket(server, tags);
 		server.serializeAttachment(attachment);
 
 		// The build of *this object instance*: during a rollout a new Worker can
@@ -195,6 +201,19 @@ export class Hub extends DurableObject<HubEnv> {
 			case "devices":
 				if (me.kind !== "camera") return this.error(ws, "unauthorized", "only a camera publishes devices");
 				return this.setRegistry(me.id, frame.devices);
+			case "setup_hello": {
+				// Camera → the phone waiting at a setup rendezvous (opaque to us).
+				if (me.kind !== "camera") return this.error(ws, "unauthorized", "only a camera says setup hello");
+				const to = frame.to ?? "";
+				if (!/^rv:[A-Za-z0-9_-]{8,32}$/.test(to)) return this.error(ws, "bad_request", "bad rendezvous");
+				const out = JSON.stringify({ v: VERSION, type: "setup_hello", to, from: me.id, hello: frame.hello });
+				for (const t of this.ctx.getWebSockets(to)) {
+					try {
+						t.send(out);
+					} catch {}
+				}
+				return;
+			}
 			case "sealed":
 				break;
 			default:

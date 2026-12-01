@@ -1,17 +1,29 @@
-//! The setup code: a QR code the phone shows the camera's lens while the
-//! camera is in setup mode (new, or after holding its button for 5 s).
+//! Setup: the camera reads a QR code the phone shows its lens (docs/security.md).
 //!
-//! `whitebox://setup?v=2&n=<phone name>&m=<model>&k=<sig key>&e=<kem key>&s=<secret>[&w=<wifi ssid>&p=<wifi password>]`
+//! The code is small, so a fixed-focus lens can read it from a blurry phone
+//! held close: `WB2:<secret>[:<wifi ssid>:<wifi password>]` (secret: 16 random
+//! bytes, b64u; ssid and password percent-encoded). About 30–70 characters,
+//! QR version 3–5.
 //!
-//! Keys are compressed P-256 points (33 bytes, b64u) to keep the code small
-//! enough for the camera to read from a phone screen; `s` is 16 random bytes
-//! (b64u) that the camera echoes back in `paired` so the phone knows which
-//! camera read its code. Values are percent-encoded. Holding the phone up to
-//! the camera is the proof of physical presence that makes it the owner.
-use p256::ecdsa::VerifyingKey;
-use wb_proto::DeviceInfo;
+//! The secret is the trust anchor, shared only through the lens. From it:
+//! * `rendezvous` = b64u(HKDF(secret, "whitebox.v2 setup rendezvous")[..12]):
+//!   where the phone waits on the hub (a guest socket tagged with it);
+//! * `key` = HKDF(secret, "whitebox.v2 setup key"): the camera's hello (its
+//!   [`CameraInfo`], keys included) is AES-256-GCM-sealed with it, so only the
+//!   phone that made the code can read or forge it.
+//!
+//! The phone then claims the camera with a normal sealed box carrying the
+//! secret and its [`wb_proto::DeviceInfo`] (`SealedMsg::Claim`).
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use wb_proto::CameraInfo;
 
-use crate::{b64u, from_b64u, key_id, Error, Result};
+use crate::{b64u, from_b64u, Error, Result};
+
+pub const PREFIX: &str = "WB2:";
+const HELLO_AAD: &[u8] = b"whitebox.v2 setup hello";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wifi {
@@ -21,23 +33,60 @@ pub struct Wifi {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupCode {
-    pub device: DeviceInfo,
+    /// 16 bytes, b64u.
     pub secret: String,
     pub wifi: Option<Wifi>,
 }
 
-pub const PREFIX: &str = "whitebox://setup?";
-
-/// Uncompressed (65-byte X9.63) form of a P-256 point given in either form.
-pub fn uncompressed(point: &[u8]) -> Result<Vec<u8>> {
-    let key = VerifyingKey::from_sec1_bytes(point).map_err(|_| Error::Encoding("P-256 point"))?;
-    Ok(key.to_sec1_point(false).as_bytes().to_vec())
+fn derive(secret: &[u8], info: &[u8], out: &mut [u8]) {
+    Hkdf::<Sha256>::new(None, secret).expand(info, out).expect("HKDF output length");
 }
 
-/// Compressed (33-byte) form of a P-256 point.
-pub fn compressed(point: &[u8]) -> Result<Vec<u8>> {
-    let key = VerifyingKey::from_sec1_bytes(point).map_err(|_| Error::Encoding("P-256 point"))?;
-    Ok(key.to_sec1_point(true).as_bytes().to_vec())
+fn secret_bytes(secret: &str) -> Result<Vec<u8>> {
+    let s = from_b64u(secret)?;
+    if s.len() != 16 {
+        return Err(Error::Encoding("setup secret"));
+    }
+    Ok(s)
+}
+
+/// Where the phone waits on the hub for the camera's hello.
+pub fn rendezvous(secret: &str) -> Result<String> {
+    let mut r = [0u8; 12];
+    derive(&secret_bytes(secret)?, b"whitebox.v2 setup rendezvous", &mut r);
+    Ok(b64u(&r))
+}
+
+fn cipher(secret: &str) -> Result<Aes256Gcm> {
+    let mut k = [0u8; 32];
+    derive(&secret_bytes(secret)?, b"whitebox.v2 setup key", &mut k);
+    Aes256Gcm::new_from_slice(&k).map_err(|_| Error::Encoding("setup key"))
+}
+
+/// The camera's hello: `b64u(nonce[12] ‖ AES-256-GCM(camera info JSON))`.
+pub fn seal_hello(secret: &str, camera: &CameraInfo) -> Result<String> {
+    let nonce: [u8; 12] = crate::random();
+    let body = serde_json::to_vec(camera).expect("serializes");
+    let ct = cipher(secret)?
+        .encrypt(&nonce.into(), Payload { msg: &body, aad: HELLO_AAD })
+        .map_err(|_| Error::Encoding("setup hello"))?;
+    Ok(b64u(&[&nonce[..], &ct].concat()))
+}
+
+/// The phone's side (and tests): open a hello and check the camera's id is
+/// its key's id.
+pub fn open_hello(secret: &str, sealed: &str) -> Result<CameraInfo> {
+    let b = from_b64u(sealed)?;
+    if b.len() < 12 + 16 {
+        return Err(Error::Open);
+    }
+    let nonce: [u8; 12] = b[..12].try_into().expect("12 bytes");
+    let pt = cipher(secret)?.decrypt(&nonce.into(), Payload { msg: &b[12..], aad: HELLO_AAD }).map_err(|_| Error::Open)?;
+    let cam: CameraInfo = serde_json::from_slice(&pt).map_err(|_| Error::Open)?;
+    if crate::key_id(&from_b64u(&cam.sig_pub)?) != cam.id {
+        return Err(Error::Rejected("camera id is not its key id".into()));
+    }
+    Ok(cam)
 }
 
 fn percent_decode(s: &str) -> Result<String> {
@@ -45,20 +94,13 @@ fn percent_decode(s: &str) -> Result<String> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        match b[i] {
-            b'%' => {
-                let hex = s.get(i + 1..i + 3).ok_or(Error::Encoding("percent escape"))?;
-                out.push(u8::from_str_radix(hex, 16).map_err(|_| Error::Encoding("percent escape"))?);
-                i += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3).ok_or(Error::Encoding("percent escape"))?;
+            out.push(u8::from_str_radix(hex, 16).map_err(|_| Error::Encoding("percent escape"))?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
         }
     }
     String::from_utf8(out).map_err(|_| Error::Encoding("utf-8"))
@@ -67,7 +109,7 @@ fn percent_decode(s: &str) -> Result<String> {
 fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b' ' => (b as char).to_string(),
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -75,56 +117,29 @@ fn percent_encode(s: &str) -> String {
 
 impl SetupCode {
     pub fn parse(text: &str) -> Result<SetupCode> {
-        let query = text.trim().strip_prefix(PREFIX).ok_or(Error::Encoding("not a whitebox setup code"))?;
-        let mut get = std::collections::HashMap::new();
-        for kv in query.split('&') {
-            if let Some((k, v)) = kv.split_once('=') {
-                get.insert(k, percent_decode(v)?);
-            }
-        }
-        let field = |k: &str| get.get(k).cloned().ok_or(Error::Encoding("setup code field missing"));
-        if field("v")? != "2" {
-            return Err(Error::Encoding("unsupported setup code version"));
-        }
-        let sig = uncompressed(&from_b64u(&field("k")?)?)?;
-        let kem = uncompressed(&from_b64u(&field("e")?)?)?;
-        let secret = field("s")?;
-        if from_b64u(&secret)?.len() != 16 {
-            return Err(Error::Encoding("setup secret"));
-        }
-        let name: String = field("n").unwrap_or_else(|_| "iPhone".into()).chars().take(64).collect();
-        let model: String = get.get("m").cloned().unwrap_or_default().chars().take(64).collect();
-        let wifi = match get.get("w") {
-            Some(ssid) if !ssid.is_empty() => {
-                let password = get.get("p").cloned().unwrap_or_default();
+        let rest = text.trim().strip_prefix(PREFIX).ok_or(Error::Encoding("not a whitebox setup code"))?;
+        let mut parts = rest.split(':');
+        let secret = parts.next().unwrap_or_default().to_string();
+        secret_bytes(&secret)?;
+        let wifi = match (parts.next(), parts.next()) {
+            (Some(ssid), Some(pass)) if !ssid.is_empty() => {
+                let (ssid, password) = (percent_decode(ssid)?, percent_decode(pass)?);
                 if ssid.len() > 32 || !(password.is_empty() || (8..=63).contains(&password.len())) {
                     return Err(Error::Encoding("Wi-Fi name or password"));
                 }
-                Some(Wifi { ssid: ssid.clone(), password })
+                Some(Wifi { ssid, password })
             }
-            _ => None,
+            (None, None) => None,
+            _ => return Err(Error::Encoding("Wi-Fi name or password")),
         };
-        Ok(SetupCode {
-            device: DeviceInfo { id: key_id(&sig), name, model, sig_pub: b64u(&sig), kem_pub: b64u(&kem) },
-            secret,
-            wifi,
-        })
+        Ok(SetupCode { secret, wifi })
     }
 
-    /// The code's text (the phone makes these; used in tests).
-    pub fn encode(&self) -> Result<String> {
-        let mut s = format!(
-            "{PREFIX}v=2&n={}&m={}&k={}&e={}&s={}",
-            percent_encode(&self.device.name),
-            percent_encode(&self.device.model),
-            b64u(&compressed(&from_b64u(&self.device.sig_pub)?)?),
-            b64u(&compressed(&from_b64u(&self.device.kem_pub)?)?),
-            self.secret
-        );
-        if let Some(w) = &self.wifi {
-            s += &format!("&w={}&p={}", percent_encode(&w.ssid), percent_encode(&w.password));
+    pub fn encode(&self) -> String {
+        match &self.wifi {
+            Some(w) => format!("{PREFIX}{}:{}:{}", self.secret, percent_encode(&w.ssid), percent_encode(&w.password)),
+            None => format!("{PREFIX}{}", self.secret),
         }
-        Ok(s)
     }
 }
 
@@ -133,43 +148,41 @@ mod tests {
     use super::*;
     use crate::Identity;
 
-    fn code(wifi: Option<Wifi>) -> SetupCode {
+    fn camera() -> CameraInfo {
         let id = Identity::generate();
-        SetupCode {
-            device: DeviceInfo {
-                id: id.id(),
-                name: "Conner's iPhone & co".into(),
-                model: "iPhone18,1".into(),
-                sig_pub: b64u(id.sig_pub()),
-                kem_pub: b64u(id.kem_pub()),
-            },
-            secret: b64u(&[3; 16]),
-            wifi,
-        }
+        CameraInfo { id: id.id(), hub_id: "pan".into(), name: "Pan v3".into(), sig_pub: b64u(id.sig_pub()), kem_pub: b64u(id.kem_pub()) }
     }
 
     #[test]
     fn round_trip() {
-        for wifi in [None, Some(Wifi { ssid: "the Matrix ☕".into(), password: "pa&ss=w%rd!".into() })] {
-            let c = code(wifi);
-            let text = c.encode().unwrap();
-            assert_eq!(SetupCode::parse(&text).unwrap(), c);
+        for wifi in [None, Some(Wifi { ssid: "the Matrix: ☕".into(), password: "pa:ss%w0rd!".into() })] {
+            let c = SetupCode { secret: b64u(&[3; 16]), wifi };
+            assert_eq!(SetupCode::parse(&c.encode()).unwrap(), c);
         }
     }
 
     #[test]
-    fn small_enough_for_a_qr_code() {
-        let text = code(Some(Wifi { ssid: "a-typical-network".into(), password: "correcthorsebattery".into() })).encode().unwrap();
-        assert!(text.len() < 260, "{} chars", text.len());
+    fn small() {
+        let c = SetupCode { secret: b64u(&[3; 16]), wifi: Some(Wifi { ssid: "a-typical-network".into(), password: "correcthorsebattery".into() }) };
+        assert!(c.encode().len() <= 70, "{}", c.encode());
+    }
+
+    #[test]
+    fn hello_needs_the_secret() {
+        let (s, other) = (b64u(&[1; 16]), b64u(&[2; 16]));
+        let cam = camera();
+        let h = seal_hello(&s, &cam).unwrap();
+        assert_eq!(open_hello(&s, &h).unwrap(), cam);
+        assert_eq!(open_hello(&other, &h).unwrap_err(), Error::Open);
+        assert_ne!(rendezvous(&s).unwrap(), rendezvous(&other).unwrap());
+        assert_eq!(rendezvous(&s).unwrap().len(), 16);
     }
 
     #[test]
     fn rejects_bad_codes() {
         assert!(SetupCode::parse("whitebox://pair?v=2").is_err());
-        let good = code(None).encode().unwrap();
-        assert!(SetupCode::parse(&good.replace("v=2", "v=1")).is_err());
-        assert!(SetupCode::parse(&good.replace("&s=", "&s=AA")).is_err());
-        let bad_wifi = code(Some(Wifi { ssid: "x".into(), password: "short".into() })).encode().unwrap();
-        assert!(SetupCode::parse(&bad_wifi).is_err());
+        assert!(SetupCode::parse("WB2:AAAA").is_err());
+        assert!(SetupCode::parse(&format!("WB2:{}:net", b64u(&[1; 16]))).is_err());
+        assert!(SetupCode::parse(&format!("WB2:{}:net:short", b64u(&[1; 16]))).is_err());
     }
 }

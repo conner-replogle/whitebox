@@ -131,6 +131,19 @@ impl Isp {
         })
     }
 
+    /// Auto-exposure target compensation (0..=255; the sensor's default is
+    /// usually near 128). Lower makes AE aim darker, e.g. to read a bright
+    /// phone screen in a dark room.
+    pub fn set_ae_comp(&self, comp: u8) -> Result<()> {
+        check("IMP_ISP_Tuning_SetAeComp", unsafe { sys::IMP_ISP_Tuning_SetAeComp(comp as i32) })
+    }
+
+    pub fn ae_comp(&self) -> Result<u8> {
+        let mut c: i32 = 0;
+        check("IMP_ISP_Tuning_GetAeComp", unsafe { sys::IMP_ISP_Tuning_GetAeComp(&mut c) })?;
+        Ok(c.clamp(0, 255) as u8)
+    }
+
     /// Image controls, 0..=255 with 128 neutral.
     pub fn set_brightness(&self, v: u8) -> Result<()> {
         check("IMP_ISP_Tuning_SetBrightness", unsafe {

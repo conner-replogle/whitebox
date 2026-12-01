@@ -40,9 +40,20 @@ struct Vectors {
     safety: String,
     boxes: Vec<SealedVector>,
     hub_auth: HubAuth,
-    /// Swift vectors: a setup code for `device`, as the app shows it.
+    /// Swift vectors: a setup code as the app shows it (secret 0x07 × 16,
+    /// Wi-Fi "the Matrix: ☕" / "pa:ss%w0rd!").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     setup_code: Option<String>,
+    /// Rust vectors: the camera's hello for `secret`, which Swift must open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup_hello: Option<SetupHello>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SetupHello {
+    secret: String,
+    rendezvous: String,
+    hello: String,
 }
 
 fn dir() -> PathBuf {
@@ -90,11 +101,14 @@ fn check(v: &Vectors, who: &str) {
     assert_eq!(got, v.hub_auth.device_id);
     if let Some(code) = &v.setup_code {
         let c = wb_trust::setup::SetupCode::parse(code).unwrap_or_else(|e| panic!("{who}: setup code: {e}"));
-        assert_eq!(c.device.id, dev.id(), "{who}: setup code device");
-        assert_eq!(c.device.kem_pub, b64u(dev.kem_pub()));
-        assert_eq!(c.device.name, "Swift iPhone & co");
+        assert_eq!(c.secret, b64u(&[7; 16]), "{who}: setup secret");
         let w = c.wifi.expect("wifi");
-        assert_eq!((w.ssid.as_str(), w.password.as_str()), ("the Matrix ☕", "pa&ss=w%rd!"));
+        assert_eq!((w.ssid.as_str(), w.password.as_str()), ("the Matrix: ☕", "pa:ss%w0rd!"));
+    }
+    if let Some(h) = &v.setup_hello {
+        assert_eq!(wb_trust::setup::rendezvous(&h.secret).unwrap(), h.rendezvous);
+        let info = wb_trust::setup::open_hello(&h.secret, &h.hello).unwrap();
+        assert_eq!(info.sig_pub, v.camera.sig_pub);
     }
 }
 
@@ -130,6 +144,21 @@ fn rust_vectors() {
             device: party(&dev),
             boxes,
             setup_code: None,
+            setup_hello: Some({
+                let secret = b64u(&[5; 16]);
+                let info = wb_proto::CameraInfo {
+                    id: cam.id(),
+                    hub_id: "pan".into(),
+                    name: "Pan v3".into(),
+                    sig_pub: b64u(cam.sig_pub()),
+                    kem_pub: b64u(cam.kem_pub()),
+                };
+                SetupHello {
+                    rendezvous: wb_trust::setup::rendezvous(&secret).unwrap(),
+                    hello: wb_trust::setup::seal_hello(&secret, &info).unwrap(),
+                    secret,
+                }
+            }),
         };
         std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
     }

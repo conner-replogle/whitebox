@@ -101,17 +101,14 @@ struct SetupView: View {
     }
 
     private func start() {
-        guard let keys = model.keys, let url = URL(string: server.trimmingCharacters(in: .whitespaces)), url.scheme == "https" else {
+        guard let keys = model.keys, let device = model.deviceInfo,
+              let url = URL(string: server.trimmingCharacters(in: .whitespaces)), url.scheme == "https" else {
             error = "The server must be an https:// address."
             return
         }
-        do {
-            let f = try SetupFlow(keys: keys, name: model.deviceName, model: AppModel.model, wifi: skipWifi ? nil : (ssid, password), server: url)
-            flow = f
-            f.start()
-        } catch {
-            self.error = error.localizedDescription
-        }
+        let f = SetupFlow(keys: keys, device: device, wifi: skipWifi ? nil : .init(ssid: ssid, password: password), server: url)
+        flow = f
+        f.start()
     }
 }
 
@@ -123,21 +120,21 @@ struct SetupCodeView: View {
     var body: some View {
         VStack(spacing: 22) {
             switch flow.phase {
-            case .showing:
-                QRCode(text: flow.text)
+            case .showing, .claiming:
+                QRCode(text: flow.text, correction: "M")
                     .padding(18)
                     .background(.white, in: .rect(cornerRadius: 24))
                     .frame(maxWidth: 330)
                     .accessibilityLabel("Setup code for the camera")
                 VStack(alignment: .leading, spacing: 12) {
                     step(1, "Hold the camera's button for 5 seconds until it beeps. A new camera is already listening.")
-                    step(2, "Hold this screen 20–30 cm (8–12 in) in front of the lens.")
+                    step(2, "Hold this screen steady, facing the lens, about 30 cm (1 ft) away.")
                     step(3, "Wait for the chime. The camera joins Wi-Fi and may restart.")
                 }
                 .padding(.horizontal, 8)
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text(flow.cameraReadIt ? "The camera read the code. Finishing…" : "Waiting for the camera…")
+                    Text(status)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -164,11 +161,12 @@ struct SetupCodeView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .sensoryFeedback(.success, trigger: flow.phase)
         .onAppear {
-            // A bright, awake screen reads best through a camera lens.
+            // Keep the screen awake. Not full brightness: through the camera a
+            // bright screen in a dim room blows out into a white blur.
             UIApplication.shared.isIdleTimerDisabled = true
-            if let screen = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen {
+            if let screen = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen, screen.brightness > 0.6 {
                 savedBrightness = screen.brightness
-                screen.brightness = 1
+                screen.brightness = 0.6
             }
         }
         .onDisappear {
@@ -177,6 +175,11 @@ struct SetupCodeView: View {
                 screen.brightness = b
             }
         }
+    }
+
+    private var status: String {
+        if case .claiming(let name) = flow.phase { return "\(name) read the code. Finishing…" }
+        return "Waiting for the camera…"
     }
 
     private func step(_ n: Int, _ text: String) -> some View {

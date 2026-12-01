@@ -25,7 +25,8 @@ const hub = (env: Bindings) => env.HUB.get(env.HUB.idFromName(LOCATION)) as Dura
 //   GET /api/ws       WebSocket, subprotocol whitebox.v2:
 //                       camera  Authorization: Bearer <CAMERA_TOKEN>
 //                       device  [?camera=<id>], Authorization: Whitebox <signed token>
-//                       guest   ?camera=<id>&guest=1 (asking to join with an invite)
+//                       guest   ?camera=<id>&guest=1 (asking to join with an invite), or
+//                               ?guest=1&rendezvous=<rv> (setting a camera up: waits for its hello)
 //   GET /api/ice      ICE servers (STUN, plus Cloudflare TURN when configured): devices only
 const api = new Hono<AppEnv>()
   .use(async (c, next) => {
@@ -53,6 +54,8 @@ const api = new Hono<AppEnv>()
       headers.set("X-Device-Token", token);
     } else if (c.req.query("guest") === "1") {
       headers.set("X-Entity-Kind", "guest");
+      const rv = c.req.query("rendezvous");
+      if (rv && /^[A-Za-z0-9_-]{8,32}$/.test(rv)) headers.set("X-Rendezvous", rv);
     } else {
       return c.json({ error: "unauthorized" }, 401);
     }

@@ -48,4 +48,4 @@ enc: string,
 /**
  * HPKE ciphertext of `signature ‖ body` (b64u).
  */
-ct: string, } | { "type": "devices", devices: Array<HubDevice>, } | { "type": "unknown" });
+ct: string, } | { "type": "devices", devices: Array<HubDevice>, } | { "type": "setup_hello", hello: string, } | { "type": "unknown" });

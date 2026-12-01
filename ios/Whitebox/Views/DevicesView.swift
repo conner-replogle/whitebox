@@ -230,9 +230,10 @@ struct InviteView: View {
 
 struct QRCode: View {
     let text: String
+    var correction = "M"
 
     var body: some View {
-        if let image = Self.render(text) {
+        if let image = Self.render(text, correction: correction) {
             Image(uiImage: image)
                 .interpolation(.none)
                 .resizable()
@@ -241,10 +242,10 @@ struct QRCode: View {
         }
     }
 
-    static func render(_ text: String) -> UIImage? {
+    static func render(_ text: String, correction: String = "M") -> UIImage? {
         let f = CIFilter.qrCodeGenerator()
         f.message = Data(text.utf8)
-        f.correctionLevel = "M"
+        f.correctionLevel = correction
         guard let out = f.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
               let cg = CIContext().createCGImage(out, from: out.extent) else { return nil }
         return UIImage(cgImage: cg)

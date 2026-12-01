@@ -68,8 +68,14 @@ struct HubAuthVector: Codable {
 
 struct Vectors: Codable {
     var camera: Party, device: Party, safety: String, boxes: [SealedVector], hub_auth: HubAuthVector
-    /// A setup code for `device` (Swift vectors); wb-trust must parse it.
+    /// A setup code (Swift vectors); wb-trust must parse it.
     var setup_code: String?
+    /// The camera's hello (Rust vectors); Swift must open it.
+    var setup_hello: SetupHelloVector?
+}
+
+struct SetupHelloVector: Codable {
+    var secret: String, rendezvous: String, hello: String
 }
 
 func load(_ p: Party) throws -> SoftwareKeys {
@@ -125,6 +131,12 @@ func party(_ k: SoftwareKeys) -> Party {
             }
         }
         // Hub token: verify the Rust-made signature with CryptoKit.
+        // The camera's setup hello: same rendezvous, opens with the secret.
+        let h = try #require(v.setup_hello)
+        let code = SetupCode(secret: h.secret, wifi: nil)
+        #expect(code.rendezvous == h.rendezvous)
+        #expect(try code.openHello(h.hello).sigPub == cam.sigPub.base64URL)
+        #expect(throws: TrustError.self) { try SetupCode(wifi: nil).openHello(h.hello) }
         let parts = v.hub_auth.token.split(separator: ".").map(String.init)
         #expect(Trust.verify(sigPub: dev.sigPub, message: Data("whitebox.v2 hub-auth\u{0}\(parts[0])".utf8), signature: Data(base64URL: parts[1])!))
     }
@@ -154,8 +166,9 @@ func party(_ k: SoftwareKeys) -> Party {
                 safety: Trust.safetyCode(cameraSigPub: cam.sigPub, deviceSigPub: dev.sigPub),
                 boxes: boxes,
                 hub_auth: HubAuthVector(token: try HubAuth.token(keys: dev, nowMs: t), device_id: dev.id, t: t),
-                setup_code: try SetupCode(name: "Swift iPhone & co", model: "iPhone18,1", secret: Data(repeating: 7, count: 16).base64URL,
-                                          wifi: (ssid: "the Matrix ☕", password: "pa&ss=w%rd!")).text(keys: dev)
+                setup_code: SetupCode(secret: Data(repeating: 7, count: 16).base64URL,
+                                      wifi: .init(ssid: "the Matrix: ☕", password: "pa:ss%w0rd!")).text,
+                setup_hello: nil
             )
             let e = JSONEncoder()
             e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -183,25 +196,10 @@ func party(_ k: SoftwareKeys) -> Party {
         #expect(again.camera.id == cam.id)
     }
 
-    @Test func setupCodeIsSmall() throws {
-        let code = try SetupCode(name: "Conner's iPhone", model: "iPhone18,1", wifi: (ssid: "a-typical-network", password: "correcthorsebattery")).text(keys: SoftwareKeys())
-        #expect(code.hasPrefix("whitebox://setup?v=2&"))
-        #expect(code.count < 260)
-    }
-
-    @Test func setupAnswerIsVerified() throws {
-        let cam = SoftwareKeys(), phone = SoftwareKeys()
-        let camera = CameraInfo(id: cam.id, hubID: "pan", name: "Pan", sigPub: cam.sigPub.base64URL, kemPub: cam.kemPub.base64URL)
-        func answer(secret: String, signer: SoftwareKeys) throws -> (String, String) {
-            let body = try WhiteboxKit.Wire.encoder.encode(SealedBody(from: cam.id, to: phone.id, ts: 1, n: "n", msg: .paired(camera: camera, role: .owner, setup: secret)))
-            let (e, c) = try Trust.seal(body: body, toKEM: phone.kemPub, signer: signer)
-            return (e.base64URL, c.base64URL)
-        }
-        let (e, c) = try answer(secret: "abc", signer: cam)
-        let (got, role) = try CameraChannel.openSetupAnswer(enc: e, ct: c, keys: phone, secret: "abc")
-        #expect(got == camera && role == .owner)
-        #expect(throws: TrustError.self) { try CameraChannel.openSetupAnswer(enc: e, ct: c, keys: phone, secret: "other") }
-        let (e2, c2) = try answer(secret: "abc", signer: SoftwareKeys())
-        #expect(throws: TrustError.badSignature) { try CameraChannel.openSetupAnswer(enc: e2, ct: c2, keys: phone, secret: "abc") }
+    @Test func setupCodeIsSmall() {
+        let code = SetupCode(wifi: .init(ssid: "a-typical-network", password: "correcthorsebattery"))
+        #expect(code.text.hasPrefix("WB2:"))
+        #expect(code.text.count <= 70)
+        #expect(SetupCode(wifi: nil).text.count == 26)
     }
 }

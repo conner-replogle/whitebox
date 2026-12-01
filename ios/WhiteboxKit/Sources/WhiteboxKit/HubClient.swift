@@ -10,6 +10,8 @@ public actor HubClient {
     public enum Credentials: Sendable {
         case device(any DeviceKeys)
         case guest
+        /// Setting a camera up: wait at this rendezvous for its hello.
+        case setupGuest(rendezvous: String)
     }
 
     public enum Event: Sendable {
@@ -107,6 +109,9 @@ public actor HubClient {
         switch credentials {
         case .device(let keys): r.setValue(try Self.authorization(keys: keys), forHTTPHeaderField: "Authorization")
         case .guest: items.append(URLQueryItem(name: "guest", value: "1"))
+        case .setupGuest(let rv):
+            items.append(URLQueryItem(name: "guest", value: "1"))
+            items.append(URLQueryItem(name: "rendezvous", value: rv))
         }
         c.queryItems = items
         r.url = c.url
@@ -125,7 +130,7 @@ public actor HubClient {
         task = t
         t.resume()
         (lastRx, lastPing, lastDeep, deepPending) = (Date(), Date(), Date(), nil)
-        let hello = HubFrame(.hello(role: { if case .guest = credentials { "guest" } else { "device" } }(), client: client, capabilities: []))
+        let hello = HubFrame(.hello(role: { if case .device = credentials { "device" } else { "guest" } }(), client: client, capabilities: []))
         try? await t.send(.string(try! hello.encoded()))
         let keepalive = Task { [weak self] in
             while !Task.isCancelled {

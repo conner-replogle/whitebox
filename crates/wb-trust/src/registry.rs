@@ -10,9 +10,9 @@ use crate::keys::{point, write_private};
 use crate::sealed::open_msg;
 use crate::{b64u, ct_eq, from_b64u, key_id, safety_code, Error, Identity, Result};
 
-/// How many times the camera repeats `paired` (every few seconds) after setup
-/// before giving up on the phone acknowledging it.
-pub const SETUP_ANNOUNCEMENTS: u32 = 300;
+/// How many hellos (one every 2 s) the camera sends after reading a setup
+/// code before giving up on the phone claiming it.
+pub const SETUP_HELLOS: u32 = 450;
 pub const INVITE_TTL_MS: u64 = 10 * 60 * 1000;
 const PENDING_TTL_MS: u64 = 10 * 60 * 1000;
 pub const MAX_INVITES: usize = 3;
@@ -34,11 +34,10 @@ struct Stored {
     devices: Vec<Device>,
 }
 
-/// After setup: tell the phone it owns the camera until it says it heard.
-/// Kept on flash: the camera may reboot onto the new Wi-Fi first.
+/// The camera read a setup code: say hello at its rendezvous until the phone
+/// claims the camera. Kept on flash: the camera may reboot onto new Wi-Fi first.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SetupPending {
-    device: String,
     secret: String,
     #[serde(skip)]
     sent: u32,
@@ -74,7 +73,7 @@ pub enum Action {
 pub enum Incoming {
     /// From a registered device (signaling).
     Device { device_id: String, msg: SealedMsg },
-    /// Joining or setup acknowledgement, already handled: do these.
+    /// Joining or claiming, already handled: do these.
     Handled(Vec<Action>),
 }
 
@@ -189,7 +188,7 @@ impl Trust {
     pub fn receive(&mut self, from_hub: &str, enc: &str, ct: &str, now_ms: u64) -> Result<Incoming> {
         let (opened, body) = open_msg(&self.identity, enc, ct)?;
         let self_signed = match &body.msg {
-            SealedMsg::Join { device, .. } => Some(device.clone()),
+            SealedMsg::Join { device, .. } | SealedMsg::Claim { device, .. } => Some(device.clone()),
             _ => None,
         };
         let sender_key = match (self.find(&body.from), &self_signed) {
@@ -215,14 +214,7 @@ impl Trust {
         self.seen.push_back(body.n.clone());
 
         match body.msg {
-            SealedMsg::SetupDone => {
-                if self.setup.as_ref().is_some_and(|s| s.device == body.from) {
-                    log::info!("trust: {} confirmed setup", body.from);
-                    self.setup = None;
-                    self.save_setup();
-                }
-                Ok(Incoming::Handled(vec![]))
-            }
+            SealedMsg::Claim { secret, device } => Ok(Incoming::Handled(self.claim_by(from_hub, &secret, device, now_ms))),
             SealedMsg::Join { secret, device } => Ok(Incoming::Handled(self.join(from_hub, &secret, device, now_ms))),
             msg => Ok(Incoming::Device { device_id: body.from, msg }),
         }
@@ -260,13 +252,61 @@ impl Trust {
         if d.info.sig_pub != device.sig_pub {
             return Some(Self::refuse(hub_id, device, ErrorCode::Unauthorized, "device id collision"));
         }
-        Some(vec![Self::reply(hub_id, &d.info, SealedMsg::Paired { camera: self.camera_info(), role: d.role, setup: None })])
+        Some(vec![Self::reply(hub_id, &d.info, SealedMsg::Paired { camera: self.camera_info(), role: d.role })])
     }
 
-    /// Setup: the camera read a phone's QR code (physical presence is the
-    /// proof). That phone becomes the only owner; everyone else is removed.
-    /// The camera then announces `paired` to it (see [`Trust::setup_announcement`]).
-    pub fn claim(&mut self, device: DeviceInfo, secret: String, now_ms: u64) -> Result<Vec<Action>> {
+    /// Read a setup code and waiting for its phone to claim the camera.
+    pub fn setup_pending(&self) -> bool {
+        self.setup.is_some()
+    }
+
+    /// The camera read a setup code: start saying hello at its rendezvous.
+    pub fn start_setup(&mut self, secret: String) -> Result<()> {
+        crate::setup::rendezvous(&secret)?;
+        self.setup = Some(SetupPending { secret, sent: 0 });
+        self.save_setup();
+        log::info!("trust: read a setup code; waiting for the phone to claim the camera");
+        Ok(())
+    }
+
+    /// The next hello `(to, hello)` for the phone whose code was read, until
+    /// it claims the camera (or after [`SETUP_HELLOS`]).
+    pub fn setup_hello(&mut self) -> Option<(String, String)> {
+        let s = self.setup.as_mut()?;
+        if s.sent >= SETUP_HELLOS {
+            log::warn!("trust: no phone claimed the camera; setup expired");
+            self.setup = None;
+            self.save_setup();
+            return None;
+        }
+        s.sent += 1;
+        let secret = s.secret.clone();
+        let to = format!("rv:{}", crate::setup::rendezvous(&secret).ok()?);
+        Some((to, crate::setup::seal_hello(&secret, &self.camera_info()).ok()?))
+    }
+
+    /// A claim from the phone whose setup code the camera read.
+    fn claim_by(&mut self, hub_id: &str, secret: &str, device: DeviceInfo, now_ms: u64) -> Vec<Action> {
+        let ok = self.setup.as_ref().is_some_and(|s| ct_eq(s.secret.as_bytes(), secret.as_bytes()));
+        if !ok {
+            return self.already(hub_id, &device).unwrap_or_else(|| {
+                Self::refuse(hub_id, &device, ErrorCode::Unauthorized, "this camera isn't waiting for that setup code")
+            });
+        }
+        match self.claim(device.clone(), now_ms) {
+            Ok(mut actions) => {
+                self.setup = None;
+                self.save_setup();
+                actions.push(Self::reply(hub_id, &device, SealedMsg::Paired { camera: self.camera_info(), role: DeviceRole::Owner }));
+                actions
+            }
+            Err(e) => Self::refuse(hub_id, &device, ErrorCode::BadRequest, &e.to_string()),
+        }
+    }
+
+    /// Make `device` the only owner; everyone else is removed (physical
+    /// presence at the camera trumps earlier owners).
+    fn claim(&mut self, device: DeviceInfo, now_ms: u64) -> Result<Vec<Action>> {
         Self::checked(&device)?;
         let mut actions = Vec::new();
         for old in std::mem::take(&mut self.devices) {
@@ -279,27 +319,8 @@ impl Trust {
         self.pending.clear();
         self.devices.push(Device { info: device.clone(), role: DeviceRole::Owner, added_ms: now_ms, added_by: None });
         actions.extend(self.save_and_publish());
-        self.setup = Some(SetupPending { device: device.id.clone(), secret, sent: 0 });
-        self.save_setup();
         log::info!("trust: set up by {} ({}), now its owner", device.name, device.id);
         Ok(actions)
-    }
-
-    /// The next `paired` announcement to the phone that set the camera up,
-    /// until it answers `setup_done` (or after [`SETUP_ANNOUNCEMENTS`]).
-    pub fn setup_announcement(&mut self) -> Option<Action> {
-        let s = self.setup.as_mut()?;
-        if s.sent >= SETUP_ANNOUNCEMENTS {
-            log::warn!("trust: {} never confirmed setup; giving up announcing", s.device);
-            self.setup = None;
-            self.save_setup();
-            return None;
-        }
-        s.sent += 1;
-        let s = s.clone();
-        let d = self.find(&s.device)?;
-        let msg = SealedMsg::Paired { camera: self.camera_info(), role: d.role, setup: Some(s.secret) };
-        Some(Self::reply(&s.device, &d.info, msg))
     }
 
     fn expire(&mut self, now_ms: u64) {
@@ -407,7 +428,7 @@ impl Trust {
         self.devices.retain(|d| d.info.id != device.id);
         self.devices.push(Device { info: device.clone(), role, added_ms: now_ms, added_by: Some(me.to_string()) });
         let mut actions = self.save_and_publish();
-        actions.push(Self::reply(&p.hub_id, &device, SealedMsg::Paired { camera: self.camera_info(), role, setup: None }));
+        actions.push(Self::reply(&p.hub_id, &device, SealedMsg::Paired { camera: self.camera_info(), role }));
         log::info!("trust: {me} approved {} ({}) as {role:?}", device.name, device.id);
         Ok(actions)
     }
@@ -508,33 +529,57 @@ mod tests {
         }
     }
 
+    const SECRET: &str = "AwMDAwMDAwMDAwMDAwMDAw";
+
+    /// Read a setup code, then the phone claims the camera with it.
+    fn setup_by(cam: &mut Trust, phone: &Phone, now: u64) -> Vec<Action> {
+        cam.start_setup(SECRET.into()).unwrap();
+        let (to, hello) = cam.setup_hello().unwrap();
+        assert_eq!(to, format!("rv:{}", crate::setup::rendezvous(SECRET).unwrap()));
+        assert_eq!(crate::setup::open_hello(SECRET, &hello).unwrap(), cam.camera_info());
+        let (enc, ct) = phone.send(cam, SealedMsg::Claim { secret: SECRET.into(), device: phone.info() });
+        handled(cam.receive("g-setup", &enc, &ct, now))
+    }
+
     fn paired_owner() -> (Trust, Phone) {
         let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
         cam.set_hub_id("pan");
         let owner = Phone::new("owner");
-        let a = cam.claim(owner.info(), "s3cret".into(), 1000).unwrap();
+        let a = setup_by(&mut cam, &owner, 1000);
         assert!(a.iter().any(|x| matches!(x, Action::Publish(d) if d.len() == 1)));
+        assert!(matches!(&owner.inbox(&cam, &a)[..], [SealedMsg::Paired { role: DeviceRole::Owner, .. }]));
         (cam, owner)
     }
 
     #[test]
-    fn setup_makes_an_owner_and_announces_until_confirmed() {
+    fn setup_makes_an_owner_and_stops_hellos() {
         let (mut cam, owner) = paired_owner();
         assert_eq!(cam.role(&owner.id.id()), Some(DeviceRole::Owner));
-        let a = cam.setup_announcement().unwrap();
-        let msgs = owner.inbox(&cam, std::slice::from_ref(&a));
-        assert!(matches!(&msgs[..], [SealedMsg::Paired { role: DeviceRole::Owner, setup: Some(s), .. }] if s == "s3cret"));
-        assert!(cam.setup_announcement().is_some(), "keeps announcing");
-        let (enc, ct) = owner.send(&cam, SealedMsg::SetupDone);
-        handled(cam.receive("x", &enc, &ct, 0));
-        assert!(cam.setup_announcement().is_none(), "stops once confirmed");
+        assert!(cam.setup_hello().is_none());
     }
 
     #[test]
-    fn announcements_give_up() {
-        let (mut cam, _) = paired_owner();
-        let n = std::iter::from_fn(|| cam.setup_announcement()).count();
-        assert_eq!(n as u32, SETUP_ANNOUNCEMENTS);
+    fn claims_need_the_secret_the_camera_read() {
+        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        let p = Phone::new("p");
+        // Not in setup at all.
+        let (enc, ct) = p.send(&cam, SealedMsg::Claim { secret: SECRET.into(), device: p.info() });
+        let a = handled(cam.receive("g", &enc, &ct, 0));
+        assert!(matches!(&p.inbox(&cam, &a)[..], [SealedMsg::Error { .. }]));
+        // Another code.
+        cam.start_setup("BAQEBAQEBAQEBAQEBAQEBA".into()).unwrap();
+        let (enc, ct) = p.send(&cam, SealedMsg::Claim { secret: SECRET.into(), device: p.info() });
+        let a = handled(cam.receive("g", &enc, &ct, 0));
+        assert!(matches!(&p.inbox(&cam, &a)[..], [SealedMsg::Error { .. }]));
+        assert!(!cam.has_owner());
+    }
+
+    #[test]
+    fn hellos_give_up() {
+        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        cam.start_setup(SECRET.into()).unwrap();
+        let n = std::iter::from_fn(|| cam.setup_hello()).count();
+        assert_eq!(n as u32, SETUP_HELLOS);
     }
 
     #[test]
@@ -542,25 +587,15 @@ mod tests {
         let (mut cam, owner) = paired_owner();
         let (invite, _) = cam.create_invite(&owner.id.id(), 0).unwrap();
         let next = Phone::new("next");
-        let a = cam.claim(next.info(), "x".into(), 5).unwrap();
+        let a = setup_by(&mut cam, &next, 5);
         assert!(a.contains(&Action::Revoked(owner.id.id())));
         assert_eq!(owner.inbox(&cam, &a), vec![SealedMsg::Revoked]);
         assert_eq!(cam.role(&next.id.id()), Some(DeviceRole::Owner));
         assert_eq!(cam.role(&owner.id.id()), None);
-        // Old invites are gone too.
         let p = Phone::new("p");
         let (enc, ct) = p.send(&cam, SealedMsg::Join { secret: invite, device: p.info() });
         let a = handled(cam.receive("g", &enc, &ct, 6));
         assert!(matches!(&p.inbox(&cam, &a)[..], [SealedMsg::Error { .. }]));
-    }
-
-    #[test]
-    fn claim_checks_the_device() {
-        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
-        let mut d = Phone::new("p").info();
-        d.id = "not-its-key-id".into();
-        assert!(cam.claim(d, "s".into(), 0).is_err());
-        assert!(!cam.has_owner());
     }
 
     #[test]
@@ -656,12 +691,14 @@ mod tests {
         let identity = Identity::generate();
         let (s, k) = identity.secrets();
         let mut cam = Trust::new(identity, "Pan v3", Some(path.clone())).unwrap();
+        // Read a code, then reboot onto new Wi-Fi: still saying hello afterwards.
+        cam.start_setup(SECRET.into()).unwrap();
+        let mut again = Trust::new(Identity::from_secrets(&s, &k).unwrap(), "Pan v3", Some(path.clone())).unwrap();
+        assert!(again.setup_hello().is_some());
         let owner = Phone::new("owner");
-        cam.claim(owner.info(), "abc".into(), 0).unwrap();
-        // A reboot (new Wi-Fi) before the phone heard: still announcing afterwards.
-        let mut again = Trust::new(Identity::from_secrets(&s, &k).unwrap(), "Pan v3", Some(path)).unwrap();
-        assert_eq!(again.role(&owner.id.id()), Some(DeviceRole::Owner));
-        assert!(again.setup_announcement().is_some());
+        setup_by(&mut again, &owner, 0);
+        let third = Trust::new(Identity::from_secrets(&s, &k).unwrap(), "Pan v3", Some(path)).unwrap();
+        assert_eq!(third.role(&owner.id.id()), Some(DeviceRole::Owner));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

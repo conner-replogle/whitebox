@@ -70,7 +70,7 @@ final class PairingFlow {
     /// True when finished.
     private func handle(_ msg: SealedMsg) -> Bool {
         switch msg {
-        case .paired(let camera, let role, _):
+        case .paired(let camera, let role):
             // The camera must be the one the code named.
             guard camera.sigPub == link.sigPub.base64URL, camera.kemPub == link.kemPub.base64URL else {
                 fail("The camera's keys don't match the code.")

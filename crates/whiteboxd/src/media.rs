@@ -169,6 +169,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
 
     let mut setup = Setup::spawn()?;
     let mut tones = Tones::default();
+    let mut next_tick = Instant::now();
 
     let mut peers: Vec<Peer> = Vec::new();
     let mut events = Vec::new();
@@ -481,7 +482,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 let _ = udp.send_to(&stun.request(), a);
             }
         }
-        if night_mode == NightMode::Auto && now >= next_light {
+        // Setup mode holds day mode (below); auto switching resumes after.
+        if night_mode == NightMode::Auto && now >= next_light && !setup.active() {
             next_light = now + Duration::from_secs(1);
             if let Some(n) = cam.night() {
                 if let Ok(level) = n.light_level() {
@@ -495,24 +497,35 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         stats.maybe_report(now, &peers, rec.as_ref());
 
         // Setup mode: read a phone's setup code through the lens.
-        let event = setup.tick(now, &mut cam, || trust.lock().unwrap_or_else(|p| p.into_inner()).has_owner());
+        let event = setup.tick(now, &mut cam, || {
+            let t = trust.lock().unwrap_or_else(|p| p.into_inner());
+            !t.has_owner() && !t.setup_pending()
+        });
         match event {
             Some(crate::setup::Event::Entered) => {
                 log::info!("setup: waiting for a setup code (show it to the camera)");
+                // Day mode: the IR lights glare off a phone screen's glass.
+                if let Some(n) = cam.night() {
+                    let _ = n.set_mode(DayNight::Day);
+                }
                 tones.play(Tone::Ready);
             }
-            Some(crate::setup::Event::Left) => log::info!("setup: left setup mode"),
+            Some(crate::setup::Event::Left) => {
+                log::info!("setup: left setup mode");
+                // Back to the configured mode; auto re-decides within a second.
+                if let Some(n) = cam.night() {
+                    let _ = n.set_mode(if night_mode == NightMode::Night { DayNight::Night } else { DayNight::Day });
+                }
+                auto = AutoDayNight::new(AutoDayNightConfig::default(), DayNight::Day);
+            }
             Some(crate::setup::Event::Code(code)) => {
-                let claimed = trust.lock().unwrap_or_else(|p| p.into_inner()).claim(code.device.clone(), code.secret.clone(), now_ms());
-                match claimed {
-                    Ok(mut actions) => {
+                // Read it: the phone claims the camera over the hub (signaling
+                // sends hellos at the code's rendezvous until it does).
+                let started = trust.lock().unwrap_or_else(|p| p.into_inner()).start_setup(code.secret.clone());
+                match started {
+                    Ok(()) => {
                         tones.play(Tone::Success);
-                        setup.done();
-                        let revoked: Vec<String> =
-                            actions.iter().filter_map(|a| if let Action::Revoked(id) = a { Some(id.clone()) } else { None }).collect();
-                        drop_revoked(&mut peers, &revoked);
-                        actions.retain(|a| !matches!(a, Action::Revoked(_)));
-                        let _ = sig.tx.send(FromMedia::Actions(actions));
+                        setup.done(&mut cam);
                         if let Some(w) = code.wifi {
                             crate::setup::apply_wifi(w.ssid, w.password);
                         }
@@ -530,6 +543,11 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 }
             }
             None => {}
+        }
+        // While looking for a code, a short tick every 3 s says so.
+        if setup.active() && now >= next_tick && !tones.pending() {
+            tones.play(Tone::Tick);
+            next_tick = now + Duration::from_secs(3);
         }
         tones.feed(now, &mut cam);
 
