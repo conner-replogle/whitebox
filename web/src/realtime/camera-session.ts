@@ -264,7 +264,14 @@ export class CameraSession {
     this.set({ status: "connecting", message: "Connecting to camera…" });
     const id = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     this.session = id;
-    const conn = new RTCPeerConnection({ iceServers: this.opts.iceServers, bundlePolicy: "max-bundle" });
+    // `?relay=1` forces every packet through TURN: a test that the relay path works
+    // (it is what a viewer behind a strict NAT or firewall would end up using).
+    const relayOnly = new URLSearchParams(location.search).get("relay") === "1";
+    const conn = new RTCPeerConnection({
+      iceServers: this.opts.iceServers,
+      bundlePolicy: "max-bundle",
+      iceTransportPolicy: relayOnly ? "relay" : "all",
+    });
     this.pc = conn;
     // Order matters: live pair first, recorded pair second.
     const liveV = conn.addTransceiver("video", { direction: "recvonly" });
