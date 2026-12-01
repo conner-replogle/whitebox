@@ -6,8 +6,8 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::container::Reader;
-use crate::store::{list_segments, Segment};
+use crate::container::{read_index, Reader};
+use crate::store::{index_path, list_segments, Segment};
 use crate::MediaFrame;
 
 pub struct Player {
@@ -24,6 +24,20 @@ pub struct Player {
     done: bool,
 }
 
+/// Position `reader` at the last keyframe at or before `offset_us` into the
+/// segment: straight from its index when there is one, else by scanning.
+fn seek(reader: &mut Reader, seg: &Segment, first_pts: u64, offset_us: u64) -> io::Result<()> {
+    let index = seg.path.parent().and_then(|d| read_index(&index_path(d, seg.start_ms)));
+    match index.filter(|k| !k.is_empty()) {
+        Some(kf) => {
+            let target = first_pts.saturating_add(offset_us);
+            let (_, off) = kf.iter().rev().find(|(pts, _)| *pts <= target).unwrap_or(&kf[0]);
+            reader.seek_to(*off)
+        }
+        None => reader.seek_keyframe(offset_us).map(|_| ()),
+    }
+}
+
 impl Player {
     /// Start at wall time `start_ms`. `Ok(None)` if nothing is recorded at or after it.
     pub fn open(dir: &Path, start_ms: u64, speed: f32, now: Instant) -> io::Result<Option<Player>> {
@@ -32,7 +46,7 @@ impl Player {
         let mut reader = Reader::open(&segs[idx].path)?;
         let offset_us = start_ms.saturating_sub(segs[idx].start_ms) * 1000;
         let seg_first_pts = first_pts(&mut reader)?;
-        reader.seek_keyframe(offset_us)?;
+        seek(&mut reader, &segs[idx], seg_first_pts, offset_us)?;
         let mut p = Player {
             segs,
             idx,
@@ -348,5 +362,77 @@ mod tests {
         assert!(!dir.join("4100000.wbrec.part").exists());
         let mut r = Reader::open(&segs[0].path).unwrap();
         assert!(r.next_frame().unwrap().keyframe);
+    }
+
+    #[test]
+    fn recorder_buckets_by_hour_and_indexes_keyframes() {
+        let dir = tmpdir("buckets");
+        let rec = Recorder::spawn(RecorderConfig { width: 640, height: 360, ..RecorderConfig::new(dir.clone(), Duration::from_secs(1), u64::MAX) })
+            .unwrap();
+        for f in frames(3, 10_000) {
+            rec.send(f);
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        drop(rec);
+        let segs = list_segments(&dir);
+        assert!(segs.len() >= 2, "{segs:?}");
+        for s in &segs {
+            let bucket = s.path.parent().unwrap();
+            assert_ne!(bucket, dir.as_path(), "segments go in an hour bucket");
+            assert_eq!(bucket, crate::store::bucket_dir(&dir, s.start_ms));
+            let kf = crate::container::read_index(&crate::store::index_path(bucket, s.start_ms)).expect("index");
+            assert!(!kf.is_empty());
+            let mut r = Reader::open(&s.path).unwrap();
+            for (pts, off) in kf {
+                r.seek_to(off).unwrap();
+                let f = r.next_frame().unwrap();
+                assert!(f.keyframe && f.pts_us == pts, "index entry must point at that keyframe");
+            }
+        }
+    }
+
+    #[test]
+    fn index_seek_matches_scan_seek() {
+        let dir = tmpdir("idxseek");
+        let bucket = crate::store::bucket_dir(&dir, 5_000_000);
+        std::fs::create_dir_all(&bucket).unwrap();
+        // One 5 s segment with an index, in its bucket.
+        let path = bucket.join("5000000-5005000.wbrec");
+        let h = Header { h265: false, width: 1920, height: 1080, start_wall_ms: 5_000_000 };
+        let mut w = Writer::new(File::create(&path).unwrap(), &h).unwrap();
+        for f in frames(5, 0) {
+            w.write(&f).unwrap();
+        }
+        crate::container::write_index(&crate::store::index_path(&bucket, 5_000_000), w.keyframes()).unwrap();
+        w.finish().unwrap();
+        let now = Instant::now();
+        for at in [5_000_000u64, 5_001_500, 5_003_999, 5_004_900] {
+            let mut p = Player::open(&dir, at, 1.0, now).unwrap().unwrap();
+            let via_index = p.poll(now).unwrap();
+            let mut r = Reader::open(&path).unwrap();
+            r.seek_keyframe((at - 5_000_000) * 1000).unwrap();
+            let via_scan = r.next_frame().unwrap();
+            assert_eq!(via_index.pts_us, via_scan.pts_us, "seek to {at}");
+            assert!(via_index.keyframe);
+        }
+    }
+
+    #[test]
+    fn retention_spans_flat_and_bucketed_segments() {
+        let dir = tmpdir("mixed");
+        write_segment(&dir, 6_000_000, 1, 0); // old flat layout
+        let b = crate::store::bucket_dir(&dir, 7_200_000);
+        std::fs::create_dir_all(&b).unwrap();
+        write_segment(&b, 7_200_000, 1, 0);
+        std::fs::write(crate::store::index_path(&b, 7_200_000), b"WBI1\0\0\0\0").unwrap();
+        write_segment(&b, 7_210_000, 1, 0);
+        let segs = list_segments(&dir);
+        assert_eq!(segs.iter().map(|s| s.start_ms).collect::<Vec<_>>(), vec![6_000_000, 7_200_000, 7_210_000]);
+        let one = segs[0].bytes;
+        assert_eq!(enforce_budget(&dir, one), 2);
+        assert!(!crate::store::index_path(&b, 7_200_000).exists(), "index retired with its segment");
+        assert!(b.exists(), "bucket kept while it still holds a segment");
+        assert_eq!(enforce_budget(&dir, 0), 1);
+        assert!(!b.exists(), "empty bucket removed");
     }
 }

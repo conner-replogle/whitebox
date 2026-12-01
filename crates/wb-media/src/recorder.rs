@@ -225,13 +225,23 @@ fn warn_rate_limited(stats: &RecorderStats, msg: std::fmt::Arguments<'_>) {
 
 fn open(cfg: &RecorderConfig, first_pts: u64) -> std::io::Result<Open> {
     let start_ms = now_ms();
-    let part = cfg.dir.join(format!("{start_ms}.wbrec.part"));
+    // The hour bucket is created inside the (already checked) store directory.
+    let bucket = store::bucket_dir(&cfg.dir, start_ms);
+    fs::create_dir_all(&bucket)?;
+    let part = bucket.join(format!("{start_ms}.wbrec.part"));
     let file = File::create(&part)?;
     let header = Header { h265: cfg.h265, width: cfg.width, height: cfg.height, start_wall_ms: start_ms };
     Ok(Open { writer: Writer::new(file, &header)?, part, start_ms, first_pts })
 }
 
 fn close(s: Open, stats: &RecorderStats) {
+    // Index first: a crash before the rename leaves a .part, which recovery
+    // salvages; an index without its segment is harmless (and retired with it).
+    if let Some(dir) = s.part.parent() {
+        if let Err(e) = crate::container::write_index(&store::index_path(dir, s.start_ms), s.writer.keyframes()) {
+            log::warn!("recorder: index: {e}");
+        }
+    }
     match s.writer.finish() {
         Ok(file) => {
             let _ = file.sync_data();

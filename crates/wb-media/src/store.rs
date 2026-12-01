@@ -1,5 +1,10 @@
 //! The on-disk store: `<start_ms>-<end_ms>.wbrec` segments (`.part` while
-//! open) and `events.jsonl` motion bookmarks, all in one directory.
+//! open), each with a `<start_ms>.wbidx` keyframe index, in one subdirectory
+//! per hour (`<start_ms / 3_600_000>/`), plus `events.jsonl` motion bookmarks
+//! at the top. Hour buckets keep every directory far below the camera's exFAT
+//! limit of 1023 files per directory (a flat store stopped recording after
+//! ~17 h of 60 s segments). Segments at the top level (the old flat layout)
+//! are still listed, played and retired.
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,10 +20,35 @@ pub struct Segment {
     pub path: PathBuf,
 }
 
+/// Length of one store subdirectory (hour bucket).
+pub const BUCKET_MS: u64 = 3_600_000;
+
+/// The subdirectory a segment starting at `start_ms` belongs in.
+pub fn bucket_dir(dir: &Path, start_ms: u64) -> PathBuf {
+    dir.join((start_ms / BUCKET_MS).to_string())
+}
+
+/// The keyframe index beside a segment that starts at `start_ms`.
+pub fn index_path(seg_dir: &Path, start_ms: u64) -> PathBuf {
+    seg_dir.join(format!("{start_ms}.wbidx"))
+}
+
+/// The store directory itself (old flat layout) and every hour bucket in it.
+fn segment_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![dir.to_path_buf()];
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let is_bucket = e.file_name().to_str().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if is_bucket && e.file_type().is_ok_and(|t| t.is_dir()) {
+            dirs.push(e.path());
+        }
+    }
+    dirs
+}
+
 /// Completed segments, oldest first.
 pub fn list_segments(dir: &Path) -> Vec<Segment> {
     let mut out = Vec::new();
-    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+    for e in segment_dirs(dir).iter().flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten()) {
         let path = e.path();
         let Some(stem) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".wbrec")) else {
             continue;
@@ -65,13 +95,27 @@ pub fn prune_events(dir: &Path, cutoff_ms: u64) {
     }
 }
 
+/// Delete a segment and its index; drop its hour bucket once empty.
+fn remove_segment(dir: &Path, s: &Segment) -> bool {
+    if fs::remove_file(&s.path).is_err() {
+        return false;
+    }
+    if let Some(parent) = s.path.parent() {
+        let _ = fs::remove_file(index_path(parent, s.start_ms));
+        if parent != dir {
+            let _ = fs::remove_dir(parent); // fails (and is ignored) while not empty
+        }
+    }
+    true
+}
+
 /// Finish `.part` segments left by a crash or power cut mid-segment: the
 /// container is append-only, so everything up to the torn tail is playable.
 /// The end time comes from the last frame's pts. Empty or unreadable partials
 /// are removed. Returns how many were salvaged.
 pub fn recover_partials(dir: &Path) -> usize {
     let mut salvaged = 0;
-    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+    for e in segment_dirs(dir).iter().flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten()) {
         let path = e.path();
         let Some(start_ms) = path
             .file_name()
@@ -118,7 +162,7 @@ pub fn make_room(dir: &Path, max_bytes: u64, min_free: u64, free_bytes: Option<i
         if total <= max_bytes && free.is_none_or(|f| f >= min_free) {
             break;
         }
-        if fs::remove_file(&s.path).is_ok() {
+        if remove_segment(dir, s) {
             total -= s.bytes;
             deleted += 1;
             newest_deleted_end = Some(s.end_ms);

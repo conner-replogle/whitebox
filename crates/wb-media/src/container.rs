@@ -29,6 +29,8 @@ pub struct Writer<W: Write> {
     out: BufWriter<W>,
     rec: [u8; REC_HEADER_LEN as usize],
     pub bytes: u64,
+    /// (pts_us, file offset) of every video keyframe written, for the index.
+    keyframes: Vec<(u64, u64)>,
 }
 
 impl<W: Write> Writer<W> {
@@ -43,10 +45,13 @@ impl<W: Write> Writer<W> {
         hdr[10..12].copy_from_slice(&h.height.to_le_bytes());
         hdr[12..20].copy_from_slice(&h.start_wall_ms.to_le_bytes());
         out.write_all(&hdr)?;
-        Ok(Self { out, rec: [0; REC_HEADER_LEN as usize], bytes: HEADER_LEN })
+        Ok(Self { out, rec: [0; REC_HEADER_LEN as usize], bytes: HEADER_LEN, keyframes: Vec::new() })
     }
 
     pub fn write(&mut self, f: &MediaFrame) -> io::Result<()> {
+        if f.kind == FrameKind::Video && f.keyframe {
+            self.keyframes.push((f.pts_us, self.bytes));
+        }
         self.rec[0] = (f.kind == FrameKind::Audio) as u8;
         self.rec[1] = f.keyframe as u8;
         self.rec[2..10].copy_from_slice(&f.pts_us.to_le_bytes());
@@ -55,6 +60,11 @@ impl<W: Write> Writer<W> {
         self.out.write_all(&f.data)?;
         self.bytes += REC_HEADER_LEN + f.data.len() as u64;
         Ok(())
+    }
+
+    /// Keyframes written so far: (pts_us, file offset).
+    pub fn keyframes(&self) -> &[(u64, u64)] {
+        &self.keyframes
     }
 
     pub fn finish(mut self) -> io::Result<W> {
@@ -117,6 +127,11 @@ impl Reader {
         Some(MediaFrame { pts_us, kind, keyframe, data })
     }
 
+    /// Position at a record boundary (an offset from the segment's index).
+    pub fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        self.rdr.seek(SeekFrom::Start(offset.max(HEADER_LEN))).map(|_| ())
+    }
+
     /// Position at the last video keyframe whose offset from the segment's
     /// first frame is ≤ `offset_us` (or the first keyframe). Scans headers only.
     /// Returns that keyframe's pts.
@@ -147,4 +162,39 @@ impl Reader {
             None => Ok(None),
         }
     }
+}
+
+/// Keyframe index sidecar (`<start_ms>.wbidx`): `WBI1` | count u32 | count ×
+/// (pts_us u64, offset u64), little-endian. Lets a seek jump straight to a
+/// keyframe instead of scanning every record header of a ~20 MB segment
+/// (~1-2 s on the camera's SD card, on the media loop thread).
+pub const INDEX_MAGIC: &[u8; 4] = b"WBI1";
+
+pub fn write_index(path: &Path, keyframes: &[(u64, u64)]) -> io::Result<()> {
+    let mut b = Vec::with_capacity(8 + keyframes.len() * 16);
+    b.extend_from_slice(INDEX_MAGIC);
+    b.extend_from_slice(&(keyframes.len() as u32).to_le_bytes());
+    for (pts, off) in keyframes {
+        b.extend_from_slice(&pts.to_le_bytes());
+        b.extend_from_slice(&off.to_le_bytes());
+    }
+    std::fs::write(path, b)
+}
+
+/// `None` if missing or malformed (callers fall back to scanning).
+pub fn read_index(path: &Path) -> Option<Vec<(u64, u64)>> {
+    let b = std::fs::read(path).ok()?;
+    if b.len() < 8 || &b[0..4] != INDEX_MAGIC {
+        return None;
+    }
+    let n = u32::from_le_bytes(b[4..8].try_into().ok()?) as usize;
+    if b.len() != 8 + n * 16 {
+        return None;
+    }
+    Some(
+        b[8..]
+            .chunks_exact(16)
+            .map(|c| (u64::from_le_bytes(c[0..8].try_into().expect("8")), u64::from_le_bytes(c[8..16].try_into().expect("8"))))
+            .collect(),
+    )
 }

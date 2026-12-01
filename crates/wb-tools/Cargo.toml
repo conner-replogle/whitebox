@@ -24,11 +24,17 @@ path = "src/bin/opusbench.rs"
 name = "hwtest"
 path = "src/bin/hwtest.rs"
 
+[[bin]]
+name = "mediabench"
+path = "src/bin/mediabench.rs"
+
 [dependencies]
 wb-core = { path = "../wb-core" }
 wb-device-t31 = { path = "../wb-device-t31" }
 t31-hal = { path = "../t31-hal" }
 opus = { path = "../opus" }
+wb-media = { path = "../wb-media" }
+wb-os = { path = "../wb-os" }
 libc.workspace = true
 log.workspace = true
 
