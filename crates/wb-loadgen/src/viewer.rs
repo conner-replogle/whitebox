@@ -1,6 +1,7 @@
-//! One headless viewer: the same offer as the web app (live video, live audio
-//! sendrecv for talk-back, recorded video, recorded audio, `control` data
-//! channel), through the real hub, measuring what a user would see.
+//! One headless viewer: the same offer as the iPhone app (live video, live
+//! audio sendrecv for talk-back, recorded video, recorded audio, `control`
+//! data channel), sealed through the real hub as a paired device, measuring
+//! what a user would see.
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -14,9 +15,10 @@ use str0m::channel::ChannelId;
 use str0m::media::{Direction, MediaKind};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
-use wb_proto::{ControlFrame, ControlMsg, HubFrame, HubMsg};
+use wb_proto::{ControlFrame, ControlMsg, HubMsg, SealedMsg};
 
-use crate::hub::{HubLink, Server};
+use crate::device::Device;
+use crate::hub::HubLink;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub enum Mode {
@@ -36,6 +38,8 @@ pub struct Plan {
     pub leave_after_first_frame: bool,
     /// Give up if not connected by then.
     pub connect_timeout: Duration,
+    /// Send this once the control channel opens, print the reply and leave.
+    pub admin: Option<ControlMsg>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -112,10 +116,10 @@ struct Pending {
     what: &'static str,
 }
 
-pub fn run(server: &Server, cookie: &str, camera: &str, name: &str, plan: &Plan, stop: &Arc<AtomicBool>) -> Report {
+pub fn run(device: &Device, name: &str, plan: &Plan, stop: &Arc<AtomicBool>) -> Report {
     let mut r = Report { name: name.into(), mode: format!("{:?}", plan.mode), ..Default::default() };
     let started = Instant::now();
-    if let Err(e) = session(server, cookie, camera, plan, stop, &mut r) {
+    if let Err(e) = session(device, plan, stop, &mut r) {
         r.error = Some(e);
     }
     r.seconds = started.elapsed().as_secs_f64();
@@ -129,8 +133,8 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<AtomicBool>, r: &mut Report) -> Result<(), String> {
-    let hub: HubLink = server.open_viewer(cookie, "wb-loadgen/0.1")?;
+fn session(device: &Device, plan: &Plan, stop: &Arc<AtomicBool>, r: &mut Report) -> Result<(), String> {
+    let hub: HubLink = device.open_hub("wb-loadgen/0.2")?;
     let sock = UdpSocket::bind((local_ip(), 0)).map_err(|e| format!("udp: {e}"))?;
     let local = sock.local_addr().map_err(|e| e.to_string())?;
     sock.set_read_timeout(Some(Duration::from_millis(5))).ok();
@@ -151,9 +155,7 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
     let session = format!("s-bench-{}-{}", std::process::id(), now.elapsed().as_nanos() ^ (r.name.len() as u128 * 7919));
     let offer_at = Instant::now();
     let trace = std::env::var_os("WB_LOADGEN_TRACE").is_some();
-    hub.tx
-        .send(HubFrame::new(HubMsg::Offer { session: session.clone(), sdp: offer.to_sdp_string() }).to(camera))
-        .map_err(|_| "hub closed")?;
+    hub.tx.send(device.seal(SealedMsg::Offer { session: session.clone(), sdp: offer.to_sdp_string() })?).map_err(|_| "hub closed")?;
 
     let mut buf = vec![0u8; 2048];
     let mut control: Option<ChannelId> = None;
@@ -182,8 +184,13 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
 
         // Signaling.
         while let Ok(f) = hub.rx.try_recv() {
-            match f.msg {
-                HubMsg::Answer { session: s, sdp } if s == session => {
+            let msg = match f.msg {
+                HubMsg::Sealed { enc, ct } => device.open(&enc, &ct)?.msg,
+                HubMsg::Error { code, message, .. } => return Err(format!("hub error {code:?}: {message}")),
+                _ => continue,
+            };
+            match msg {
+                SealedMsg::Answer { session: s, sdp } if s == session => {
                     r.answer_ms = Some(ms(offer_at.elapsed()));
                     if trace {
                         let cands: Vec<&str> = sdp.lines().filter(|l| l.starts_with("a=candidate") || l.starts_with("a=setup")).collect();
@@ -194,9 +201,10 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
                         rtc.sdp_api().accept_answer(p, answer).map_err(|e| format!("accept answer: {e}"))?;
                     }
                 }
-                HubMsg::Error { session: s, code, message } if s.as_deref().is_none_or(|s| s == session) => {
-                    return Err(format!("hub/camera error {code:?}: {message}"));
+                SealedMsg::Error { session: s, code, message } if s.as_deref().is_none_or(|s| s == session) => {
+                    return Err(format!("camera error {code:?}: {message}"));
                 }
+                SealedMsg::Revoked => return Err("this device was removed from the camera".into()),
                 _ => {}
             }
         }
@@ -255,6 +263,10 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
                         }
                         Event::ChannelOpen(cid, _) => {
                             control = Some(cid);
+                            if let Some(msg) = plan.admin.clone() {
+                                send_ctl(&mut rtc, control, &mut waiting, &mut next_id, msg, "admin");
+                                continue;
+                            }
                             send_ctl(&mut rtc, control, &mut waiting, &mut next_id, ControlMsg::GetState, "get_state");
                             next_ping = plan.ping_every.map(|p| now + p);
                             if matches!(plan.mode, Mode::Playback { .. }) {
@@ -265,6 +277,11 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
                             let Ok(f) = ControlFrame::decode(&d.data) else { continue };
                             if let Some(p) = f.id.and_then(|id| waiting.remove(&id)) {
                                 r.rtt_ms.push(ms(now.duration_since(p.sent)));
+                                if p.what == "admin" {
+                                    println!("{}", serde_json::to_string_pretty(&f).unwrap_or_default());
+                                    deadline = Some(now);
+                                    continue;
+                                }
                                 match f.msg {
                                     ControlMsg::Ack { ok: false, code, message } => {
                                         r.control_errors.push(format!("{}: {code:?} {}", p.what, message.unwrap_or_default()));
@@ -345,7 +362,9 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
             r.playback_speed.push((m1 - m0) / wall);
         }
     }
-    let _ = hub.tx.send(HubFrame::new(HubMsg::Hangup { session }).to(camera));
+    if let Ok(f) = device.seal(SealedMsg::Hangup { session }) {
+        let _ = hub.tx.send(f);
+    }
     rtc.disconnect();
     // Give the hub thread a moment to deliver the hangup before the link drops.
     std::thread::sleep(Duration::from_millis(100));

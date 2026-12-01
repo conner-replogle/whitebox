@@ -1,23 +1,15 @@
-// Single-account auth for now: one viewer password -> signed session cookie,
-// and one bearer token per camera deployment for WHIP ingest.
+// Who may use the relay. Security does not depend on this (everything between
+// a device and the camera is sealed end to end, docs/security.md); it keeps
+// strangers off the hub and the TURN credentials.
+//
+// * Camera: one bearer token per camera deployment.
+// * Paired device: `Authorization: Whitebox <token>`, token =
+//   b64u({"d":<device id>,"t":<unix ms>}) "." b64u(ECDSA P-256 r‖s over
+//   "whitebox.v2 hub-auth\0" + the first part), checked against the device's
+//   signing key in the camera's registry (see wb-trust's hubauth.rs).
 
-const COOKIE = "wb_session";
-const SESSION_TTL_S = 60 * 60 * 24 * 30;
 const enc = new TextEncoder();
-
-function b64url(buf: ArrayBuffer): string {
-	return btoa(String.fromCharCode(...new Uint8Array(buf)))
-		.replace(/\+/g, "-")
-		.replace(/\//g, "_")
-		.replace(/=+$/, "");
-}
-
-async function hmac(secret: string, data: string): Promise<string> {
-	const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
-		"sign",
-	]);
-	return b64url(await crypto.subtle.sign("HMAC", key, enc.encode(data)));
-}
+const MAX_SKEW_MS = 5 * 60 * 1000;
 
 /** Constant-time string compare (hashes both sides so lengths never leak). */
 export async function safeEqual(a: string, b: string): Promise<boolean> {
@@ -28,30 +20,45 @@ export async function safeEqual(a: string, b: string): Promise<boolean> {
 	return crypto.subtle.timingSafeEqual(ha, hb);
 }
 
-export async function makeSessionCookie(secret: string): Promise<string> {
-	const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_S;
-	const payload = `v1.${exp}`;
-	const sig = await hmac(secret, payload);
-	return `${COOKIE}=${payload}.${sig}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL_S}`;
-}
-
-export function clearSessionCookie(): string {
-	return `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`;
-}
-
-export async function hasValidSession(req: Request, secret: string): Promise<boolean> {
-	const raw = req.headers.get("Cookie") ?? "";
-	const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]+)`).exec(raw);
-	if (!m) return false;
-	const parts = m[1].split(".");
-	if (parts.length !== 3 || parts[0] !== "v1") return false;
-	const exp = Number(parts[1]);
-	if (!Number.isFinite(exp) || exp < Date.now() / 1000) return false;
-	return safeEqual(parts[2], await hmac(secret, `v1.${parts[1]}`));
-}
-
 export async function hasBearer(req: Request, token: string): Promise<boolean> {
 	const h = req.headers.get("Authorization") ?? "";
 	if (!h.startsWith("Bearer ") || !token) return false;
 	return safeEqual(h.slice(7), token);
+}
+
+/** The device token from `Authorization: Whitebox <token>`, if any. */
+export function deviceToken(req: Request): string | null {
+	const h = req.headers.get("Authorization") ?? "";
+	return h.startsWith("Whitebox ") ? h.slice(9).trim() : null;
+}
+
+function fromB64u(s: string): Uint8Array<ArrayBuffer> {
+	const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4);
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}
+
+/** Verify a device token; `keyOf` gives a registered device's signing key (b64u X9.63). */
+export async function verifyDeviceToken(token: string, keyOf: (id: string) => string | null): Promise<string | null> {
+	try {
+		const [payload, sig] = token.split(".");
+		if (!payload || !sig) return null;
+		const p = JSON.parse(new TextDecoder().decode(fromB64u(payload))) as { d?: unknown; t?: unknown };
+		if (typeof p.d !== "string" || typeof p.t !== "number") return null;
+		if (Math.abs(Date.now() - p.t) > MAX_SKEW_MS) return null;
+		const pub = keyOf(p.d);
+		if (!pub) return null;
+		const key = await crypto.subtle.importKey("raw", fromB64u(pub), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+		const ok = await crypto.subtle.verify(
+			{ name: "ECDSA", hash: "SHA-256" },
+			key,
+			fromB64u(sig),
+			enc.encode(`whitebox.v2 hub-auth\0${payload}`),
+		);
+		return ok ? p.d : null;
+	} catch {
+		return null;
+	}
 }

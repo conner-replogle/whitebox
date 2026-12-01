@@ -1,31 +1,44 @@
 import { DurableObject } from "cloudflare:workers";
-import type { CameraPresence, HubFrame, HubMsg } from "../../proto/ts";
+import type { CameraPresence, HubDevice, HubFrame, HubMsg } from "../../proto/ts";
+import { verifyDeviceToken } from "./auth";
 
-// One Hub per location. Cameras and viewers attach over the WebSocket
-// Hibernation API: the object sleeps between messages, keepalive pings are
-// answered at the edge (auto-response) without waking it, and all per-socket
-// state lives in socket attachments, so nothing is lost across hibernation.
-// Clients also send an occasional ping *with an id*: it bypasses the edge
-// auto-response, so it wakes this object — which is when an old version
-// discovers it was redeployed and drops its sockets (see checkGeneration).
+// One Hub per location. Cameras, paired devices and guests attach over the
+// WebSocket Hibernation API: the object sleeps between messages, keepalive
+// pings are answered at the edge (auto-response) without waking it, and all
+// per-socket state lives in socket attachments, so nothing is lost across
+// hibernation. Clients also send an occasional ping *with an id*: it bypasses
+// the edge auto-response, so it wakes this object — which is when an old
+// version discovers it was redeployed and drops its sockets (checkGeneration).
 //
-// Protocol: crates/wb-proto (whitebox.v1). The hub routes by `to`, always
-// stamps `from`, and rejects frames from another major version.
+// Protocol: crates/wb-proto (whitebox.v2) and docs/security.md. The hub is
+// an untrusted relay: everything between a device and a camera is a sealed
+// box it can neither read nor forge. It only routes by `to`, always stamps
+// `from`, and keeps strangers off: a device socket needs a token signed by a
+// key in the camera's registry (published by the camera), and guests (pairing
+// or asking to join) are few, short-lived and may only send sealed boxes.
 
-export const VERSION = 1;
-export const SUBPROTOCOL = "whitebox.v1";
+export const VERSION = 2;
+export const SUBPROTOCOL = "whitebox.v2";
 // Must equal wb_proto::PING_TEXT / PONG_TEXT byte for byte (auto-response).
-export const PING_TEXT = '{"v":1,"type":"ping"}';
-export const PONG_TEXT = '{"v":1,"type":"pong"}';
+export const PING_TEXT = '{"v":2,"type":"ping"}';
+export const PONG_TEXT = '{"v":2,"type":"pong"}';
 
-export type Kind = "camera" | "viewer";
+export type Kind = "camera" | "device" | "guest";
 interface Attachment {
 	kind: Kind;
 	id: string;
 	client?: string;
+	/** Guests: when the socket must close (ms), and frames sent so far. */
+	expires?: number;
+	frames?: number;
 }
 
+const GUEST_MAX = 4;
+const GUEST_TTL_MS = 3 * 60 * 1000;
+const GUEST_MAX_FRAMES = 16;
+
 const tagOf = (kind: Kind, id: string) => `${kind}:${id}`;
+const registryKey = (camera: string) => `devices:${camera}`;
 
 interface HubEnv {
 	CF_VERSION: WorkerVersionMetadata;
@@ -66,27 +79,76 @@ export class Hub extends DurableObject<HubEnv> {
 		return false;
 	}
 
+	/** The device id a token proves, if its key is in `camera`'s registry. */
+	async verifyDevice(camera: string, token: string): Promise<string | null> {
+		const registry = (await this.ctx.storage.get<HubDevice[]>(registryKey(camera))) ?? [];
+		return verifyDeviceToken(token, (id) => registry.find((d) => d.id === id)?.sig_pub ?? null);
+	}
+
 	async fetch(req: Request): Promise<Response> {
 		const kind = req.headers.get("X-Entity-Kind") as Kind | null;
-		const id = req.headers.get("X-Entity-Id");
-		if ((kind !== "camera" && kind !== "viewer") || !id) return new Response("bad entity", { status: 400 });
-
-		// A camera reconnecting replaces its previous socket.
-		if (kind === "camera") {
-			for (const old of this.ctx.getWebSockets(tagOf(kind, id))) old.close(4000, "replaced");
+		let id = req.headers.get("X-Entity-Id") ?? "";
+		const camera = req.headers.get("X-Camera") ?? "";
+		let attachment: Attachment;
+		switch (kind) {
+			case "camera":
+				if (!id) return new Response("bad entity", { status: 400 });
+				// A camera reconnecting replaces its previous socket.
+				for (const old of this.ctx.getWebSockets(tagOf("camera", id))) old.close(4000, "replaced");
+				attachment = { kind, id };
+				break;
+			case "device": {
+				const device = await this.verifyDevice(camera, req.headers.get("X-Device-Token") ?? "");
+				if (!device) return new Response("unauthorized", { status: 401 });
+				id = device;
+				for (const old of this.ctx.getWebSockets(tagOf("device", id))) old.close(4000, "replaced");
+				attachment = { kind, id };
+				break;
+			}
+			case "guest": {
+				id = `g-${crypto.randomUUID()}`;
+				const guests = this.ctx.getWebSockets("guest");
+				// Oldest first: make room for this one.
+				for (const old of guests.slice(0, Math.max(0, guests.length - GUEST_MAX + 1))) {
+					try {
+						old.close(4008, "too many guests");
+					} catch {}
+				}
+				attachment = { kind, id, expires: Date.now() + GUEST_TTL_MS, frames: 0 };
+				const alarm = await this.ctx.storage.getAlarm();
+				if (alarm == null || alarm > attachment.expires!) await this.ctx.storage.setAlarm(attachment.expires!);
+				break;
+			}
+			default:
+				return new Response("bad entity", { status: 400 });
 		}
 
 		const [client, server] = Object.values(new WebSocketPair());
-		this.ctx.acceptWebSocket(server, [tagOf(kind, id), kind]);
-		server.serializeAttachment({ kind, id } satisfies Attachment);
+		this.ctx.acceptWebSocket(server, [tagOf(attachment.kind, id), attachment.kind]);
+		server.serializeAttachment(attachment);
 
 		// The build of *this object instance*: during a rollout a new Worker can
 		// still hand sockets to an old-version object, which is then evicted.
 		this.send(server, { type: "welcome", peer_id: id, server: "whitebox-cloud", build: this.env.CF_VERSION.id });
-		if (kind === "camera") this.broadcastCameras();
+		if (attachment.kind === "camera") this.broadcastCameras();
 		else this.send(server, { type: "cameras", cameras: this.cameraList() }, "hub");
 
 		return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": SUBPROTOCOL } });
+	}
+
+	/** Close guests past their time. */
+	async alarm() {
+		const now = Date.now();
+		let next = Infinity;
+		for (const ws of this.ctx.getWebSockets("guest")) {
+			const a = ws.deserializeAttachment() as Attachment;
+			if ((a.expires ?? 0) <= now) {
+				try {
+					ws.close(4008, "guest time is up");
+				} catch {}
+			} else next = Math.min(next, a.expires!);
+		}
+		if (next !== Infinity) await this.ctx.storage.setAlarm(next);
 	}
 
 	async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
@@ -100,6 +162,17 @@ export class Hub extends DurableObject<HubEnv> {
 		}
 		if (frame?.v !== VERSION) return this.error(ws, "unsupported_version", `hub speaks v${VERSION}`);
 
+		if (me.kind === "guest") {
+			me.frames = (me.frames ?? 0) + 1;
+			ws.serializeAttachment(me);
+			if (me.frames > GUEST_MAX_FRAMES || (me.expires ?? 0) < Date.now()) {
+				try {
+					ws.close(4008, "guest limit reached");
+				} catch {}
+				return;
+			}
+		}
+
 		switch (frame.type) {
 			case "hello":
 				ws.serializeAttachment({ ...me, client: frame.client } satisfies Attachment);
@@ -112,27 +185,49 @@ export class Hub extends DurableObject<HubEnv> {
 				return this.send(ws, { type: "pong" }, undefined, frame.id ?? undefined);
 			case "pong":
 				return;
+			case "devices":
+				if (me.kind !== "camera") return this.error(ws, "unauthorized", "only a camera publishes devices");
+				return this.setRegistry(me.id, frame.devices);
+			case "sealed":
+				break;
+			default:
+				return this.error(ws, "bad_request", `${frame.type} is not relayed`);
 		}
 
-		// Everything else is routed. Viewers may only address cameras; cameras
-		// may address one viewer or "*" (all viewers).
+		// Sealed boxes are routed. Devices and guests may only address a camera;
+		// a camera addresses one device or guest.
 		const to = frame.to;
 		if (!to) return this.error(ws, "bad_request", "missing `to`");
-		const out = JSON.stringify({ ...frame, from: me.id });
+		const out = JSON.stringify({ v: VERSION, type: "sealed", to, from: me.id, enc: frame.enc, ct: frame.ct });
 		const targets =
-			me.kind === "viewer"
-				? this.ctx.getWebSockets(tagOf("camera", to))
-				: to === "*"
-					? this.ctx.getWebSockets("viewer")
-					: this.ctx.getWebSockets(tagOf("viewer", to));
-		if (targets.length === 0 && me.kind === "viewer") {
-			const session = "session" in frame ? (frame.session as string) : undefined;
-			return this.send(ws, { type: "error", session, code: "camera_offline", message: `${to} is offline` });
+			me.kind === "camera"
+				? [...this.ctx.getWebSockets(tagOf("device", to)), ...this.ctx.getWebSockets(tagOf("guest", to))]
+				: this.ctx.getWebSockets(tagOf("camera", to));
+		if (targets.length === 0 && me.kind !== "camera") {
+			return this.send(ws, { type: "error", code: "camera_offline", message: `${to} is offline` });
 		}
 		for (const t of targets) {
 			try {
 				t.send(out);
 			} catch {}
+		}
+	}
+
+	/** Store a camera's registry and drop the sockets of devices no longer in it. */
+	private async setRegistry(camera: string, devices: HubDevice[]) {
+		if (!Array.isArray(devices)) return;
+		const clean = devices
+			.filter((d) => typeof d?.id === "string" && typeof d?.sig_pub === "string")
+			.map((d) => ({ id: d.id, sig_pub: d.sig_pub }));
+		await this.ctx.storage.put(registryKey(camera), clean);
+		const allowed = new Set(clean.map((d) => d.id));
+		for (const ws of this.ctx.getWebSockets("device")) {
+			const a = ws.deserializeAttachment() as Attachment;
+			if (!allowed.has(a.id)) {
+				try {
+					ws.close(4003, "device removed");
+				} catch {}
+			}
 		}
 	}
 
@@ -162,17 +257,17 @@ export class Hub extends DurableObject<HubEnv> {
 	cameraList(): CameraPresence[] {
 		// No readyState filter: sockets restored after hibernation don't report
 		// OPEN, and the runtime already drops closed sockets from this list.
-		return this.ctx
-			.getWebSockets("camera")
-			.map((ws) => {
-				const a = ws.deserializeAttachment() as Attachment;
-				return { id: a.id, online: true, client: a.client ?? null };
-			});
+		return this.ctx.getWebSockets("camera").map((ws) => {
+			const a = ws.deserializeAttachment() as Attachment;
+			return { id: a.id, online: true, client: a.client ?? null };
+		});
 	}
 
 	private broadcastCameras() {
 		const cameras = this.cameraList();
-		for (const ws of this.ctx.getWebSockets("viewer")) this.send(ws, { type: "cameras", cameras }, "hub");
+		for (const ws of [...this.ctx.getWebSockets("device"), ...this.ctx.getWebSockets("guest")]) {
+			this.send(ws, { type: "cameras", cameras }, "hub");
+		}
 	}
 
 	private error(ws: WebSocket, code: Extract<HubMsg, { type: "error" }>["code"], message: string) {

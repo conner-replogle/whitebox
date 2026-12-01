@@ -1,1 +1,1 @@
-{"v":1,"id":6,"type":"state","state":{"version":"whiteboxd 0.1.0","night":"day","ptz":{"pan":1525,"tilt":775,"pan_max":3150,"tilt_max":1580},"recording":true,"talkback":true,"viewers":2,"playback_viewers":1}}
+{"v":2,"id":6,"type":"state","state":{"version":"whiteboxd 0.1.0","night":"day","ptz":{"pan":1525,"tilt":775,"pan_max":3150,"tilt_max":1580},"recording":true,"talkback":true,"viewers":2,"playback_viewers":1}}

@@ -1,32 +1,67 @@
 //! Signaling: one outbound TLS WebSocket to the cloud hub (subprotocol
-//! `whitebox.v1`, frames from `wb-proto`), on its own thread so network/TLS
+//! `whitebox.v2`, frames from `wb-proto`), on its own thread so network/TLS
 //! stalls never touch the media loop. Messages to the media loop go over a
 //! channel plus a wake pipe the loop polls.
+//!
+//! Everything between the camera and a device is a sealed box
+//! (docs/security.md). This thread opens and seals them, so the P-256 work
+//! (tens of ms on the camera's core) never stalls video. It also runs the
+//! pairing and join policy (`wb_trust::Trust`, shared with the media loop for
+//! the owner commands on the control channel).
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
 use tungstenite::Message;
-use wb_proto::{CameraEvent, ErrorCode, HubFrame, HubMsg, Role};
+use wb_proto::{CameraEvent, ErrorCode, HubFrame, HubMsg, PendingJoin, Role, SealedMsg};
+use wb_trust::{Action, Incoming, PairSecret, Trust};
+
+/// Where `whiteboxd pair` finds the one-time pairing secret.
+pub const PAIR_FILE: &str = "/run/whitebox/pair.json";
+/// Written on `welcome`: the hub URL and our id there, for `whiteboxd pair`.
+pub const HUB_FILE: &str = "/run/whitebox/hub.json";
+
+pub type SharedTrust = Arc<Mutex<Trust>>;
 
 #[derive(Debug)]
 pub enum ToMedia {
-    Offer { from: String, session: String, sdp: String },
-    Hangup { session: String },
+    /// From an authenticated, registered device.
+    Offer { device: String, session: String, sdp: String },
+    Hangup { device: String, session: String },
+    /// Tell owners on an open control channel.
+    JoinRequested(PendingJoin),
+    /// End this device's sessions.
+    Revoked(String),
 }
 
 #[derive(Debug)]
 pub enum FromMedia {
-    Answer { to: String, session: String, sdp: String },
-    Error { to: String, session: String, code: ErrorCode, message: String },
-    /// Broadcast to every viewer.
+    Answer { device: String, session: String, sdp: String },
+    Error { device: String, session: String, code: ErrorCode, message: String },
+    /// To every paired device.
     Event(CameraEvent),
+    /// Results of an owner command on the control channel (`Revoked` and
+    /// `JoinRequested` already handled by the media loop).
+    Actions(Vec<Action>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PairFile {
+    pub secret: String,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct HubFile {
+    pub server: String,
+    pub hub_id: String,
 }
 
 /// The media loop's end of signaling.
@@ -52,7 +87,7 @@ impl Signaling {
     }
 }
 
-pub fn spawn(server: &str, token: String, capabilities: Vec<String>) -> std::io::Result<Signaling> {
+pub fn spawn(server: &str, token: String, capabilities: Vec<String>, trust: SharedTrust) -> std::io::Result<Signaling> {
     let (to_media_tx, to_media_rx) = mpsc::channel();
     let (from_media_tx, from_media_rx) = mpsc::channel();
     let (wake_rx, wake_tx) = UnixStream::pair()?;
@@ -62,8 +97,11 @@ pub fn spawn(server: &str, token: String, capabilities: Vec<String>) -> std::io:
         "{}/api/ws",
         server.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1)
     );
+    let server_owned = server.trim_end_matches('/').to_string();
     thread::Builder::new().name("signaling".into()).spawn(move || {
         let mut s = Worker {
+            server: server_owned,
+            trust,
             url,
             tls: tls_config(),
             build: None,
@@ -79,6 +117,9 @@ pub fn spawn(server: &str, token: String, capabilities: Vec<String>) -> std::io:
 }
 
 struct Worker {
+    /// The hub's https origin (for the pairing link).
+    server: String,
+    trust: SharedTrust,
     url: String,
     tls: Arc<rustls::ClientConfig>,
     /// `welcome.build` of the current socket (for logs).
@@ -158,16 +199,22 @@ impl Worker {
         self.build = None;
         loop {
             loop {
-                let frame = match self.from_media.try_recv() {
-                    Ok(FromMedia::Answer { to, session, sdp }) => HubFrame::new(HubMsg::Answer { session, sdp }).to(to),
-                    Ok(FromMedia::Error { to, session, code, message }) => {
-                        HubFrame::new(HubMsg::Error { session: Some(session), code, message }).to(to)
+                let actions = match self.from_media.try_recv() {
+                    Ok(FromMedia::Answer { device, session, sdp }) => vec![self.to_device(&device, SealedMsg::Answer { session, sdp })],
+                    Ok(FromMedia::Error { device, session, code, message }) => {
+                        vec![self.to_device(&device, SealedMsg::Error { session: Some(session), code, message })]
                     }
-                    Ok(FromMedia::Event(event)) => HubFrame::new(HubMsg::Event { event }).to("*"),
+                    Ok(FromMedia::Event(event)) => {
+                        let ids: Vec<String> = self.trust().hub_devices().into_iter().map(|d| d.id).collect();
+                        ids.iter().map(|id| self.to_device(id, SealedMsg::Event { event: event.clone() })).collect()
+                    }
+                    Ok(FromMedia::Actions(a)) => a,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return Ok(()),
                 };
-                ws.send(Message::text(frame.encode())).map_err(|e| format!("send: {e}"))?;
+                for a in actions {
+                    self.act(&mut ws, a)?;
+                }
             }
             if last_rx.elapsed() > DEAD_AFTER {
                 return Err(format!("no traffic from the hub for {:?}; reconnecting", last_rx.elapsed()));
@@ -198,7 +245,9 @@ impl Worker {
                             continue;
                         }
                     }
-                    self.handle(t.as_str());
+                    for a in self.handle(t.as_str()) {
+                        self.act(&mut ws, a)?;
+                    }
                 }
                 Ok(Message::Close(_)) => return Ok(()),
                 Ok(_) => last_rx = Instant::now(),
@@ -208,31 +257,118 @@ impl Worker {
         }
     }
 
-    fn handle(&mut self, text: &str) {
-        let frame = match HubFrame::decode(text) {
-            Ok(f) => f,
-            Err(e) => return log::warn!("signaling: undecodable frame: {e}"),
-        };
-        if frame.v != wb_proto::VERSION {
-            return log::warn!("signaling: ignoring v{} frame", frame.v);
-        }
-        let from = frame.from.unwrap_or_default();
-        let msg = match frame.msg {
-            HubMsg::Offer { session, sdp } => ToMedia::Offer { from, session, sdp },
-            HubMsg::Hangup { session } => ToMedia::Hangup { session },
-            HubMsg::Welcome { peer_id, server, build } => {
-                log::info!("signaling: welcome from {server} as {peer_id} (build {})", build.as_deref().unwrap_or("?"));
-                self.build = build;
-                return;
-            }
-            HubMsg::Error { code, message, .. } => return log::warn!("signaling: hub error {code:?}: {message}"),
-            HubMsg::Pong | HubMsg::Ping | HubMsg::Cameras { .. } => return,
-            other => return log::debug!("signaling: ignoring {other:?}"),
-        };
+    fn trust(&self) -> std::sync::MutexGuard<'_, Trust> {
+        self.trust.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A sealed message for a registered device (dropped if it isn't one).
+    fn to_device(&self, device: &str, msg: SealedMsg) -> Action {
+        let t = self.trust();
+        let kem = t.device(device).and_then(|d| wb_trust::from_b64u(&d.kem_pub).ok()).unwrap_or_default();
+        Action::Send { hub_id: device.to_string(), to_id: device.to_string(), to_kem_pub: kem, msg }
+    }
+
+    fn to_media(&self, msg: ToMedia) {
         if self.to_media.send(msg).is_ok() {
             let _ = (&self.wake).write(&[1]);
         }
     }
+
+    /// Carry out one trust action on the hub socket.
+    fn act(&mut self, ws: &mut Ws, action: Action) -> Result<(), String> {
+        let frame = match action {
+            Action::Send { hub_id, to_id, to_kem_pub, msg } => {
+                if to_kem_pub.is_empty() {
+                    log::warn!("signaling: no key for {to_id}; dropping {}", kind(&msg));
+                    return Ok(());
+                }
+                let sealed = wb_trust::sealed::seal_msg(self.trust().identity(), &to_id, &to_kem_pub, msg, wb_media::now_ms());
+                match sealed {
+                    Ok(m) => HubFrame::new(m).to(hub_id),
+                    Err(e) => {
+                        log::warn!("signaling: sealing for {to_id}: {e}");
+                        return Ok(());
+                    }
+                }
+            }
+            Action::Publish(devices) => HubFrame::new(HubMsg::Devices { devices }),
+            Action::JoinRequested(r) => {
+                self.to_media(ToMedia::JoinRequested(r));
+                return Ok(());
+            }
+            Action::Revoked(id) => {
+                self.to_media(ToMedia::Revoked(id));
+                return Ok(());
+            }
+            Action::ConsumePairSecret => {
+                let _ = std::fs::remove_file(PAIR_FILE);
+                return Ok(());
+            }
+        };
+        ws.send(Message::text(frame.encode())).map_err(|e| format!("send: {e}"))
+    }
+
+    fn handle(&mut self, text: &str) -> Vec<Action> {
+        let frame = match HubFrame::decode(text) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("signaling: undecodable frame: {e}");
+                return vec![];
+            }
+        };
+        if frame.v != wb_proto::VERSION {
+            log::warn!("signaling: ignoring v{} frame", frame.v);
+            return vec![];
+        }
+        let from = frame.from.unwrap_or_default();
+        match frame.msg {
+            HubMsg::Sealed { enc, ct } => {
+                let t = Instant::now();
+                let incoming = self.trust().receive(&from, &enc, &ct, wb_media::now_ms(), read_pair_secret);
+                log::debug!("signaling: sealed box from {from} opened in {:?}", t.elapsed());
+                match incoming {
+                    Ok(Incoming::Device { device_id, msg }) => match msg {
+                        SealedMsg::Offer { session, sdp } => self.to_media(ToMedia::Offer { device: device_id, session, sdp }),
+                        SealedMsg::Hangup { session } => self.to_media(ToMedia::Hangup { device: device_id, session }),
+                        other => log::debug!("signaling: ignoring {} from {device_id}", kind(&other)),
+                    },
+                    Ok(Incoming::Handled(actions)) => return actions,
+                    Err(e) => log::warn!("signaling: sealed box from {from} refused: {e}"),
+                }
+            }
+            HubMsg::Welcome { peer_id, server, build } => {
+                log::info!("signaling: welcome from {server} as {peer_id} (build {})", build.as_deref().unwrap_or("?"));
+                self.build = build;
+                let mut t = self.trust();
+                t.set_hub_id(peer_id.clone());
+                let hub = HubFile { server: self.server.clone(), hub_id: peer_id };
+                if let Err(e) = std::fs::create_dir_all("/run/whitebox")
+                    .and_then(|_| std::fs::write(HUB_FILE, serde_json::to_vec(&hub).expect("serializes")))
+                {
+                    log::warn!("signaling: {HUB_FILE}: {e}");
+                }
+                // The hub forgets nothing across our reconnects, but may be a new deployment.
+                return vec![Action::Publish(t.hub_devices())];
+            }
+            HubMsg::Error { code, message, .. } => log::warn!("signaling: hub error {code:?}: {message}"),
+            HubMsg::Pong | HubMsg::Ping | HubMsg::Cameras { .. } => {}
+            other => log::debug!("signaling: ignoring {other:?}"),
+        }
+        vec![]
+    }
+}
+
+/// The pending pairing secret, if `whiteboxd pair` made one. Its age comes
+/// from the file's mtime (camera clock).
+fn read_pair_secret() -> Option<PairSecret> {
+    let meta = std::fs::metadata(PAIR_FILE).ok()?;
+    let f: PairFile = serde_json::from_slice(&std::fs::read(PAIR_FILE).ok()?).ok()?;
+    let created_ms = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+    Some(PairSecret { secret: wb_trust::from_b64u(&f.secret).ok()?, created_ms, reset: f.reset })
+}
+
+fn kind(m: &SealedMsg) -> String {
+    serde_json::to_value(m).ok().and_then(|v| v.get("type").and_then(|t| t.as_str()).map(String::from)).unwrap_or_default()
 }
 
 fn tls_config() -> Arc<rustls::ClientConfig> {

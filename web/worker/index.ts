@@ -1,55 +1,36 @@
-import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
-import { createMiddleware } from "hono/factory";
-import { z } from "zod";
-import type { IceResponse, IceServer, MeResponse, OkResponse, VersionResponse } from "../shared/api";
-import { clearSessionCookie, hasBearer, hasValidSession, makeSessionCookie, safeEqual } from "./auth";
+import type { IceResponse, IceServer, VersionResponse } from "../shared/api";
+import { deviceToken, hasBearer } from "./auth";
 import { Hub, SUBPROTOCOL } from "./hub";
 
 export { Hub };
 
 type Bindings = Env & {
-  /** Optional Cloudflare TURN key (Realtime → TURN) for viewers behind strict NATs. */
+  /** Optional Cloudflare TURN key (Realtime → TURN) for devices behind strict NATs. */
   TURN_KEY_ID?: string;
   TURN_KEY_API_TOKEN?: string;
 };
 type AppEnv = { Bindings: Bindings };
 
-// Single account, single location for now.
+// Single location for now; a location's hub can hold several cameras.
 const LOCATION = "home";
 const STUN: IceServer = { urls: ["stun:stun.cloudflare.com:3478"] };
 
 const hub = (env: Bindings) => env.HUB.get(env.HUB.idFromName(LOCATION)) as DurableObjectStub<Hub>;
 
-const requireSession = createMiddleware<AppEnv>(async (c, next) => {
-  if (!(await hasValidSession(c.req.raw, c.env.SESSION_SECRET))) return c.json({ error: "login required" }, 401);
-  await next();
-});
-
-//   POST /api/login   {password}
-//   POST /api/logout
-//   GET  /api/version deployment version {build} (no auth)
-//   GET  /api/ws      WebSocket, subprotocol whitebox.v1: camera (Bearer) or viewer (cookie)
-//   GET  /api/me      session check + camera ids
-//   GET  /api/ice     ICE servers for viewers (STUN, plus Cloudflare TURN when configured)
+// The relay for the whitebox iPhone app (docs/security.md). There is no web
+// viewer: only paired devices can watch, and only through sealed boxes.
+//
+//   GET /api/version  deployment version {build} (no auth)
+//   GET /api/ws       WebSocket, subprotocol whitebox.v2:
+//                       camera  Authorization: Bearer <CAMERA_TOKEN>
+//                       device  ?camera=<id>, Authorization: Whitebox <signed token>
+//                       guest   ?camera=<id>&guest=1 (pairing / asking to join)
+//   GET /api/ice      ICE servers (STUN, plus Cloudflare TURN when configured): devices only
 const api = new Hono<AppEnv>()
   .use(async (c, next) => {
     await next();
     c.header("Cache-Control", "no-store");
-  })
-  .post("/login", zValidator("json", z.object({ password: z.string() }), (r, c) => {
-    if (!r.success) return c.json({ error: "password required" }, 400);
-  }), async (c) => {
-    const { password } = c.req.valid("json");
-    if (!c.env.VIEWER_PASSWORD || !(await safeEqual(password, c.env.VIEWER_PASSWORD))) {
-      return c.json({ error: "Wrong password" }, 401);
-    }
-    c.header("Set-Cookie", await makeSessionCookie(c.env.SESSION_SECRET));
-    return c.json<OkResponse>({ ok: true });
-  })
-  .post("/logout", (c) => {
-    c.header("Set-Cookie", clearSessionCookie());
-    return c.json<OkResponse>({ ok: true });
   })
   // Unauthenticated: clients compare it with their socket's `welcome.build`
   // to detect a split brain after a deploy.
@@ -58,31 +39,39 @@ const api = new Hono<AppEnv>()
     if (c.req.header("Upgrade") !== "websocket") return c.json({ error: "expected websocket" }, 426);
     const offered = (c.req.header("Sec-WebSocket-Protocol") ?? "").split(",").map((s) => s.trim());
     if (!offered.includes(SUBPROTOCOL)) return c.json({ error: `subprotocol ${SUBPROTOCOL} required` }, 400);
-    let kind: "camera" | "viewer";
-    let id: string;
+    const camera = c.req.query("camera") ?? c.env.CAMERA_ID;
+    // Rebuild headers so a client can never supply X-Entity-* itself.
+    const headers = new Headers({ Upgrade: "websocket", "X-Camera": camera });
+    const token = deviceToken(c.req.raw);
     if (await hasBearer(c.req.raw, c.env.CAMERA_TOKEN)) {
-      kind = "camera";
-      id = c.env.CAMERA_ID;
-    } else if (await hasValidSession(c.req.raw, c.env.SESSION_SECRET)) {
-      kind = "viewer";
-      id = `v-${crypto.randomUUID()}`; // one id per viewer connection
+      headers.set("X-Entity-Kind", "camera");
+      headers.set("X-Entity-Id", c.env.CAMERA_ID);
+    } else if (token) {
+      headers.set("X-Entity-Kind", "device");
+      headers.set("X-Device-Token", token);
+    } else if (c.req.query("guest") === "1") {
+      headers.set("X-Entity-Kind", "guest");
     } else {
       return c.json({ error: "unauthorized" }, 401);
     }
-    // Rebuild headers so a client can never supply X-Entity-* itself.
-    const headers = new Headers({ Upgrade: "websocket", "X-Entity-Kind": kind, "X-Entity-Id": id });
     return hub(c.env).fetch(new Request("https://hub/ws", { headers }));
   })
-  .use(requireSession)
-  .get("/me", (c) => c.json<MeResponse>({ ok: true, cameras: [c.env.CAMERA_ID] }))
-  .get("/ice", async (c) => c.json<IceResponse>({ iceServers: await iceServers(c.env) }))
-  .get("/debug/sockets", async (c) => c.json(await hub(c.env).debugSockets()));
+  .get("/ice", async (c) => {
+    const token = deviceToken(c.req.raw);
+    const camera = c.req.query("camera") ?? c.env.CAMERA_ID;
+    if (!token || !(await hub(c.env).verifyDevice(camera, token))) return c.json({ error: "unauthorized" }, 401);
+    return c.json<IceResponse>({ iceServers: await iceServers(c.env) });
+  })
+  .get("/debug/sockets", async (c) => {
+    if (!(await hasBearer(c.req.raw, c.env.CAMERA_TOKEN))) return c.json({ error: "unauthorized" }, 401);
+    return c.json(await hub(c.env).debugSockets());
+  });
 
 const app = new Hono<AppEnv>()
   .route("/api", api)
   .all("/api/*", (c) => c.json({ error: "not found" }, 404))
-  // Everything else is the React app (static assets, SPA fallback).
-  .all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
+  .get("/", (c) => c.text("whitebox relay. Cameras are viewed in the Whitebox iPhone app.\n"))
+  .all("*", (c) => c.text("not found\n", 404));
 
 app.onError((e, c) => {
   console.error(e);

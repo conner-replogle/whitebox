@@ -1,4 +1,4 @@
-//! # whitebox wire protocol, v1
+//! # whitebox wire protocol, v2
 //!
 //! One source of truth for every message between the camera (`whiteboxd`),
 //! the cloud hub (Cloudflare Worker + Durable Object) and viewers (the PWA).
@@ -7,14 +7,21 @@
 //! checked by both the Rust and TypeScript sides.
 //!
 //! ## Layers
-//! * **Hub frames** ([`HubFrame`]) over the WebSocket to the hub:
-//!   link (hello / welcome / ping / pong / cameras) and signaling (offer /
-//!   answer / hangup / error), plus camera → viewer events.
+//! * **Hub frames** ([`HubFrame`]) over the WebSocket to the hub: link
+//!   (hello / welcome / ping / pong / cameras / error), the camera's device
+//!   registry ([`HubMsg::Devices`]), and [`HubMsg::Sealed`] boxes.
+//! * **Sealed messages** ([`SealedBody`] / [`SealedMsg`]) inside a sealed box:
+//!   encrypted to the recipient and signed by the sender (HPKE + ECDSA P-256,
+//!   see `docs/security.md` and the `wb-trust` crate). Signaling (offer /
+//!   answer / hangup), pairing, joining and events travel only this way, so
+//!   the hub can neither read nor forge them.
 //! * **Control frames** ([`ControlFrame`]) over the WebRTC data channel
-//!   `"control"`, end to end between viewer and camera.
+//!   `"control"`, end to end between a paired device and the camera (DTLS,
+//!   whose fingerprints the sealed SDP authenticates).
 //!
 //! ## Versioning rules
-//! * The WebSocket subprotocol is [`SUBPROTOCOL`] (`whitebox.v1`); the hub
+//! * v2 replaced v1's plaintext signaling with sealed boxes (breaking).
+//! * The WebSocket subprotocol is [`SUBPROTOCOL`] (`whitebox.v2`); the hub
 //!   refuses clients that don't offer it. Every frame also carries `v`.
 //! * Within a major version, changes are **additive only**: new optional
 //!   fields (`#[serde(default)]`) and new message types. Receivers ignore
@@ -27,8 +34,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 1;
-pub const SUBPROTOCOL: &str = "whitebox.v1";
+pub const VERSION: u16 = 2;
+pub const SUBPROTOCOL: &str = "whitebox.v2";
 /// Data channel label for [`ControlFrame`]s.
 pub const CONTROL_CHANNEL: &str = "control";
 
@@ -46,8 +53,8 @@ pub struct HubFrame {
     /// Correlation id for request/response pairs (optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u32>,
-    /// Destination hub id (`"*"` from a camera = all viewers). Omitted for
-    /// messages addressed to the hub itself.
+    /// Destination hub id: the camera (from a device or guest), or one device
+    /// or guest (from the camera). Omitted for messages addressed to the hub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     /// Sender hub id. **Set by the hub**; anything a client puts here is overwritten.
@@ -90,10 +97,8 @@ pub enum HubMsg {
     /// Hub → viewers: camera presence (sent on connect and on every change).
     Cameras { cameras: Vec<CameraPresence> },
 
-    // signaling (viewer ↔ camera, routed by the hub)
-    Offer { session: String, sdp: String },
-    Answer { session: String, sdp: String },
-    Hangup { session: String },
+    /// A hub-level error (e.g. `camera_offline`, `unauthorized`). Errors
+    /// from the camera itself travel sealed ([`SealedMsg::Error`]).
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
@@ -101,25 +106,37 @@ pub enum HubMsg {
         message: String,
     },
 
-    // camera → viewers
-    Event { event: CameraEvent },
+    /// A sealed box, routed by the hub, opaque to it (see `docs/security.md`).
+    Sealed {
+        /// HPKE encapsulated key (b64u, 65 bytes).
+        enc: String,
+        /// HPKE ciphertext of `signature ‖ body` (b64u).
+        ct: String,
+    },
+
+    /// Camera → hub: the devices allowed to open a device socket. The hub
+    /// closes the sockets of devices no longer listed.
+    Devices { devices: Vec<HubDevice> },
 
     /// A message type this build doesn't know (newer peer). Ignore it.
     #[serde(other)]
     Unknown,
 }
 
-/// The exact keepalive texts (`{"v":1,"type":"ping"}` / `pong`), registered
+/// The exact keepalive texts (`{"v":2,"type":"ping"}` / `pong`), registered
 /// with the Durable Object as a hibernation auto-response pair.
-pub const PING_TEXT: &str = r#"{"v":1,"type":"ping"}"#;
-pub const PONG_TEXT: &str = r#"{"v":1,"type":"pong"}"#;
+pub const PING_TEXT: &str = r#"{"v":2,"type":"ping"}"#;
+pub const PONG_TEXT: &str = r#"{"v":2,"type":"pong"}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Camera,
-    Viewer,
+    /// A paired device (iPhone), authenticated by its signing key.
+    Device,
+    /// An unpaired device that is pairing or asking to join.
+    Guest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,9 +185,129 @@ pub enum CameraEvent {
     Unknown,
 }
 
+// ───────────────────────────── sealed ─────────────────────────────
+
+/// The registry entry the camera publishes to the hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct HubDevice {
+    pub id: String,
+    /// X9.63 uncompressed P-256 point, b64u.
+    pub sig_pub: String,
+}
+
+/// The signed, encrypted body of a sealed box.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct SealedBody {
+    /// Sender key id.
+    pub from: String,
+    /// Recipient key id.
+    pub to: String,
+    /// Sender wall clock, ms (informational).
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub ts: u64,
+    /// 16 random bytes, b64u (replay detection).
+    pub n: String,
+    pub msg: SealedMsg,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SealedMsg {
+    // device → camera
+    Offer { session: String, sdp: String },
+    Hangup { session: String },
+    /// First pairing, with the secret from the setup QR code.
+    Pair { secret: String, device: DeviceInfo },
+    /// Ask to join, with the secret from an owner's invite.
+    Join { secret: String, device: DeviceInfo },
+
+    // camera → device
+    Answer { session: String, sdp: String },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        code: ErrorCode,
+        message: String,
+    },
+    /// Pairing finished, or a join was approved.
+    Paired { camera: CameraInfo, role: DeviceRole },
+    JoinPending { request_id: String, safety: String },
+    JoinDenied { request_id: String },
+    /// To owners: someone asks to join.
+    JoinRequest { request: PendingJoin },
+    Event { event: CameraEvent },
+    /// This device was removed from the camera.
+    Revoked,
+
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct DeviceInfo {
+    /// Key id of `sig_pub`.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub model: String,
+    pub sig_pub: String,
+    pub kem_pub: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct CameraInfo {
+    /// Key id of `sig_pub`.
+    pub id: String,
+    /// The camera's id on the hub.
+    pub hub_id: String,
+    pub name: String,
+    pub sig_pub: String,
+    pub kem_pub: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceRole {
+    /// Can invite, approve and revoke devices.
+    Owner,
+    /// Can watch and control.
+    Member,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct PendingJoin {
+    pub request_id: String,
+    pub device: DeviceInfo,
+    /// 8-digit safety code both phones show.
+    pub safety: String,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub requested_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct DeviceSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub model: String,
+    pub role: DeviceRole,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub added_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
+}
+
 // ───────────────────────────── control ─────────────────────────────
 
-/// A frame on the WebRTC `control` data channel (viewer ↔ camera).
+/// A frame on the WebRTC `control` data channel (device ↔ camera).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(TS), ts(export))]
 pub struct ControlFrame {
@@ -212,6 +349,21 @@ pub enum ControlMsg {
     SetSpeed { speed: f32 },
     /// Stop playback and return to live.
     Live,
+    /// Paired devices and pending join requests (answered with `devices`).
+    ListDevices,
+    /// Owner only: a one-time invite for another device (answered with `invite`).
+    CreateInvite,
+    /// Owner only: let a pending device in.
+    ApproveJoin {
+        request_id: String,
+        /// Make it an owner too (default: member).
+        #[serde(default)]
+        owner: bool,
+    },
+    /// Owner only.
+    DenyJoin { request_id: String },
+    /// Owner only; the last owner cannot be revoked.
+    RevokeDevice { device_id: String },
 
     // camera → viewer
     Ack {
@@ -240,6 +392,21 @@ pub enum ControlMsg {
     /// Pushed to every viewer whenever the counts change: connected streams
     /// watching live, and watching a recording. Includes the receiver.
     Viewers { live: u8, playback: u8 },
+    Devices {
+        devices: Vec<DeviceSummary>,
+        /// Empty unless the receiver is an owner.
+        pending: Vec<PendingJoin>,
+        /// The receiver's own device id.
+        you: String,
+    },
+    Invite {
+        secret: String,
+        /// Camera clock.
+        #[cfg_attr(feature = "ts", ts(type = "number"))]
+        expires_ms: u64,
+    },
+    /// Pushed to connected owners when a device asks to join.
+    JoinRequest { request: PendingJoin },
 
     #[serde(other)]
     Unknown,
@@ -325,6 +492,15 @@ impl HubFrame {
     }
 }
 
+impl SealedBody {
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("SealedBody serializes")
+    }
+    pub fn decode(b: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(b)
+    }
+}
+
 impl ControlFrame {
     pub fn new(msg: ControlMsg) -> Self {
         Self { v: VERSION, id: None, msg }
@@ -359,18 +535,22 @@ mod tests {
 
     #[test]
     fn unknown_types_and_fields_are_tolerated() {
-        let f = HubFrame::decode(r#"{"v":1,"type":"teleport","whatever":3}"#).unwrap();
+        let f = HubFrame::decode(r#"{"v":2,"type":"teleport","whatever":3}"#).unwrap();
         assert_eq!(f.msg, HubMsg::Unknown);
-        let f = HubFrame::decode(r#"{"v":1,"type":"hangup","session":"s","future_field":true}"#).unwrap();
-        assert_eq!(f.msg, HubMsg::Hangup { session: "s".into() });
-        let c = ControlFrame::decode(br#"{"v":1,"id":7,"type":"zoom","x":2}"#).unwrap();
+        let f = HubFrame::decode(r#"{"v":2,"type":"sealed","enc":"e","ct":"c","future_field":true}"#).unwrap();
+        assert_eq!(f.msg, HubMsg::Sealed { enc: "e".into(), ct: "c".into() });
+        let b = SealedBody::decode(br#"{"from":"a","to":"b","ts":1,"n":"x","msg":{"type":"teleport"}}"#).unwrap();
+        assert_eq!(b.msg, SealedMsg::Unknown);
+        let c = ControlFrame::decode(br#"{"v":2,"id":7,"type":"zoom","x":2}"#).unwrap();
         assert_eq!((c.id, c.msg), (Some(7), ControlMsg::Unknown));
     }
 
     #[test]
     fn play_speed_defaults_to_one() {
-        let c = ControlFrame::decode(br#"{"v":1,"type":"play","start_ms":5}"#).unwrap();
+        let c = ControlFrame::decode(br#"{"v":2,"type":"play","start_ms":5}"#).unwrap();
         assert_eq!(c.msg, ControlMsg::Play { start_ms: 5, speed: 1.0 });
+        let c = ControlFrame::decode(br#"{"v":2,"type":"approve_join","request_id":"r"}"#).unwrap();
+        assert_eq!(c.msg, ControlMsg::ApproveJoin { request_id: "r".into(), owner: false });
     }
 
     /// Every golden fixture parses and re-serialises to the same JSON value.
@@ -378,12 +558,14 @@ mod tests {
     fn golden_fixtures_round_trip() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../proto/fixtures");
         let mut n = 0;
-        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_file()) {
             let text = std::fs::read_to_string(e.path()).unwrap();
             let want: serde_json::Value = serde_json::from_str(&text).unwrap();
             let name = e.file_name().into_string().unwrap();
             let got = if name.starts_with("hub.") {
                 serde_json::to_value(HubFrame::decode(&text).unwrap()).unwrap()
+            } else if name.starts_with("sealed.") {
+                serde_json::to_value(SealedBody::decode(text.as_bytes()).unwrap()).unwrap()
             } else {
                 serde_json::to_value(ControlFrame::decode(text.as_bytes()).unwrap()).unwrap()
             };

@@ -26,7 +26,9 @@ use wb_proto::{CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, Mo
 
 use crate::peer::{Peer, PeerEvent};
 use crate::playback::{Cmd, Feed, Item};
-use crate::signaling::{FromMedia, Signaling, ToMedia};
+use crate::signaling::{FromMedia, SharedTrust, Signaling, ToMedia};
+use wb_proto::DeviceRole;
+use wb_trust::Action;
 use crate::stun::Stun;
 
 #[derive(Debug, Clone)]
@@ -94,7 +96,7 @@ const FAKE_STALL_FILE: &str = "/run/whitebox/fake-stall";
 /// restarts us if it stops changing (a hung loop never reaches the stall check).
 const HEARTBEAT_FILE: &str = "/run/whitebox/heartbeat";
 
-pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options, stop: &AtomicBool) -> Result<()> {
+pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recorder>, opts: Options, stop: &AtomicBool) -> Result<()> {
     let udp = UdpSocket::bind("0.0.0.0:0")?;
     udp.set_nonblocking(true)?;
     match wb_os::set_send_buffer(udp.as_raw_fd(), 1 << 20) {
@@ -182,6 +184,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         // 1. Drain every viewer: transmits, events, next timeout.
         let mut next_wake = now + Duration::from_millis(500);
         let mut gone = Vec::new();
+        let mut revoked: Vec<String> = Vec::new();
         let mut want_idr = false;
         for i in 0..peers.len() {
             events.clear();
@@ -201,9 +204,19 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                     PeerEvent::Control(data) => {
                         let ctx = Ctx { rec_dir: opts.rec_dir.as_deref(), viewers: ViewerCounts::of(&peers), recording: rec.is_some() };
                         let was_playing = peers[i].playback.is_some();
-                        let replies = control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &ctx, &data);
+                        let mut actions = Vec::new();
+                        let replies = control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &ctx, &trust, &mut actions, &data);
                         for r in replies {
                             peers[i].send_control(&r);
+                        }
+                        for a in &actions {
+                            if let Action::Revoked(id) = a {
+                                revoked.push(id.clone());
+                            }
+                        }
+                        actions.retain(|a| !matches!(a, Action::Revoked(_) | Action::JoinRequested(_)));
+                        if !actions.is_empty() {
+                            let _ = sig.tx.send(FromMedia::Actions(actions));
                         }
                         // A viewer back from playback needs a keyframe to resume live. Only
                         // then: forcing one on every control message (state polls, PTZ
@@ -230,6 +243,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
             let p = peers.remove(i);
             log::info!("media: viewer {} left ({} remaining)", p.session, peers.len());
         }
+        drop_revoked(&mut peers, &revoked);
         if want_idr {
             if let Some(v) = cam.video() {
                 let _ = v.request_keyframe();
@@ -258,8 +272,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         }
         while let Ok(msg) = sig.rx.try_recv() {
             match msg {
-                ToMedia::Offer { from, session, sdp } => {
-                    peers.retain(|p| p.session != session);
+                ToMedia::Offer { device, session, sdp } => {
+                    peers.retain(|p| !(p.session == session && p.device == device));
                     // A viewer that never finished connecting can't hold a slot.
                     peers.retain(|p| p.connected || p.created.elapsed() < Duration::from_secs(20));
                     // At the limit, refuse the newcomer rather than evict someone watching:
@@ -272,7 +286,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                             "The camera is already streaming to {} viewers, its limit. It will connect when someone leaves.",
                             opts.max_viewers
                         );
-                        let _ = sig.tx.send(FromMedia::Error { to: from, session, code: ErrorCode::Busy, message });
+                        let _ = sig.tx.send(FromMedia::Error { device, session, code: ErrorCode::Busy, message });
                         continue;
                     }
                     let t = Instant::now();
@@ -280,7 +294,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                         Ok(rtc) => (rtc, true),
                         Err(_) => (Peer::new_rtc(&dtls_cert), false),
                     };
-                    match Peer::answer(session.clone(), &sdp, host, stun.mapped, rtc) {
+                    match Peer::answer(device.clone(), session.clone(), &sdp, host, stun.mapped, rtc) {
                         Ok((peer, answer)) => {
                             log::info!(
                                 "media: answering viewer {session} (answer built in {:?}, {})",
@@ -288,15 +302,23 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                                 if pooled { "pooled rtc" } else { "rtc built inline" }
                             );
                             peers.push(peer);
-                            let _ = sig.tx.send(FromMedia::Answer { to: from, session, sdp: answer });
+                            let _ = sig.tx.send(FromMedia::Answer { device, session, sdp: answer });
                         }
                         Err(message) => {
                             log::warn!("media: offer {session} rejected: {message}");
-                            let _ = sig.tx.send(FromMedia::Error { to: from, session, code: ErrorCode::BadRequest, message });
+                            let _ = sig.tx.send(FromMedia::Error { device, session, code: ErrorCode::BadRequest, message });
                         }
                     }
                 }
-                ToMedia::Hangup { session } => peers.retain(|p| p.session != session),
+                ToMedia::Hangup { device, session } => peers.retain(|p| !(p.session == session && p.device == device)),
+                ToMedia::Revoked(id) => drop_revoked(&mut peers, std::slice::from_ref(&id)),
+                ToMedia::JoinRequested(request) => {
+                    let t = trust.lock().unwrap_or_else(|p| p.into_inner());
+                    let msg = ControlFrame::new(ControlMsg::JoinRequest { request });
+                    for p in peers.iter_mut().filter(|p| t.role(&p.device) == Some(DeviceRole::Owner)) {
+                        p.send_control(&msg);
+                    }
+                }
             }
         }
 
@@ -546,6 +568,20 @@ fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peer
     }
 }
 
+/// End every session of a removed device.
+fn drop_revoked(peers: &mut Vec<Peer>, revoked: &[String]) {
+    if revoked.is_empty() {
+        return;
+    }
+    peers.retain(|p| {
+        let keep = !revoked.contains(&p.device);
+        if !keep {
+            log::info!("media: ending {} of removed device {}", p.session, p.device);
+        }
+        keep
+    });
+}
+
 struct Ctx<'a> {
     rec_dir: Option<&'a std::path::Path>,
     viewers: ViewerCounts,
@@ -573,13 +609,17 @@ impl ViewerCounts {
     }
 }
 
-/// Handle one control frame from a viewer; returns the frames to send back.
+/// Handle one control frame from a device; returns the frames to send back.
+/// Device-management commands add registry actions to `actions`.
+#[allow(clippy::too_many_arguments)]
 fn control(
     cam: &mut PanV3,
     peer: &mut Peer,
     night_mode: &mut NightMode,
     auto: &mut AutoDayNight,
     ctx: &Ctx,
+    trust: &SharedTrust,
+    actions: &mut Vec<Action>,
     data: &[u8],
 ) -> Vec<ControlFrame> {
     let frame = match ControlFrame::decode(data) {
@@ -680,8 +720,41 @@ fn control(
             peer.playback = None;
             ok()
         }
+        ControlMsg::ListDevices => {
+            let mut t = trust.lock().unwrap_or_else(|p| p.into_inner());
+            vec![ControlFrame::reply_to(id, t.list(&peer.device, now_ms()))]
+        }
+        ControlMsg::CreateInvite => {
+            let mut t = trust.lock().unwrap_or_else(|p| p.into_inner());
+            match t.create_invite(&peer.device, now_ms()) {
+                Ok((secret, expires_ms)) => vec![ControlFrame::reply_to(id, ControlMsg::Invite { secret, expires_ms })],
+                Err(e) => fail(ErrorCode::Unauthorized, e.to_string()),
+            }
+        }
+        ControlMsg::ApproveJoin { request_id, owner } => {
+            let r = trust.lock().unwrap_or_else(|p| p.into_inner()).approve(&peer.device, &request_id, owner, now_ms());
+            registry_result(id, r, actions)
+        }
+        ControlMsg::DenyJoin { request_id } => {
+            let r = trust.lock().unwrap_or_else(|p| p.into_inner()).deny(&peer.device, &request_id, now_ms());
+            registry_result(id, r, actions)
+        }
+        ControlMsg::RevokeDevice { device_id } => {
+            let r = trust.lock().unwrap_or_else(|p| p.into_inner()).revoke(&peer.device, &device_id);
+            registry_result(id, r, actions)
+        }
         // Camera → viewer messages or newer types: not requests we serve.
         _ => fail(ErrorCode::BadRequest, "not a request".into()),
+    }
+}
+
+fn registry_result(id: Option<u32>, r: wb_trust::Result<Vec<Action>>, actions: &mut Vec<Action>) -> Vec<ControlFrame> {
+    match r {
+        Ok(a) => {
+            actions.extend(a);
+            vec![ControlFrame::ok(id)]
+        }
+        Err(e) => vec![ControlFrame::err(id, ErrorCode::Unauthorized, e.to_string())],
     }
 }
 

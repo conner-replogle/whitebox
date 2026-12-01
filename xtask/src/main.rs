@@ -81,13 +81,14 @@ fn main() {
                 .expect("write index.ts");
             println!("[xtask] wrote {} protocol types to proto/ts", names.len());
         }
+        "pair" => pair(&default_host, rest.iter().any(|a| a == "--reset")),
         "stop-stock" => stop_stock(rest.first().map_or(default_host.as_str(), String::as_str)),
         _ => usage(),
     }
 }
 
 fn usage() -> ! {
-    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|stop-stock|proto] ...  (see xtask/src/main.rs)");
+    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|pair [--reset]|stop-stock|proto] ...  (see xtask/src/main.rs)");
     exit(2)
 }
 
@@ -274,6 +275,33 @@ fn upload(local: &str, remote: &str, host: &str) {
         exit(1);
     }
     println!("[xtask] installed {remote}");
+}
+
+/// Open pairing on the camera and show the setup QR code for the first iPhone
+/// (docs/security.md). The code is valid for 10 minutes and one use.
+fn pair(host: &str, reset: bool) {
+    let cmd = format!("set -a; . /etc/whitebox/env; set +a; whiteboxd pair{}", if reset { " --reset" } else { "" });
+    let out = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", &format!("root@{host}"), &cmd])
+        .output()
+        .unwrap_or_else(|e| {
+            eprintln!("[xtask] ssh: {e}");
+            exit(1)
+        });
+    if !out.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        exit(1);
+    }
+    let link = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let png = workspace_root().join("target/pair.png");
+    let qr = Command::new("qrencode").args(["-t", "ANSIUTF8", "-m", "2", &link]).status();
+    if qr.map(|s| s.success()).unwrap_or(false) {
+        let _ = Command::new("qrencode").args(["-o", png.to_str().unwrap(), "-s", "8", &link]).status();
+        println!("\nScan with the Whitebox app (Pair a camera). Also saved as {}", png.display());
+    } else {
+        println!("(install qrencode to see a QR code here)");
+    }
+    println!("Valid for 10 minutes, one use{}.\nLink (paste it in the app on a simulator):\n{link}", if reset { "; pairing replaces every paired device" } else { "" });
 }
 
 fn stop_stock(host: &str) {

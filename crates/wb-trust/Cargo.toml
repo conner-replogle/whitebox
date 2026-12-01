@@ -1,0 +1,20 @@
+[package]
+name = "wb-trust"
+version = "0.1.0"
+edition.workspace = true
+description = "Paired-device trust for whitebox (protocol v2): P-256 identities, sealed boxes (HPKE + ECDSA), hub auth tokens, safety codes, and the device registry / pairing / invite policy. Pure Rust, host-tested (see docs/security.md)."
+
+[dependencies]
+wb-proto = { path = "../wb-proto" }
+hpke = { version = "0.15.2", default-features = false, features = ["nistp", "aes", "alloc"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+sha2 = "0.11"
+base64 = "0.22"
+getrandom = "0.4"
+subtle = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log.workspace = true
+
+[lints]
+workspace = true

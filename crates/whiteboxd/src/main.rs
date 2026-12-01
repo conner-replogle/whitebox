@@ -1,10 +1,14 @@
 //! whiteboxd: the whitebox camera daemon for the Wyze Cam Pan v3.
 //!
-//! Live 1080p H.264 + Opus to browsers over P2P WebRTC (str0m), signaling
-//! through the cloud hub (wb-proto `whitebox.v1`), continuous recording with
-//! motion bookmarks, per-viewer playback over a second track pair, talk-back
-//! to the speaker, and PTZ / night-vision control on a data channel.
+//! Live 1080p H.264 + Opus to paired iPhones over P2P WebRTC (str0m),
+//! signaling through the cloud hub in sealed boxes (wb-proto `whitebox.v2`,
+//! docs/security.md), continuous recording with motion bookmarks, per-viewer
+//! playback over a second track pair, talk-back to the speaker, and PTZ /
+//! night-vision / device control on a data channel.
 //! Configuration: environment (normally `/etc/whitebox/env`), see `Settings`.
+//!
+//! `whiteboxd pair [--reset]` opens pairing for the first iPhone and prints
+//! the link the setup QR code carries (`cargo xtask pair` wraps it).
 #![forbid(unsafe_code)]
 
 /// Logs a stack trace before an absurd allocation aborts us (see wb_os::ProbeAlloc).
@@ -27,6 +31,9 @@ use wb_proto::NightMode;
 
 struct Settings {
     server: String,
+    name: String,
+    identity: PathBuf,
+    devices: PathBuf,
     token: String,
     fps: u32,
     bitrate_kbps: u32,
@@ -73,6 +80,9 @@ impl Settings {
         });
         Ok(Self {
             server,
+            name: env("WB_NAME").unwrap_or_else(|| "Pan v3".into()),
+            identity: env("WB_IDENTITY").unwrap_or_else(|| "/etc/whitebox/identity.json".into()).into(),
+            devices: env("WB_DEVICES").unwrap_or_else(|| "/etc/whitebox/devices.json".into()).into(),
             token,
             fps,
             bitrate_kbps,
@@ -112,6 +122,17 @@ impl Settings {
 fn main() {
     wb_core::logger::init();
     wb_os::link_entropy();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("pair") {
+        match pair(args.iter().any(|a| a == "--reset")) {
+            Ok(link) => println!("{link}"),
+            Err(e) => {
+                eprintln!("whiteboxd pair: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let settings = match Settings::from_env() {
         Ok(s) => s,
         Err(e) => {
@@ -163,8 +184,66 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    let sig = signaling::spawn(&s.server, s.token.clone(), s.capabilities())?;
-    media::run(cam, sig, recorder, s.options, stop)?;
+    let (identity, created) = wb_trust::Identity::load_or_create(&s.identity)?;
+    if created {
+        log::info!("trust: new camera identity {} in {}", identity.id(), s.identity.display());
+    }
+    let trust = wb_trust::Trust::new(identity, s.name.clone(), Some(s.devices.clone()))?;
+    log::info!(
+        "trust: camera {} with {} paired device(s){}",
+        trust.identity().id(),
+        trust.hub_devices().len(),
+        if trust.has_owner() { "" } else { "; no owner yet: run `cargo xtask pair`" }
+    );
+    let trust = std::sync::Arc::new(std::sync::Mutex::new(trust));
+    let sig = signaling::spawn(&s.server, s.token.clone(), s.capabilities(), trust.clone())?;
+    media::run(cam, sig, trust, recorder, s.options, stop)?;
     drop(lock);
     Ok(())
+}
+
+/// Open pairing: a fresh one-time secret in [`signaling::PAIR_FILE`] (read by
+/// the running daemon), and the `whitebox://pair` link for the setup QR code.
+fn pair(reset: bool) -> Result<String, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let hub: signaling::HubFile = std::fs::read(signaling::HUB_FILE)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or("whiteboxd is not running or not connected to the hub yet (no /run/whitebox/hub.json)")?;
+    let identity_path = env("WB_IDENTITY").unwrap_or_else(|| "/etc/whitebox/identity.json".into());
+    let (identity, _) = wb_trust::Identity::load_or_create(std::path::Path::new(&identity_path)).map_err(|e| e.to_string())?;
+    let name = env("WB_NAME").unwrap_or_else(|| "Pan v3".into());
+    let secret = wb_trust::b64u(&wb_trust::random::<16>());
+    let file = signaling::PairFile { secret: secret.clone(), reset };
+    let tmp = format!("{}.tmp", signaling::PAIR_FILE);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&serde_json::to_vec(&file).expect("serializes")))
+        .and_then(|_| std::fs::rename(&tmp, signaling::PAIR_FILE))
+        .map_err(|e| format!("{}: {e}", signaling::PAIR_FILE))?;
+    let q = |s: &str| percent_encode(s);
+    Ok(format!(
+        "whitebox://pair?v=2&hub={}&cam={}&name={}&sig={}&kem={}&s={secret}",
+        q(&hub.server),
+        q(&hub.hub_id),
+        q(&name),
+        wb_trust::b64u(identity.sig_pub()),
+        wb_trust::b64u(identity.kem_pub()),
+    ))
+}
+
+/// Percent-encode everything but RFC 3986 unreserved characters.
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }

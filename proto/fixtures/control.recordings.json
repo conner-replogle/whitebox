@@ -1,1 +1,1 @@
-{"v":1,"id":7,"type":"recordings","spans":[{"start_ms":1764530000000,"end_ms":1764530060000}],"motion":[{"start_ms":1764530010000,"end_ms":1764530016000,"peak_permille":250}],"now_ms":1764530070000}
+{"v":2,"id":7,"type":"recordings","spans":[{"start_ms":1764530000000,"end_ms":1764530060000}],"motion":[{"start_ms":1764530010000,"end_ms":1764530016000,"peak_permille":250}],"now_ms":1764530070000}

@@ -1,18 +1,13 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  // One Worker serves both the API (Hono, worker/) and the React app (src/,
-  // built by Vite into static assets). `npm run deploy` publishes both at once.
+  // The whitebox relay: hub Durable Object (signaling between paired iPhones
+  // and cameras, all sealed end to end) and TURN credentials. No web viewer.
   "name": "whitebox-cloud",
   "main": "./worker/index.ts",
   "compatibility_date": "2026-11-01",
   "routes": [{ "pattern": "dash.whitebox.sh", "custom_domain": true }],
   "workers_dev": true,
   "account_id": "c6f8f04408d88cfe47437164e1c4ace2",
-  "assets": {
-    "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
-  },
   "durable_objects": {
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]
   },
@@ -21,6 +16,6 @@
   "vars": {
     "CAMERA_ID": "pan"
   }
-  // Secrets (wrangler secret put): CAMERA_TOKEN, VIEWER_PASSWORD, SESSION_SECRET,
-  // optionally TURN_KEY_ID + TURN_KEY_API_TOKEN (Cloudflare Realtime TURN).
+  // Secrets (wrangler secret put): CAMERA_TOKEN, optionally TURN_KEY_ID +
+  // TURN_KEY_API_TOKEN (Cloudflare Realtime TURN).
 }

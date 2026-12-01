@@ -1,0 +1,645 @@
+//! The camera's device registry and its pairing / invite / join / revoke
+//! policy. No I/O except the registry file; time is an input.
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use wb_proto::{CameraInfo, ControlMsg, DeviceInfo, DeviceRole, DeviceSummary, ErrorCode, HubDevice, PendingJoin, SealedMsg};
+
+use crate::keys::{point, write_private};
+use crate::sealed::open_msg;
+use crate::{b64u, ct_eq, from_b64u, key_id, safety_code, Error, Identity, Result};
+
+/// How long the setup QR code's secret stays valid.
+pub const PAIR_TTL_MS: u64 = 10 * 60 * 1000;
+pub const INVITE_TTL_MS: u64 = 10 * 60 * 1000;
+const PENDING_TTL_MS: u64 = 10 * 60 * 1000;
+pub const MAX_INVITES: usize = 3;
+pub const MAX_PENDING: usize = 4;
+const REPLAY_WINDOW: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Device {
+    #[serde(flatten)]
+    info: DeviceInfo,
+    role: DeviceRole,
+    added_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    added_by: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    devices: Vec<Device>,
+}
+
+/// The one-time secret from `whiteboxd pair` (the setup QR code).
+#[derive(Debug, Clone)]
+pub struct PairSecret {
+    pub secret: Vec<u8>,
+    /// Camera clock when it was made.
+    pub created_ms: u64,
+    /// Replace every registered device when pairing succeeds.
+    pub reset: bool,
+}
+
+struct Invite {
+    secret: [u8; 16],
+    expires_ms: u64,
+}
+
+struct Pending {
+    request: PendingJoin,
+    /// Where the asking device is reachable (its guest socket).
+    hub_id: String,
+    expires_ms: u64,
+}
+
+/// What the caller must do after a registry operation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Seal `msg` to this device and send it to `hub_id` through the hub.
+    Send { hub_id: String, to_id: String, to_kem_pub: Vec<u8>, msg: SealedMsg },
+    /// The registry changed: publish it to the hub (`HubMsg::Devices`).
+    Publish(Vec<HubDevice>),
+    /// Tell owners with an open control channel.
+    JoinRequested(PendingJoin),
+    /// End this device's sessions.
+    Revoked(String),
+    /// The pairing secret was used: delete it.
+    ConsumePairSecret,
+}
+
+/// An authenticated sealed message.
+#[derive(Debug)]
+pub enum Incoming {
+    /// From a registered device (signaling).
+    Device { device_id: String, msg: SealedMsg },
+    /// Pairing or joining, already handled: do these.
+    Handled(Vec<Action>),
+}
+
+pub struct Trust {
+    identity: Identity,
+    name: String,
+    hub_id: String,
+    path: Option<PathBuf>,
+    devices: Vec<Device>,
+    invites: Vec<Invite>,
+    pending: Vec<Pending>,
+    seen: VecDeque<String>,
+}
+
+impl std::fmt::Debug for Trust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Trust").field("id", &self.identity.id()).field("devices", &self.devices.len()).finish_non_exhaustive()
+    }
+}
+
+impl Trust {
+    /// `registry`: the JSON file the devices are kept in (none: memory only).
+    pub fn new(identity: Identity, name: impl Into<String>, registry: Option<PathBuf>) -> Result<Self> {
+        let stored: Stored = match registry.as_ref().map(std::fs::read_to_string) {
+            Some(Ok(text)) => serde_json::from_str(&text).map_err(|e| Error::Io(format!("device registry: {e}")))?,
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(format!("device registry: {e}"))),
+            _ => Stored::default(),
+        };
+        Ok(Self {
+            identity,
+            name: name.into(),
+            hub_id: String::new(),
+            path: registry,
+            devices: stored.devices,
+            invites: Vec::new(),
+            pending: Vec::new(),
+            seen: VecDeque::new(),
+        })
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    /// The camera's id on the hub (from `welcome`).
+    pub fn set_hub_id(&mut self, id: impl Into<String>) {
+        self.hub_id = id.into();
+    }
+
+    pub fn camera_info(&self) -> CameraInfo {
+        CameraInfo {
+            id: self.identity.id(),
+            hub_id: self.hub_id.clone(),
+            name: self.name.clone(),
+            sig_pub: b64u(self.identity.sig_pub()),
+            kem_pub: b64u(self.identity.kem_pub()),
+        }
+    }
+
+    pub fn hub_devices(&self) -> Vec<HubDevice> {
+        self.devices.iter().map(|d| HubDevice { id: d.info.id.clone(), sig_pub: d.info.sig_pub.clone() }).collect()
+    }
+
+    pub fn role(&self, device_id: &str) -> Option<DeviceRole> {
+        self.find(device_id).map(|d| d.role)
+    }
+
+    pub fn device(&self, device_id: &str) -> Option<&DeviceInfo> {
+        self.find(device_id).map(|d| &d.info)
+    }
+
+    pub fn has_owner(&self) -> bool {
+        self.devices.iter().any(|d| d.role == DeviceRole::Owner)
+    }
+
+    /// Owners' ids.
+    pub fn owners(&self) -> impl Iterator<Item = &str> {
+        self.devices.iter().filter(|d| d.role == DeviceRole::Owner).map(|d| d.info.id.as_str())
+    }
+
+    fn find(&self, id: &str) -> Option<&Device> {
+        self.devices.iter().find(|d| d.info.id == id)
+    }
+
+    /// Open, authenticate and dispatch a sealed box that `from_hub` sent.
+    /// `pair_secret` is consulted only for a `pair` message.
+    pub fn receive(
+        &mut self,
+        from_hub: &str,
+        enc: &str,
+        ct: &str,
+        now_ms: u64,
+        pair_secret: impl FnOnce() -> Option<PairSecret>,
+    ) -> Result<Incoming> {
+        let (opened, body) = open_msg(&self.identity, enc, ct)?;
+        let self_signed = match &body.msg {
+            SealedMsg::Pair { device, .. } | SealedMsg::Join { device, .. } => Some(device.clone()),
+            _ => None,
+        };
+        let sender_key = match (self.find(&body.from), &self_signed) {
+            (Some(d), _) => from_b64u(&d.info.sig_pub)?,
+            (None, Some(dev)) => {
+                if dev.id != body.from {
+                    return Err(Error::Rejected("device id does not match the sender".into()));
+                }
+                from_b64u(&dev.sig_pub)?
+            }
+            (None, None) => return Err(Error::Rejected(format!("{} is not a paired device", body.from))),
+        };
+        if key_id(&sender_key) != body.from {
+            return Err(Error::Rejected("sender key does not match its id".into()));
+        }
+        opened.verify(&sender_key)?;
+        if self.seen.contains(&body.n) {
+            return Err(Error::Replay);
+        }
+        if self.seen.len() >= REPLAY_WINDOW {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(body.n.clone());
+
+        match body.msg {
+            SealedMsg::Pair { secret, device } => Ok(Incoming::Handled(self.pair(from_hub, &secret, device, pair_secret(), now_ms))),
+            SealedMsg::Join { secret, device } => Ok(Incoming::Handled(self.join(from_hub, &secret, device, now_ms))),
+            msg => Ok(Incoming::Device { device_id: body.from, msg }),
+        }
+    }
+
+    fn reply(hub_id: &str, to: &DeviceInfo, msg: SealedMsg) -> Action {
+        Action::Send {
+            hub_id: hub_id.to_string(),
+            to_id: to.id.clone(),
+            to_kem_pub: from_b64u(&to.kem_pub).unwrap_or_default(),
+            msg,
+        }
+    }
+
+    fn refuse(hub_id: &str, to: &DeviceInfo, code: ErrorCode, message: &str) -> Vec<Action> {
+        vec![Self::reply(hub_id, to, SealedMsg::Error { session: None, code, message: message.into() })]
+    }
+
+    /// The device is checked (keys on the curve, id = key id of its signing key).
+    fn checked(device: &DeviceInfo) -> Result<()> {
+        let sig = point(&from_b64u(&device.sig_pub)?)?;
+        point(&from_b64u(&device.kem_pub)?)?;
+        if key_id(&sig) != device.id {
+            return Err(Error::Rejected("device id is not its key id".into()));
+        }
+        if device.name.chars().count() > 64 || device.model.len() > 64 {
+            return Err(Error::Rejected("device name too long".into()));
+        }
+        Ok(())
+    }
+
+    /// Already registered (same keys): answer `paired` again (retries).
+    fn already(&self, hub_id: &str, device: &DeviceInfo) -> Option<Vec<Action>> {
+        let d = self.find(&device.id)?;
+        if d.info.sig_pub != device.sig_pub {
+            return Some(Self::refuse(hub_id, device, ErrorCode::Unauthorized, "device id collision"));
+        }
+        Some(vec![Self::reply(hub_id, &d.info, SealedMsg::Paired { camera: self.camera_info(), role: d.role })])
+    }
+
+    fn pair(&mut self, hub_id: &str, secret: &str, device: DeviceInfo, ps: Option<PairSecret>, now_ms: u64) -> Vec<Action> {
+        if let Err(e) = Self::checked(&device) {
+            return Self::refuse(hub_id, &device, ErrorCode::BadRequest, &e.to_string());
+        }
+        let Some(ps) = ps else {
+            return self.already(hub_id, &device).unwrap_or_else(|| {
+                Self::refuse(hub_id, &device, ErrorCode::Unauthorized, "pairing is not open on the camera (run `cargo xtask pair`)")
+            });
+        };
+        if !ct_eq(&from_b64u(secret).unwrap_or_default(), &ps.secret) {
+            return Self::refuse(hub_id, &device, ErrorCode::Unauthorized, "wrong pairing code");
+        }
+        if now_ms > ps.created_ms.saturating_add(PAIR_TTL_MS) {
+            return Self::refuse(hub_id, &device, ErrorCode::Unauthorized, "pairing code expired: make a new one");
+        }
+        if !ps.reset {
+            if let Some(a) = self.already(hub_id, &device) {
+                return a;
+            }
+            if self.has_owner() {
+                return Self::refuse(hub_id, &device, ErrorCode::Unauthorized, "camera already has an owner (pair with --reset to replace)");
+            }
+        }
+        let mut actions = Vec::new();
+        if ps.reset {
+            for old in std::mem::take(&mut self.devices) {
+                if old.info.id != device.id {
+                    actions.push(Action::Revoked(old.info.id.clone()));
+                    actions.push(Self::reply(&old.info.id, &old.info, SealedMsg::Revoked));
+                }
+            }
+            self.invites.clear();
+            self.pending.clear();
+        }
+        self.devices.retain(|d| d.info.id != device.id);
+        self.devices.push(Device { info: device.clone(), role: DeviceRole::Owner, added_ms: now_ms, added_by: None });
+        actions.extend(self.save_and_publish());
+        actions.push(Action::ConsumePairSecret);
+        actions.push(Self::reply(hub_id, &device, SealedMsg::Paired { camera: self.camera_info(), role: DeviceRole::Owner }));
+        log::info!("trust: paired owner {} ({})", device.name, device.id);
+        actions
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        self.invites.retain(|i| i.expires_ms > now_ms);
+        self.pending.retain(|p| p.expires_ms > now_ms);
+    }
+
+    fn join(&mut self, hub_id: &str, secret: &str, device: DeviceInfo, now_ms: u64) -> Vec<Action> {
+        if let Err(e) = Self::checked(&device) {
+            return Self::refuse(hub_id, &device, ErrorCode::BadRequest, &e.to_string());
+        }
+        if let Some(a) = self.already(hub_id, &device) {
+            return a;
+        }
+        self.expire(now_ms);
+        if let Some(p) = self.pending.iter_mut().find(|p| p.request.device.id == device.id) {
+            // Same device again (reconnected): it may have a new guest socket.
+            p.hub_id = hub_id.to_string();
+            let msg = SealedMsg::JoinPending { request_id: p.request.request_id.clone(), safety: p.request.safety.clone() };
+            return vec![Self::reply(hub_id, &device, msg)];
+        }
+        let secret = from_b64u(secret).unwrap_or_default();
+        let Some(i) = self.invites.iter().position(|i| ct_eq(&i.secret, &secret)) else {
+            return Self::refuse(hub_id, &device, ErrorCode::Unauthorized, "invite expired or already used");
+        };
+        if self.pending.len() >= MAX_PENDING {
+            return Self::refuse(hub_id, &device, ErrorCode::Busy, "too many devices waiting for approval");
+        }
+        self.invites.remove(i);
+        let request = PendingJoin {
+            request_id: b64u(&crate::random::<9>()),
+            safety: safety_code(self.identity.sig_pub(), &from_b64u(&device.sig_pub).unwrap_or_default()),
+            device: device.clone(),
+            requested_ms: now_ms,
+        };
+        let mut actions = vec![Self::reply(
+            hub_id,
+            &device,
+            SealedMsg::JoinPending { request_id: request.request_id.clone(), safety: request.safety.clone() },
+        )];
+        for owner in self.devices.iter().filter(|d| d.role == DeviceRole::Owner) {
+            actions.push(Self::reply(&owner.info.id, &owner.info, SealedMsg::JoinRequest { request: request.clone() }));
+        }
+        actions.push(Action::JoinRequested(request.clone()));
+        log::info!("trust: {} ({}) asks to join; safety {}", device.name, device.id, request.safety);
+        self.pending.push(Pending { request, hub_id: hub_id.to_string(), expires_ms: now_ms + PENDING_TTL_MS });
+        actions
+    }
+
+    fn owner(&self, me: &str) -> Result<()> {
+        match self.role(me) {
+            Some(DeviceRole::Owner) => Ok(()),
+            _ => Err(Error::Denied("only an owner device can do that".into())),
+        }
+    }
+
+    // ───────────────── control channel (from a connected device) ─────────────────
+
+    /// `devices` for device `me`.
+    pub fn list(&mut self, me: &str, now_ms: u64) -> ControlMsg {
+        self.expire(now_ms);
+        let owner = self.owner(me).is_ok();
+        ControlMsg::Devices {
+            devices: self
+                .devices
+                .iter()
+                .map(|d| DeviceSummary {
+                    id: d.info.id.clone(),
+                    name: d.info.name.clone(),
+                    model: d.info.model.clone(),
+                    role: d.role,
+                    added_ms: d.added_ms,
+                    added_by: d.added_by.clone(),
+                })
+                .collect(),
+            pending: if owner { self.pending.iter().map(|p| p.request.clone()).collect() } else { Vec::new() },
+            you: me.to_string(),
+        }
+    }
+
+    /// A one-time invite; returns `(secret b64u, expires_ms)`.
+    pub fn create_invite(&mut self, me: &str, now_ms: u64) -> Result<(String, u64)> {
+        self.owner(me)?;
+        self.expire(now_ms);
+        if self.invites.len() >= MAX_INVITES {
+            self.invites.remove(0);
+        }
+        let invite = Invite { secret: crate::random(), expires_ms: now_ms + INVITE_TTL_MS };
+        let out = (b64u(&invite.secret), invite.expires_ms);
+        self.invites.push(invite);
+        Ok(out)
+    }
+
+    pub fn approve(&mut self, me: &str, request_id: &str, as_owner: bool, now_ms: u64) -> Result<Vec<Action>> {
+        self.owner(me)?;
+        self.expire(now_ms);
+        let i = self
+            .pending
+            .iter()
+            .position(|p| p.request.request_id == request_id)
+            .ok_or_else(|| Error::Denied("that request has expired".into()))?;
+        let p = self.pending.remove(i);
+        let role = if as_owner { DeviceRole::Owner } else { DeviceRole::Member };
+        let device = p.request.device;
+        self.devices.retain(|d| d.info.id != device.id);
+        self.devices.push(Device { info: device.clone(), role, added_ms: now_ms, added_by: Some(me.to_string()) });
+        let mut actions = self.save_and_publish();
+        actions.push(Self::reply(&p.hub_id, &device, SealedMsg::Paired { camera: self.camera_info(), role }));
+        log::info!("trust: {me} approved {} ({}) as {role:?}", device.name, device.id);
+        Ok(actions)
+    }
+
+    pub fn deny(&mut self, me: &str, request_id: &str, now_ms: u64) -> Result<Vec<Action>> {
+        self.owner(me)?;
+        self.expire(now_ms);
+        let i = self
+            .pending
+            .iter()
+            .position(|p| p.request.request_id == request_id)
+            .ok_or_else(|| Error::Denied("that request has expired".into()))?;
+        let p = self.pending.remove(i);
+        Ok(vec![Self::reply(&p.hub_id, &p.request.device, SealedMsg::JoinDenied { request_id: request_id.to_string() })])
+    }
+
+    /// An owner removes a device, or any device removes itself. The last
+    /// owner cannot be removed.
+    pub fn revoke(&mut self, me: &str, device_id: &str) -> Result<Vec<Action>> {
+        if me != device_id {
+            self.owner(me)?;
+        }
+        let d = self.find(device_id).cloned().ok_or_else(|| Error::Denied("no such device".into()))?;
+        if d.role == DeviceRole::Owner && self.owners().count() == 1 {
+            return Err(Error::Denied("can't remove the only owner".into()));
+        }
+        self.devices.retain(|x| x.info.id != device_id);
+        let mut actions = self.save_and_publish();
+        actions.push(Action::Revoked(device_id.to_string()));
+        actions.push(Self::reply(device_id, &d.info, SealedMsg::Revoked));
+        log::info!("trust: {me} removed {} ({device_id})", d.info.name);
+        Ok(actions)
+    }
+
+    fn save_and_publish(&mut self) -> Vec<Action> {
+        if let Some(path) = &self.path {
+            let text = serde_json::to_vec_pretty(&Stored { devices: self.devices.clone() }).expect("serializes");
+            if let Err(e) = write_private(path, &text) {
+                log::error!("trust: saving the device registry: {e}");
+            }
+        }
+        vec![Action::Publish(self.hub_devices())]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sealed::{open_from, seal_msg};
+    use wb_proto::HubMsg;
+
+    struct Phone {
+        id: Identity,
+        name: &'static str,
+    }
+
+    impl Phone {
+        fn new(name: &'static str) -> Self {
+            Self { id: Identity::generate(), name }
+        }
+        fn info(&self) -> DeviceInfo {
+            DeviceInfo {
+                id: self.id.id(),
+                name: self.name.into(),
+                model: "iPhone18,1".into(),
+                sig_pub: b64u(self.id.sig_pub()),
+                kem_pub: b64u(self.id.kem_pub()),
+            }
+        }
+        fn send(&self, cam: &Trust, msg: SealedMsg) -> (String, String) {
+            let HubMsg::Sealed { enc, ct } = seal_msg(&self.id, &cam.identity.id(), cam.identity.kem_pub(), msg, 1).unwrap() else {
+                unreachable!()
+            };
+            (enc, ct)
+        }
+        /// Messages in `actions` addressed to this phone, opened and verified.
+        fn inbox(&self, cam: &Trust, actions: &[Action]) -> Vec<SealedMsg> {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Send { to_id, to_kem_pub, msg, .. } if *to_id == self.id.id() => {
+                        // Seal for real and open, to exercise the whole path.
+                        let HubMsg::Sealed { enc, ct } = seal_msg(&cam.identity, to_id, to_kem_pub, msg.clone(), 1).unwrap() else {
+                            unreachable!()
+                        };
+                        Some(open_from(&self.id, cam.identity.sig_pub(), &enc, &ct).unwrap().msg)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn handled(r: Result<Incoming>) -> Vec<Action> {
+        match r.unwrap() {
+            Incoming::Handled(a) => a,
+            other => panic!("expected handled, got {other:?}"),
+        }
+    }
+
+    fn secret(reset: bool) -> PairSecret {
+        PairSecret { secret: vec![7; 16], created_ms: 0, reset }
+    }
+
+    fn paired_owner() -> (Trust, Phone) {
+        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        cam.set_hub_id("pan");
+        let owner = Phone::new("owner");
+        let (enc, ct) = owner.send(&cam, SealedMsg::Pair { secret: b64u(&[7; 16]), device: owner.info() });
+        let a = handled(cam.receive("g-1", &enc, &ct, 1000, || Some(secret(false))));
+        assert!(a.contains(&Action::ConsumePairSecret));
+        assert!(matches!(&owner.inbox(&cam, &a)[..], [SealedMsg::Paired { role: DeviceRole::Owner, .. }]));
+        (cam, owner)
+    }
+
+    #[test]
+    fn first_pairing_makes_an_owner() {
+        let (cam, owner) = paired_owner();
+        assert_eq!(cam.role(&owner.id.id()), Some(DeviceRole::Owner));
+        assert_eq!(cam.hub_devices().len(), 1);
+    }
+
+    #[test]
+    fn pairing_needs_the_right_fresh_secret() {
+        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        let p = Phone::new("p");
+        let try_pair = |cam: &mut Trust, s: &[u8], now: u64, ps: Option<PairSecret>| {
+            let (enc, ct) = p.send(cam, SealedMsg::Pair { secret: b64u(s), device: p.info() });
+            let actions = handled(cam.receive("g", &enc, &ct, now, || ps));
+            p.inbox(cam, &actions)
+        };
+        assert!(matches!(&try_pair(&mut cam, &[7; 16], 0, None)[..], [SealedMsg::Error { .. }]));
+        assert!(matches!(&try_pair(&mut cam, &[8; 16], 0, Some(secret(false)))[..], [SealedMsg::Error { .. }]));
+        assert!(matches!(&try_pair(&mut cam, &[7; 16], PAIR_TTL_MS + 1, Some(secret(false)))[..], [SealedMsg::Error { .. }]));
+        assert!(cam.hub_devices().is_empty());
+    }
+
+    #[test]
+    fn second_owner_needs_reset_and_reset_revokes_everyone() {
+        let (mut cam, owner) = paired_owner();
+        let thief = Phone::new("thief");
+        let (enc, ct) = thief.send(&cam, SealedMsg::Pair { secret: b64u(&[7; 16]), device: thief.info() });
+        let a = handled(cam.receive("g", &enc, &ct, 0, || Some(secret(false))));
+        assert!(matches!(&thief.inbox(&cam, &a)[..], [SealedMsg::Error { .. }]));
+        assert_eq!(cam.role(&thief.id.id()), None);
+
+        let (enc, ct) = thief.send(&cam, SealedMsg::Pair { secret: b64u(&[7; 16]), device: thief.info() });
+        let a = handled(cam.receive("g", &enc, &ct, 0, || Some(secret(true))));
+        assert!(a.contains(&Action::Revoked(owner.id.id())));
+        assert_eq!(owner.inbox(&cam, &a), vec![SealedMsg::Revoked]);
+        assert_eq!(cam.role(&thief.id.id()), Some(DeviceRole::Owner));
+        assert_eq!(cam.role(&owner.id.id()), None);
+    }
+
+    #[test]
+    fn strangers_and_replays_are_rejected() {
+        let (mut cam, owner) = paired_owner();
+        let stranger = Phone::new("s");
+        let (enc, ct) = stranger.send(&cam, SealedMsg::Offer { session: "s".into(), sdp: "v=0".into() });
+        assert!(matches!(cam.receive("x", &enc, &ct, 0, || None), Err(Error::Rejected(_))));
+
+        let (enc, ct) = owner.send(&cam, SealedMsg::Offer { session: "s".into(), sdp: "v=0".into() });
+        assert!(matches!(cam.receive("x", &enc, &ct, 0, || None).unwrap(), Incoming::Device { .. }));
+        assert_eq!(cam.receive("x", &enc, &ct, 0, || None).unwrap_err(), Error::Replay);
+    }
+
+    #[test]
+    fn join_flow_with_owner_approval() {
+        let (mut cam, owner) = paired_owner();
+        let o = owner.id.id();
+        let (invite, _) = cam.create_invite(&o, 0).unwrap();
+
+        let ipad = Phone::new("iPad");
+        let (enc, ct) = ipad.send(&cam, SealedMsg::Join { secret: invite.clone(), device: ipad.info() });
+        let a = handled(cam.receive("g-2", &enc, &ct, 10, || None));
+        let inbox = ipad.inbox(&cam, &a);
+        let [SealedMsg::JoinPending { request_id, safety }] = &inbox[..] else { panic!("{a:?}") };
+        assert_eq!(*safety, safety_code(cam.identity.sig_pub(), ipad.id.sig_pub()));
+        assert!(matches!(&owner.inbox(&cam, &a)[..], [SealedMsg::JoinRequest { .. }]));
+        assert!(a.iter().any(|x| matches!(x, Action::JoinRequested(_))));
+
+        // The invite is single use.
+        let other = Phone::new("other");
+        let (enc, ct) = other.send(&cam, SealedMsg::Join { secret: invite, device: other.info() });
+        let a = handled(cam.receive("g-3", &enc, &ct, 10, || None));
+        assert!(matches!(&other.inbox(&cam, &a)[..], [SealedMsg::Error { .. }]));
+
+        // A pending device can't connect yet, and a member can't approve.
+        assert_eq!(cam.role(&ipad.id.id()), None);
+        let a = cam.approve(&o, request_id, false, 20).unwrap();
+        assert!(matches!(&ipad.inbox(&cam, &a)[..], [SealedMsg::Paired { role: DeviceRole::Member, .. }]));
+        assert_eq!(cam.role(&ipad.id.id()), Some(DeviceRole::Member));
+        assert!(cam.create_invite(&ipad.id.id(), 30).is_err());
+
+        // Retrying join once approved just answers paired.
+        let (enc, ct) = ipad.send(&cam, SealedMsg::Join { secret: "x".into(), device: ipad.info() });
+        let a = handled(cam.receive("g-4", &enc, &ct, 40, || None));
+        assert!(matches!(&ipad.inbox(&cam, &a)[..], [SealedMsg::Paired { .. }]));
+    }
+
+    #[test]
+    fn join_retry_while_pending_and_expiry() {
+        let (mut cam, owner) = paired_owner();
+        let (invite, _) = cam.create_invite(&owner.id.id(), 0).unwrap();
+        let p = Phone::new("p");
+        let (enc, ct) = p.send(&cam, SealedMsg::Join { secret: invite.clone(), device: p.info() });
+        handled(cam.receive("g-1", &enc, &ct, 0, || None));
+        let (enc, ct) = p.send(&cam, SealedMsg::Join { secret: invite, device: p.info() });
+        let a = handled(cam.receive("g-2", &enc, &ct, 5, || None));
+        let [Action::Send { hub_id, msg: SealedMsg::JoinPending { request_id, .. }, .. }] = &a[..] else { panic!("{a:?}") };
+        assert_eq!(hub_id, "g-2");
+        let rid = request_id.clone();
+        assert!(cam.approve(&owner.id.id(), &rid, false, PENDING_TTL_MS + 1).is_err());
+    }
+
+    #[test]
+    fn deny_and_revoke() {
+        let (mut cam, owner) = paired_owner();
+        let o = owner.id.id();
+        let (invite, _) = cam.create_invite(&o, 0).unwrap();
+        let p = Phone::new("p");
+        let (enc, ct) = p.send(&cam, SealedMsg::Join { secret: invite, device: p.info() });
+        let a = handled(cam.receive("g", &enc, &ct, 0, || None));
+        let [SealedMsg::JoinPending { request_id, .. }] = &p.inbox(&cam, &a)[..] else { panic!() };
+        let a = cam.deny(&o, &request_id.clone(), 1).unwrap();
+        assert!(matches!(&p.inbox(&cam, &a)[..], [SealedMsg::JoinDenied { .. }]));
+
+        assert!(cam.revoke(&o, &o).is_err(), "the only owner stays");
+        let (invite, _) = cam.create_invite(&o, 0).unwrap();
+        let (enc, ct) = p.send(&cam, SealedMsg::Join { secret: invite, device: p.info() });
+        let a = handled(cam.receive("g", &enc, &ct, 0, || None));
+        let [SealedMsg::JoinPending { request_id, .. }] = &p.inbox(&cam, &a)[..] else { panic!() };
+        cam.approve(&o, &request_id.clone(), false, 1).unwrap();
+        assert!(cam.revoke(&p.id.id(), &o).is_err(), "members can't remove others");
+        let a = cam.revoke(&o, &p.id.id()).unwrap();
+        assert!(a.contains(&Action::Revoked(p.id.id())));
+        assert_eq!(p.inbox(&cam, &a), vec![SealedMsg::Revoked]);
+        assert_eq!(cam.hub_devices().len(), 1);
+    }
+
+    #[test]
+    fn registry_persists() {
+        let dir = std::env::temp_dir().join(format!("wbtrust-{}", b64u(&crate::random::<6>())));
+        let path = dir.join("devices.json");
+        let identity = Identity::generate();
+        let (s, k) = identity.secrets();
+        let mut cam = Trust::new(identity, "Pan v3", Some(path.clone())).unwrap();
+        let owner = Phone::new("owner");
+        let (enc, ct) = owner.send(&cam, SealedMsg::Pair { secret: b64u(&[7; 16]), device: owner.info() });
+        handled(cam.receive("g", &enc, &ct, 0, || Some(secret(false))));
+        let again = Trust::new(Identity::from_secrets(&s, &k).unwrap(), "Pan v3", Some(path)).unwrap();
+        assert_eq!(again.role(&owner.id.id()), Some(DeviceRole::Owner));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

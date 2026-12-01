@@ -20,6 +20,8 @@ use crate::playback::Feed;
 
 pub struct Peer {
     pub session: String,
+    /// The paired device that sealed the offer (its key id).
+    pub device: String,
     pub rtc: Rtc,
     pub live_video: Option<(Mid, Pt)>,
     pub live_audio: Option<(Mid, Pt)>,
@@ -51,7 +53,7 @@ impl Peer {
         Rtc::builder().set_rtp_mode(false).set_dtls_cert(cert.clone()).build(Instant::now())
     }
 
-    pub fn answer(session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>, mut rtc: Rtc) -> Result<(Peer, String), String> {
+    pub fn answer(device: String, session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>, mut rtc: Rtc) -> Result<(Peer, String), String> {
         let now = Instant::now();
         // A pooled Rtc may have been built long ago, and its DTLS clock (dimpl's
         // `last_now`) is the build instant until it sees a timeout. The handshake
@@ -69,6 +71,7 @@ impl Peer {
         let answer_sdp = rtc.sdp_api().accept_offer(offer).map_err(|e| format!("accept offer: {e}"))?.to_sdp_string();
         let peer = Peer {
             session,
+            device,
             rtc,
             live_video: None,
             live_audio: None,

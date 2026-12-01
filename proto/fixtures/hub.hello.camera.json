@@ -1,1 +1,1 @@
-{"v":1,"type":"hello","role":"camera","client":"whiteboxd/0.1.0","capabilities":["webrtc","ptz","night","recording","talkback"]}
+{"v":2,"type":"hello","role":"camera","client":"whiteboxd/0.1.0","capabilities":["webrtc","ptz","night","recording","talkback"]}

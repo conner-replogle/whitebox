@@ -1,6 +1,6 @@
-//! The hub, as a viewer sees it: password login (session cookie) and one
-//! `whitebox.v1` WebSocket per viewer, run on its own thread.
-use std::io::{ErrorKind, Read, Write};
+//! The hub, as a device sees it: one `whitebox.v2` WebSocket per viewer
+//! (device token, or guest while pairing), run on its own thread.
+use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -38,50 +38,20 @@ impl Server {
         Ok(rustls::StreamOwned::new(conn, tcp))
     }
 
-    /// `POST /api/login`; returns the `name=value` session cookie.
-    pub fn login(&self, password: &str) -> Result<String, String> {
-        let body = serde_json::json!({ "password": password }).to_string();
-        let mut s = self.connect()?;
-        write!(
-            s,
-            "POST /api/login HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nUser-Agent: wb-loadgen\r\nConnection: close\r\n\r\n{body}",
-            self.host,
-            body.len()
-        )
-        .map_err(|e| format!("login: {e}"))?;
-        // Read just the headers (the server may close without TLS close_notify).
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            match s.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(format!("login: {e}")),
-            }
-        }
-        let head = String::from_utf8_lossy(&buf);
-        let status = head.lines().next().unwrap_or_default();
-        if !status.contains(" 200") {
-            return Err(format!("login failed: {status}"));
-        }
-        head.lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim().eq_ignore_ascii_case("set-cookie").then(|| v.trim().split(';').next().unwrap_or_default().to_string())
-            })
-            .ok_or_else(|| "login: no session cookie in the response".into())
-    }
-
-    /// Open a viewer WebSocket and run it on a thread.
-    pub fn open_viewer(&self, cookie: &str, client: &str) -> Result<HubLink, String> {
-        let mut req = format!("wss://{}/api/ws", self.host).into_client_request().map_err(|e| format!("url: {e}"))?;
+    /// Open a hub WebSocket (as a paired device with a signed token, or as a
+    /// guest when `token` is `None`) and run it on a thread.
+    pub fn open(&self, camera: &str, token: Option<&str>, client: &str) -> Result<HubLink, String> {
+        let guest = if token.is_none() { "&guest=1" } else { "" };
+        let mut req = format!("wss://{}/api/ws?camera={camera}{guest}", self.host).into_client_request().map_err(|e| format!("url: {e}"))?;
         let h = req.headers_mut();
-        h.insert("Cookie", cookie.parse().map_err(|_| "bad cookie")?);
+        if let Some(t) = token {
+            h.insert("Authorization", format!("Whitebox {t}").parse().map_err(|_| "bad token")?);
+        }
         h.insert("Sec-WebSocket-Protocol", wb_proto::SUBPROTOCOL.parse().expect("static header"));
         let (mut ws, _) = tungstenite::client::client(req, self.connect()?).map_err(|e| format!("websocket: {e}"))?;
         ws.get_ref().sock.set_read_timeout(Some(Duration::from_millis(20))).ok();
-        let hello = HubFrame::new(HubMsg::Hello { role: Role::Viewer, client: client.to_string(), capabilities: vec![] });
+        let role = if token.is_some() { Role::Device } else { Role::Guest };
+        let hello = HubFrame::new(HubMsg::Hello { role, client: client.to_string(), capabilities: vec![] });
         ws.send(Message::text(hello.encode())).map_err(|e| format!("hello: {e}"))?;
 
         let (to_hub, outbox) = mpsc::channel::<HubFrame>();

@@ -1,11 +1,17 @@
 //! wb-loadgen: stress test and benchmark whiteboxd end to end.
 //!
-//! Headless WebRTC viewers (str0m) sign in through the real hub exactly like
-//! the web app, while the camera's own stats are read over ssh. Each scenario
-//! runs in phases; every phase prints a summary and the whole run is saved as
-//! JSON in target/bench/.
+//! Headless WebRTC viewers (str0m) connect through the real hub exactly like
+//! the iPhone app, as a paired device (sealed signaling, docs/security.md),
+//! while the camera's own stats are read over ssh. Each scenario runs in
+//! phases; every phase prints a summary and the whole run is saved as JSON in
+//! target/bench/.
 //!
-//!   WB_VIEWER_PASSWORD=… cargo run -p wb-loadgen --release -- [options] <scenario> [arg]
+//!   cargo run -p wb-loadgen --release -- [options] <scenario> [arg]
+//!
+//! First make wb-loadgen a paired device (its keys: ~/.config/whitebox/loadgen):
+//!   pair '<whitebox://pair link>'   from `cargo xtask pair` (becomes the owner)
+//!   join '<whitebox://join link>'   from an owner's invite; waits for approval
+//!   admin list | invite | approve <request id> [owner] | deny <request id> | revoke <device id>
 //!
 //! Scenarios:
 //!   ramp [secs]       1..cap live viewers, then one more (must be refused: busy)
@@ -18,6 +24,7 @@
 //! Options: --server URL (https://dash.whitebox.sh)  --camera ID (pan)  --ssh USER@HOST (root@192.168.0.162)
 //!          --cap N (the camera's WB_MAX_VIEWERS, default 2)
 mod camera;
+mod device;
 mod hub;
 mod viewer;
 
@@ -29,13 +36,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use camera::{CamPhase, Camera};
-use hub::Server;
+use device::Device;
 use viewer::{Mode, Plan, Report};
 
 struct Ctx {
-    server: Server,
-    cookie: String,
-    camera_id: String,
+    device: Device,
     cam: Camera,
     /// The camera's viewer limit (WB_MAX_VIEWERS).
     cap: usize,
@@ -64,22 +69,23 @@ fn main() {
             _ => default.to_string(),
         }
     };
-    let server_url = opt("--server", "https://dash.whitebox.sh");
-    let camera_id = opt("--camera", "pan");
     let ssh = opt("--ssh", "root@192.168.0.162");
     let cap: usize = opt("--cap", "2").parse().unwrap_or(2);
     let scenario = args.first().cloned().unwrap_or_else(|| usage());
     let arg: Option<u64> = args.get(1).and_then(|a| a.parse().ok());
 
-    let password = std::env::var("WB_VIEWER_PASSWORD").unwrap_or_else(|_| {
-        eprintln!("set WB_VIEWER_PASSWORD (the dashboard password; read from the environment only, never stored)");
-        std::process::exit(2)
-    });
-    let server = Server::new(&server_url).unwrap_or_else(|e| fail(&e));
-    let cookie = server.login(&password).unwrap_or_else(|e| fail(&e));
-    drop(password);
-    let ctx = Ctx { server, cookie, camera_id, cap, cam: Camera { ssh, run: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) } };
-    println!("signed in to {server_url}; camera '{}' via {}", ctx.camera_id, ctx.cam.ssh);
+    match scenario.as_str() {
+        "pair" | "join" => {
+            let link = args.get(1).cloned().unwrap_or_else(|| usage());
+            device::pair_or_join(&link, "wb-loadgen").unwrap_or_else(|e| fail(&e));
+            return;
+        }
+        "admin" => return admin(&args[1..]),
+        _ => {}
+    }
+    let device = Device::load().unwrap_or_else(|e| fail(&e));
+    println!("device {} → camera '{}' at {}, via {ssh}", device.identity.id(), device.pinned.camera.name, device.pinned.server);
+    let ctx = Ctx { device, cap, cam: Camera { ssh, run: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) } };
 
     let mut phases = Vec::new();
     match scenario.as_str() {
@@ -101,8 +107,34 @@ fn main() {
     save(&scenario, &phases);
 }
 
+/// One device-management command over the control channel; prints the reply.
+fn admin(args: &[String]) {
+    let msg = match (args.first().map(String::as_str), args.get(1)) {
+        (Some("list"), _) => wb_proto::ControlMsg::ListDevices,
+        (Some("invite"), _) => wb_proto::ControlMsg::CreateInvite,
+        (Some("approve"), Some(id)) => wb_proto::ControlMsg::ApproveJoin { request_id: id.clone(), owner: args.get(2).is_some_and(|a| a == "owner") },
+        (Some("deny"), Some(id)) => wb_proto::ControlMsg::DenyJoin { request_id: id.clone() },
+        (Some("revoke"), Some(id)) => wb_proto::ControlMsg::RevokeDevice { device_id: id.clone() },
+        _ => usage(),
+    };
+    let device = Device::load().unwrap_or_else(|e| fail(&e));
+    let invite = matches!(msg, wb_proto::ControlMsg::CreateInvite);
+    let plan = Plan { admin: Some(msg), ..live(10) };
+    let r = viewer::run(&device, "admin", &plan, &Arc::new(AtomicBool::new(false)));
+    if let Some(e) = r.error {
+        fail(&e);
+    }
+    if invite {
+        let c = &device.pinned.camera;
+        println!(
+            "join link: whitebox://join?v=2&hub={}&cam={}&name={}&sig={}&kem={}&s=<secret above>&by=wb-loadgen",
+            device.pinned.server, c.hub_id, c.name, c.sig_pub, c.kem_pub
+        );
+    }
+}
+
 fn usage() -> ! {
-    eprintln!("usage: wb-loadgen [--server URL] [--camera ID] [--ssh USER@HOST] <ramp|control|playback|churn|soak|all> [arg]");
+    eprintln!("usage: wb-loadgen [--ssh USER@HOST] [--cap N] <ramp|cap|control|playback|churn|soak|all> [arg]\n       wb-loadgen pair|join '<link>'\n       wb-loadgen admin list|invite|approve <id> [owner]|deny <id>|revoke <device id>");
     std::process::exit(2)
 }
 
@@ -118,6 +150,7 @@ fn live(secs: u64) -> Plan {
         ping_every: Some(Duration::from_secs(1)),
         leave_after_first_frame: false,
         connect_timeout: Duration::from_secs(15),
+        admin: None,
     }
 }
 
@@ -133,7 +166,7 @@ fn phase(ctx: &Ctx, name: &str, plans: Vec<(String, Plan, Duration)>) -> Phase {
                 let stop = stop.clone();
                 s.spawn(move || {
                     thread::sleep(delay);
-                    viewer::run(&ctx.server, &ctx.cookie, &ctx.camera_id, &vname, &plan, &stop)
+                    viewer::run(&ctx.device, &vname, &plan, &stop)
                 })
             })
             .collect();
@@ -202,7 +235,7 @@ fn churn(ctx: &Ctx, cycles: u64, out: &mut Vec<Phase>) {
                 s.spawn(move || {
                     (0..cycles)
                         .map(|c| {
-                            let r = viewer::run(&ctx.server, &ctx.cookie, &ctx.camera_id, &format!("churn{w}.{c}"), &churn_plan(), &stop);
+                            let r = viewer::run(&ctx.device, &format!("churn{w}.{c}"), &churn_plan(), &stop);
                             thread::sleep(Duration::from_millis(200));
                             r
                         })
