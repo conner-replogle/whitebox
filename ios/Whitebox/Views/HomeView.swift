@@ -1,0 +1,90 @@
+import SwiftUI
+import WhiteboxKit
+
+/// Cameras on this iPhone. With one camera the app opens straight past this.
+struct HomeView: View {
+    @Environment(AppModel.self) private var model
+    @State private var scanning = false
+    @State private var pasting = false
+    @State private var showPhotos = false
+    @State private var showSettings = false
+
+    var body: some View {
+        List {
+            ForEach(model.cameras) { cam in
+                if let s = model.session(cam.id) {
+                    NavigationLink(value: cam.id) { CameraRow(session: s) }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Cameras")
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                    .accessibilityLabel("Settings")
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { showPhotos = true } label: { Image(systemName: "photo.on.rectangle") }
+                    .accessibilityLabel("Photos")
+                Menu {
+                    Button { scanning = true } label: { Label("Scan Code", systemImage: "qrcode.viewfinder") }
+                    Button { pasting = true } label: { Label("Paste Link", systemImage: "doc.on.clipboard") }
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("Add camera")
+            }
+        }
+        .sheet(isPresented: $scanning) { ScanSheet() }
+        .sheet(isPresented: $pasting) { PasteLinkSheet() }
+        .sheet(isPresented: $showPhotos) { PhotosView() }
+        .sheet(isPresented: $showSettings) { SettingsView() }
+    }
+}
+
+struct CameraRow: View {
+    let session: CameraSession
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10).fill(.quaternary).frame(width: 44, height: 44)
+                Image(systemName: "web.camera").foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(session.name).font(.headline)
+                HStack(spacing: 6) {
+                    Circle().fill(dotColor).frame(width: 7, height: 7)
+                    Text(statusText).font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if !session.pendingJoins.isEmpty {
+                Label("\(session.pendingJoins.count)", systemImage: "person.badge.clock")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.orange.opacity(0.2), in: .capsule)
+                    .foregroundStyle(.orange)
+                    .accessibilityLabel("\(session.pendingJoins.count) waiting for approval")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var dotColor: Color {
+        switch session.online {
+        case true?: session.motion ? .orange : .green
+        case false?: .red
+        case nil: .gray
+        }
+    }
+
+    private var statusText: String {
+        switch session.online {
+        case true?: session.motion ? "Motion now" : "Online"
+        case false?: "Offline"
+        case nil: "Connecting…"
+        }
+    }
+}

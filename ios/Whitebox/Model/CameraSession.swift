@@ -1,0 +1,561 @@
+// One paired camera: a hub connection kept while the app is open (presence,
+// motion, join requests), and, while its screen is showing, the WebRTC
+// stream with its control channel. Everything to and from the camera is
+// sealed or travels over DTLS: the hub only relays (docs/security.md).
+@preconcurrency import WebRTC
+import AVFoundation
+import Foundation
+import Observation
+import UIKit
+import WhiteboxKit
+
+@Observable
+final class CameraSession: Identifiable {
+    enum Status: Equatable {
+        case idle, connecting, live, offline, reconnecting, failed
+    }
+
+    enum Mode: Equatable {
+        case live, playback
+    }
+
+    struct Recordings: Equatable {
+        var spans: [RecordingSpan]
+        var motion: [MotionSpan]
+        /// Camera clock when listed.
+        var nowMs: UInt64
+    }
+
+    /// Where playback was at `at`, as last reported; the playhead moves on
+    /// from there at `speed` so it is smooth between the camera's reports.
+    struct Playback: Equatable {
+        var positionMs: Double
+        var speed: Double
+        var paused: Bool
+        var at: Date
+
+        func position(at now: Date) -> Double {
+            paused ? positionMs : positionMs + now.timeIntervalSince(at) * 1000 * speed
+        }
+    }
+
+    struct Viewers: Equatable {
+        var live: Int
+        var playback: Int
+    }
+
+    let paired: PairedCamera
+    var id: String { paired.id }
+    var name: String { paired.camera.name }
+
+    private(set) var status: Status = .idle
+    private(set) var message: String?
+    /// From the hub's presence list; nil until known.
+    private(set) var online: Bool?
+    private(set) var mode: Mode = .live
+    private(set) var state: CameraState?
+    private(set) var motion = false
+    private(set) var recordings: Recordings?
+    private(set) var playback: Playback?
+    private(set) var talking = false
+    var soundOn = true {
+        didSet { peer?.setSoundOn(soundOn) }
+    }
+    private(set) var stats: StreamStats?
+    private(set) var viewers: Viewers?
+    private(set) var pendingJoins: [PendingJoin] = []
+    /// This device was removed from the camera.
+    private(set) var revoked = false
+    /// Bumped when the shown video track changes (so views re-bind).
+    private(set) var peer: PeerConnection?
+    let grabber = FrameGrabber()
+    /// A notice for the user (failed command, playback ended…).
+    var notice: Notice?
+
+    struct Notice: Identifiable, Equatable {
+        let id = UUID()
+        var text: String
+        var isError: Bool
+    }
+
+    private let keys: any DeviceKeys
+    private let channel: CameraChannel
+    private var hub: HubClient?
+    private var hubTask: Task<Void, Never>?
+    private var hubConnected = false
+    private var wantsStream = false
+    private var streamGeneration = 0
+    private var session: String?
+    private var replay = ReplayCache()
+    private var nextID: UInt32 = 1
+    private var waiting: [UInt32: CheckedContinuation<ControlMsg, Error>] = [:]
+    private var retryTask: Task<Void, Never>?
+    private var statsTask: Task<Void, Never>?
+    private var unauthorizedCount = 0
+    var onRevoked: (() -> Void)?
+
+    init(paired: PairedCamera, keys: any DeviceKeys) throws {
+        self.paired = paired
+        self.keys = keys
+        channel = try CameraChannel(keys: keys, camera: paired.camera)
+    }
+
+    var liveTrack: RTCVideoTrack? { peer?.liveVideo }
+    var recordedTrack: RTCVideoTrack? { peer?.recVideo }
+    var isOwner: Bool { paired.role == .owner }
+    var controlReady = false
+
+    // MARK: lifecycle
+
+    /// Connect to the hub (app in the foreground).
+    func activate() {
+        guard hub == nil, !revoked else { return }
+        let hub = HubClient(server: paired.server, camera: paired.camera.hubID, credentials: .device(keys))
+        self.hub = hub
+        hubTask = Task { [weak self] in
+            for await e in hub.events {
+                self?.onHub(e)
+            }
+        }
+        Task { await hub.start() }
+        // Warm the TURN credentials so the first offer goes out at once.
+        Task { _ = try? await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys) }
+    }
+
+    /// Drop everything (app in the background).
+    func deactivate() {
+        stopStream()
+        hubTask?.cancel()
+        hubTask = nil
+        if let hub { Task { await hub.stop() } }
+        hub = nil
+        hubConnected = false
+        online = nil
+        status = .idle
+    }
+
+    /// The camera screen appeared / disappeared.
+    func setWantsStream(_ on: Bool) {
+        wantsStream = on
+        if on {
+            activate()
+            if peer == nil { startStreamIfPossible() }
+        } else {
+            stopStream()
+            status = .idle
+        }
+    }
+
+    func retryNow() {
+        startStreamIfPossible(force: true)
+    }
+
+    // MARK: hub
+
+    private func onHub(_ e: HubClient.Event) {
+        switch e {
+        case .connecting:
+            if status != .live, wantsStream { set(.connecting, "Connecting…") }
+        case .connected:
+            hubConnected = true
+            unauthorizedCount = 0
+        case .frame(let f):
+            onHubFrame(f)
+        case .disconnected:
+            hubConnected = false
+            if wantsStream, status != .live { set(.reconnecting, "Reconnecting…") }
+        case .unauthorized:
+            hubConnected = false
+            unauthorizedCount += 1
+            if unauthorizedCount >= 2 { markRevoked() }
+        }
+    }
+
+    private func onHubFrame(_ f: HubFrame) {
+        switch f.msg {
+        case .cameras(let cams):
+            let isOnline = cams.contains { $0.id == paired.camera.hubID && $0.online }
+            online = isOnline
+            if !isOnline {
+                stopStream()
+                if wantsStream { set(.offline, "The camera is offline.") }
+            } else if wantsStream, peer == nil {
+                startStreamIfPossible()
+            }
+        case .sealed(let enc, let ct):
+            do {
+                let body = try channel.open(enc: enc, ct: ct)
+                guard replay.insert(body.n) else { return }
+                onSealed(body.msg)
+            } catch {
+                print("whitebox: dropped a sealed message: \(error)")
+            }
+        case .error(_, let code, let message):
+            if code == .cameraOffline {
+                online = false
+                stopStream()
+                if wantsStream { set(.offline, "The camera is offline.") }
+            } else if wantsStream {
+                set(.failed, message)
+            }
+        default:
+            break
+        }
+    }
+
+    private func onSealed(_ msg: SealedMsg) {
+        switch msg {
+        case .answer(let s, let sdp) where s == session:
+            guard let peer, !peer.hasAnswer else { return }
+            Task {
+                do {
+                    try await peer.accept(answer: sdp)
+                } catch {
+                    set(.failed, "The camera's answer was not usable.")
+                    scheduleRetry(after: 3)
+                }
+            }
+        case .error(let s, let code, let message) where s == nil || s == session:
+            set(code == .busy ? .reconnecting : .failed, message)
+            stopPeer()
+            scheduleRetry(after: code == .busy ? 6 : 4)
+        case .event(.motionStarted):
+            motion = true
+        case .event(.motionEnded):
+            motion = false
+            if controlReady { Task { await refreshRecordings() } }
+        case .joinRequest(let r):
+            addPending(r)
+        case .revoked:
+            markRevoked()
+        default:
+            break
+        }
+    }
+
+    private func markRevoked() {
+        guard !revoked else { return }
+        revoked = true
+        deactivate()
+        set(.failed, "This iPhone was removed from \(name).")
+        onRevoked?()
+    }
+
+    // MARK: stream
+
+    private func set(_ s: Status, _ m: String?) {
+        status = s
+        message = m
+    }
+
+    private func startStreamIfPossible(force: Bool = false) {
+        guard wantsStream, hubConnected, online != false, force || peer == nil else { return }
+        startStream()
+    }
+
+    private func startStream() {
+        stopPeer()
+        streamGeneration += 1
+        let generation = streamGeneration
+        let session = "s-\(Data.random(6).base64URL)"
+        self.session = session
+        if status != .reconnecting { set(.connecting, "Connecting…") }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let ice = try await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys)
+                guard generation == streamGeneration else { return }
+                AudioSetup.configure()
+                let peer = try PeerConnection(iceServers: ice) { [weak self] e in self?.onPeer(e, generation) }
+                peer.setSoundOn(soundOn)
+                self.peer = peer
+                let sdp = try await peer.makeOffer()
+                guard generation == streamGeneration, let hub else { return }
+                try await hub.send(try channel.seal(.offer(session: session, sdp: sdp)))
+                try await Task.sleep(for: .seconds(10))
+                if generation == streamGeneration, !(self.peer?.hasAnswer ?? true) {
+                    set(.reconnecting, "No answer from the camera. Retrying…")
+                    startStream()
+                }
+            } catch is CancellationError {
+            } catch {
+                guard generation == streamGeneration else { return }
+                set(.reconnecting, error.localizedDescription)
+                stopPeer()
+                scheduleRetry(after: 3)
+            }
+        }
+    }
+
+    private func onPeer(_ e: PeerEvent, _ generation: Int) {
+        guard generation == streamGeneration, let peer else { return }
+        switch e {
+        case .candidate(let useful):
+            peer.noteCandidate(useful: useful)
+        case .gatheringComplete:
+            peer.noteGatheringComplete()
+        case .connection(let s):
+            switch s {
+            case .connected:
+                set(.live, nil)
+                startStats()
+            case .failed, .disconnected:
+                set(.reconnecting, "Connection lost. Reconnecting…")
+                stopPeer()
+                scheduleRetry(after: 1.5)
+            default:
+                break
+            }
+        case .controlOpen:
+            controlReady = true
+            Task {
+                await refreshState()
+                await refreshRecordings()
+                if isOwner { _ = try? await listDevices() }
+            }
+        case .controlClosed:
+            controlReady = false
+            failWaiting()
+        case .control(let data):
+            onControl(data)
+        }
+    }
+
+    private func scheduleRetry(after seconds: Double) {
+        retryTask?.cancel()
+        retryTask = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            startStreamIfPossible(force: true)
+        }
+    }
+
+    private func stopPeer() {
+        statsTask?.cancel()
+        if let s = session, let hub, peer != nil, let f = try? channel.seal(.hangup(session: s)) {
+            Task { try? await hub.send(f) }
+        }
+        peer?.close()
+        peer = nil
+        session = nil
+        controlReady = false
+        failWaiting()
+        talking = false
+        mode = .live
+        playback = nil
+        stats = nil
+        viewers = nil
+    }
+
+    private func stopStream() {
+        retryTask?.cancel()
+        streamGeneration += 1
+        stopPeer()
+    }
+
+    private func startStats() {
+        statsTask?.cancel()
+        peer?.resetStats()
+        statsTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let peer else { return }
+                if let s = await peer.videoStats(playback: mode == .playback) { stats = s }
+            }
+        }
+    }
+
+    // MARK: control channel
+
+    private func onControl(_ data: Data) {
+        guard let f = try? JSONDecoder().decode(ControlFrame.self, from: data), f.v == Wire.version else { return }
+        if let id = f.id, let c = waiting.removeValue(forKey: id) {
+            if case .ack(false, _, let message) = f.msg {
+                c.resume(throwing: CameraError.camera(message.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? "The camera refused."))
+            } else {
+                c.resume(returning: f.msg)
+            }
+            return
+        }
+        switch f.msg {
+        case .motion(let a): motion = a
+        case .playback(let pos, let speed, let paused):
+            if mode == .playback { playback = Playback(positionMs: Double(pos), speed: speed, paused: paused, at: Date()) }
+        case .playbackEnded:
+            notice = Notice(text: "Reached the end of the recording.", isError: false)
+            setMode(.live)
+        case .viewers(let l, let p): viewers = Viewers(live: Int(l), playback: Int(p))
+        case .joinRequest(let r): addPending(r)
+        default: break
+        }
+    }
+
+    private func failWaiting() {
+        let w = waiting
+        waiting = [:]
+        for c in w.values { c.resume(throwing: CameraError.notConnected) }
+    }
+
+    func request(_ msg: ControlMsg, timeout: Double = 6) async throws -> ControlMsg {
+        guard let peer, controlReady else { throw CameraError.notConnected }
+        let id = nextID
+        nextID &+= 1
+        let data = try JSONEncoder().encode(ControlFrame(msg, id: id))
+        return try await withCheckedThrowingContinuation { c in
+            waiting[id] = c
+            guard peer.send(data) else {
+                waiting.removeValue(forKey: id)
+                c.resume(throwing: CameraError.notConnected)
+                return
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(timeout))
+                if let c = waiting.removeValue(forKey: id) { c.resume(throwing: CameraError.timeout("\(msg)".components(separatedBy: "(").first ?? "")) }
+            }
+        }
+    }
+
+    /// Run a command; failures become a notice. Returns whether it worked.
+    @discardableResult
+    private func run(_ msg: ControlMsg) async -> ControlMsg? {
+        do {
+            return try await request(msg)
+        } catch {
+            notice = Notice(text: error.localizedDescription, isError: true)
+            return nil
+        }
+    }
+
+    func refreshState() async {
+        if case .state(let s)? = await run(.getState) {
+            state = s
+            viewers = Viewers(live: Int(s.viewers) - Int(s.playbackViewers), playback: Int(s.playbackViewers))
+        }
+    }
+
+    func refreshRecordings() async {
+        let to = UInt64(Date().timeIntervalSince1970 * 1000)
+        if case .recordings(let spans, let motion, let now)? = try? await request(.listRecordings(fromMs: to - 86_400_000, toMs: to)) {
+            recordings = Recordings(spans: spans, motion: motion, nowMs: now)
+        }
+    }
+
+    // MARK: commands
+
+    func ptz(pan: Int, tilt: Int) {
+        Task { await run(.ptz(pan: pan, tilt: tilt)) }
+    }
+
+    func setNight(_ mode: NightMode) {
+        Task {
+            if await run(.night(mode)) != nil { state?.night = mode }
+        }
+    }
+
+    func play(at ms: Double) async {
+        let start = UInt64(max(0, ms))
+        let speed = playback?.speed ?? 1
+        if await run(.play(startMs: start, speed: speed)) != nil {
+            setMode(.playback, Playback(positionMs: Double(start), speed: speed, paused: false, at: Date()))
+        }
+    }
+
+    func togglePause() {
+        guard let p = playback else { return }
+        Task {
+            if await run(p.paused ? .resume : .pause) != nil, let now = playback {
+                playback = Playback(positionMs: now.position(at: Date()), speed: now.speed, paused: !p.paused, at: Date())
+            }
+        }
+    }
+
+    func setSpeed(_ speed: Double) {
+        Task {
+            if await run(.setSpeed(speed)) != nil, let now = playback {
+                playback = Playback(positionMs: now.position(at: Date()), speed: speed, paused: now.paused, at: Date())
+            }
+        }
+    }
+
+    func goLive() {
+        Task {
+            _ = try? await request(.live)
+            setMode(.live)
+        }
+    }
+
+    private func setMode(_ m: Mode, _ p: Playback? = nil) {
+        mode = m
+        playback = m == .playback ? p : nil
+        peer?.resetStats()
+    }
+
+    func setTalking(_ on: Bool) {
+        guard on != talking, let peer else { return }
+        if !on {
+            peer.setTalking(false)
+            talking = false
+            return
+        }
+        Task {
+            guard await AVAudioApplication.requestRecordPermission() else {
+                notice = Notice(text: "Allow the microphone in Settings to talk through the camera.", isError: true)
+                return
+            }
+            guard self.peer === peer else { return }
+            peer.setTalking(true)
+            talking = true
+        }
+    }
+
+    /// A still from the shown stream, decoded on this phone.
+    func snapshot() -> UIImage? {
+        grabber.snapshot()
+    }
+
+    // MARK: devices
+
+    private func addPending(_ r: PendingJoin) {
+        guard isOwner, !pendingJoins.contains(where: { $0.requestID == r.requestID }) else { return }
+        pendingJoins.append(r)
+    }
+
+    func listDevices() async throws -> (devices: [DeviceSummary], you: String) {
+        guard case .devices(let d, let pending, let you) = try await request(.listDevices) else { throw CameraError.camera("Unexpected reply.") }
+        if isOwner { pendingJoins = pending }
+        return (d, you)
+    }
+
+    func createInvite() async throws -> (secret: String, expiresMs: UInt64) {
+        guard case .invite(let s, let e) = try await request(.createInvite) else { throw CameraError.camera("Unexpected reply.") }
+        return (s, e)
+    }
+
+    func approve(_ r: PendingJoin, asOwner: Bool) async throws {
+        _ = try await request(.approveJoin(requestID: r.requestID, owner: asOwner))
+        pendingJoins.removeAll { $0.requestID == r.requestID }
+    }
+
+    func deny(_ r: PendingJoin) async throws {
+        _ = try await request(.denyJoin(requestID: r.requestID))
+        pendingJoins.removeAll { $0.requestID == r.requestID }
+    }
+
+    func revoke(_ deviceID: String) async throws {
+        _ = try await request(.revokeDevice(deviceID: deviceID))
+    }
+}
+
+/// TURN credentials last 24 h; reuse them for 12.
+actor ICECache {
+    static let shared = ICECache()
+    private var cache: [String: (servers: [ICE.Server], until: Date)] = [:]
+
+    func servers(server: URL, camera: String, keys: any DeviceKeys) async throws -> [ICE.Server] {
+        let key = "\(server.absoluteString)|\(camera)"
+        if let c = cache[key], c.until > Date() { return c.servers }
+        let s = try await ICE.servers(server: server, camera: camera, keys: keys)
+        cache[key] = (s, Date().addingTimeInterval(12 * 3600))
+        return s
+    }
+}

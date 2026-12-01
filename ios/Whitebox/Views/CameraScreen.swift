@@ -1,0 +1,490 @@
+import SwiftUI
+import WhiteboxKit
+
+/// The camera: video first, everything else out of its way.
+struct CameraScreen: View {
+    let session: CameraSession
+    @Environment(AppModel.self) private var model
+    @Environment(PhotoStore.self) private var photos
+    @State private var tab: Tab = .live
+    @State private var fullscreen = false
+    @State private var showDevices = false
+    @State private var showPhotos = false
+    @State private var showSettings = false
+    @State private var flash = false
+    @State private var saved = 0
+
+    enum Tab: String, CaseIterable {
+        case live = "Live", recordings = "Recordings"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VideoStage(session: session, fullscreen: $fullscreen, flash: flash)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipShape(.rect(cornerRadius: 0))
+            Picker("View", selection: $tab) {
+                ForEach(Tab.allCases, id: \.self) { Text($0.rawValue) }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 4)
+            Group {
+                switch tab {
+                case .live: LivePanel(session: session, takePhoto: takePhoto)
+                case .recordings: RecordingsPanel(session: session)
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+        .background(Color.black)
+        .navigationTitle(session.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.black, for: .navigationBar)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { showDevices = true } label: {
+                    Image(systemName: session.pendingJoins.isEmpty ? "person.2" : "person.2.badge.plus")
+                        .symbolRenderingMode(.multicolor)
+                }
+                .accessibilityLabel(session.pendingJoins.isEmpty ? "Devices" : "Devices, \(session.pendingJoins.count) waiting")
+                Menu {
+                    Button { showPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
+                    Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
+                .accessibilityLabel("More")
+            }
+        }
+        .onAppear { session.setWantsStream(true) }
+        .onDisappear { session.setWantsStream(false) }
+        .onChange(of: tab) { _, t in
+            if t == .live, session.mode == .playback { session.goLive() }
+            if t == .recordings { Task { await session.refreshRecordings() } }
+        }
+        .onChange(of: session.pendingJoins.count) { old, new in if new > old { showDevices = true } }
+        .fullScreenCover(isPresented: $fullscreen) {
+            FullscreenVideo(session: session, takePhoto: takePhoto)
+        }
+        .sheet(isPresented: $showDevices) { DevicesView(session: session) }
+        .sheet(isPresented: $showPhotos) { PhotosView() }
+        .sheet(isPresented: $showSettings) { SettingsView() }
+        .noticeToast(session: session)
+        .sensoryFeedback(.success, trigger: saved)
+    }
+
+    private func takePhoto() {
+        guard let image = session.snapshot() else {
+            session.notice = .init(text: "No picture yet. Try again once video is showing.", isError: true)
+            return
+        }
+        withAnimation(.easeOut(duration: 0.08)) { flash = true }
+        Task {
+            try? await Task.sleep(for: .milliseconds(120))
+            withAnimation(.easeIn(duration: 0.25)) { flash = false }
+        }
+        photos.save(image, camera: session.name)
+        saved += 1
+        session.notice = .init(text: "Photo saved in Whitebox.", isError: false)
+    }
+}
+
+/// Live and recorded video stay mounted and crossfade, so switching never
+/// flashes black. Swipe to pan and tilt; double-tap to fill.
+struct VideoStage: View {
+    let session: CameraSession
+    @Binding var fullscreen: Bool
+    var flash = false
+    var showsFullscreenButton = true
+    @State private var fill = false
+    @State private var drag: CGSize = .zero
+
+    var body: some View {
+        ZStack {
+            Color.black
+            VideoView(track: session.liveTrack, fill: fill, grabber: session.mode == .live ? session.grabber : nil)
+                .opacity(session.mode == .live ? 1 : 0)
+            VideoView(track: session.recordedTrack, fill: fill, grabber: session.mode == .playback ? session.grabber : nil)
+                .opacity(session.mode == .playback ? 1 : 0)
+            if session.status != .live {
+                StatusOverlay(session: session)
+                    .transition(.opacity)
+            }
+            Color.white.opacity(flash ? 0.6 : 0).allowsHitTesting(false)
+            VStack {
+                HStack(alignment: .top) {
+                    ModeBadge(session: session)
+                    Spacer()
+                    if session.motion {
+                        Label("Motion", systemImage: "figure.walk.motion")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.orange.opacity(0.9), in: .capsule)
+                            .foregroundStyle(.black)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                Spacer()
+                HStack(alignment: .bottom) {
+                    if let v = session.viewers, v.live + v.playback > 1 {
+                        Label("\(v.live + v.playback)", systemImage: "eye")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(.black.opacity(0.45), in: .capsule)
+                            .accessibilityLabel("\(v.live + v.playback) viewers")
+                    }
+                    Spacer()
+                    OverlayButton(systemImage: session.soundOn ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                                  label: session.soundOn ? "Mute" : "Unmute") { session.soundOn.toggle() }
+                    if showsFullscreenButton {
+                        OverlayButton(systemImage: "arrow.up.left.and.arrow.down.right", label: "Full screen") { fullscreen = true }
+                    }
+                }
+            }
+            .padding(10)
+        }
+        .contentShape(.rect)
+        .animation(.easeInOut(duration: 0.25), value: session.mode)
+        .animation(.easeInOut(duration: 0.2), value: session.status)
+        .animation(.spring(duration: 0.3), value: session.motion)
+        .onTapGesture(count: 2) { withAnimation { fill.toggle() } }
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { g in
+                    guard session.mode == .live, session.state?.ptz != nil else { return }
+                    // Swipe the picture where you want to look: drag right pans left.
+                    let pan = Int(-g.translation.width * 3)
+                    let tilt = Int(g.translation.height * 2)
+                    if abs(pan) > 40 || abs(tilt) > 40 { session.ptz(pan: pan, tilt: tilt) }
+                }
+        )
+    }
+}
+
+struct ModeBadge: View {
+    let session: CameraSession
+
+    var body: some View {
+        Group {
+            if session.status == .live {
+                if session.mode == .live {
+                    HStack(spacing: 5) {
+                        Circle().fill(.red).frame(width: 7, height: 7)
+                        Text("LIVE")
+                    }
+                } else {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        HStack(spacing: 5) {
+                            Image(systemName: "clock.arrow.circlepath")
+                            Text(session.playback.map { Fmt.clock($0.position(at: ctx.date)) } ?? "Playback")
+                                .monospacedDigit()
+                        }
+                    }
+                }
+            }
+        }
+        .font(.caption.weight(.bold))
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(.black.opacity(0.5), in: .capsule)
+        .opacity(session.status == .live ? 1 : 0)
+    }
+}
+
+struct StatusOverlay: View {
+    let session: CameraSession
+
+    var body: some View {
+        VStack(spacing: 10) {
+            switch session.status {
+            case .offline:
+                Image(systemName: "wifi.slash").font(.title2)
+            case .failed:
+                Image(systemName: "exclamationmark.triangle").font(.title2)
+            default:
+                ProgressView().tint(.white)
+            }
+            if let m = session.message {
+                Text(m)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 32)
+            }
+            if session.status == .failed || session.status == .offline {
+                Button("Retry") { session.retryNow() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black.opacity(0.55))
+    }
+}
+
+struct OverlayButton: View {
+    let systemImage: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 32, height: 32)
+                .background(.black.opacity(0.45), in: .circle)
+        }
+        .foregroundStyle(.white)
+        .accessibilityLabel(label)
+    }
+}
+
+// MARK: - Live
+
+struct LivePanel: View {
+    let session: CameraSession
+    let takePhoto: () -> Void
+
+    var body: some View {
+        VStack(spacing: 22) {
+            HStack(spacing: 0) {
+                TalkButton(session: session)
+                    .frame(maxWidth: .infinity)
+                ControlButton(systemImage: "camera.fill", label: "Photo", action: takePhoto)
+                    .frame(maxWidth: .infinity)
+                    .disabled(session.status != .live)
+                NightMenu(session: session)
+                    .frame(maxWidth: .infinity)
+            }
+            .padding(.top, 18)
+            if session.state?.ptz != nil {
+                PTZPad(session: session)
+                Text("Or swipe the picture to look around.")
+                    .font(.footnote)
+                    .foregroundStyle(.tertiary)
+            }
+            if let s = session.stats, session.status == .live {
+                Text(Fmt.stats(s))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 24)
+        .disabled(session.status != .live)
+    }
+}
+
+struct ControlButton: View {
+    let systemImage: String
+    let label: String
+    var active = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ControlButtonLabel(systemImage: systemImage, label: label, active: active)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct ControlButtonLabel: View {
+    let systemImage: String
+    let label: String
+    var active = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .font(.system(size: 22, weight: .medium))
+                .frame(width: 62, height: 62)
+                .background(active ? AnyShapeStyle(.tint) : AnyShapeStyle(.white.opacity(0.1)), in: .circle)
+                .foregroundStyle(active ? .white : .primary)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .opacity(enabled ? 1 : 0.4)
+        .contentShape(.rect)
+    }
+}
+
+/// Hold to talk through the camera's speaker.
+struct TalkButton: View {
+    let session: CameraSession
+    @State private var pressed = false
+
+    var body: some View {
+        ControlButtonLabel(systemImage: session.talking ? "mic.fill" : "mic", label: session.talking ? "Talking" : "Hold to Talk", active: session.talking)
+            .scaleEffect(pressed ? 0.94 : 1)
+            .animation(.spring(duration: 0.2), value: pressed)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        if !pressed {
+                            pressed = true
+                            session.setTalking(true)
+                        }
+                    }
+                    .onEnded { _ in
+                        pressed = false
+                        session.setTalking(false)
+                    }
+            )
+            .sensoryFeedback(.impact(weight: .medium), trigger: pressed)
+            .accessibilityElement()
+            .accessibilityLabel("Talk")
+            .accessibilityHint("Hold to speak through the camera")
+            .accessibilityAddTraits(.isButton)
+    }
+}
+
+struct NightMenu: View {
+    let session: CameraSession
+
+    var body: some View {
+        Menu {
+            Picker("Night vision", selection: Binding(get: { session.state?.night ?? .auto }, set: { session.setNight($0) })) {
+                Label("Automatic", systemImage: "circle.lefthalf.filled").tag(NightMode.auto)
+                Label("Day", systemImage: "sun.max").tag(NightMode.day)
+                Label("Night", systemImage: "moon.stars").tag(NightMode.night)
+            }
+        } label: {
+            ControlButtonLabel(systemImage: icon, label: label)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Night vision, \(label)")
+    }
+
+    private var icon: String {
+        switch session.state?.night ?? .auto {
+        case .auto: "circle.lefthalf.filled"
+        case .day: "sun.max"
+        case .night: "moon.stars.fill"
+        }
+    }
+
+    private var label: String {
+        switch session.state?.night ?? .auto {
+        case .auto: "Auto"
+        case .day: "Day"
+        case .night: "Night"
+        }
+    }
+}
+
+/// Pan and tilt (motor steps per press, as in the camera's own app).
+struct PTZPad: View {
+    let session: CameraSession
+    @State private var tick = 0
+
+    var body: some View {
+        ZStack {
+            Circle().fill(.white.opacity(0.06)).frame(width: 150, height: 150)
+            VStack(spacing: 0) {
+                arrow("chevron.up", "Tilt up", 0, 150)
+                HStack(spacing: 0) {
+                    arrow("chevron.left", "Pan left", -300, 0)
+                    Circle().fill(.white.opacity(0.1)).frame(width: 18, height: 18).frame(width: 50, height: 50)
+                    arrow("chevron.right", "Pan right", 300, 0)
+                }
+                arrow("chevron.down", "Tilt down", 0, -150)
+            }
+        }
+        .sensoryFeedback(.selection, trigger: tick)
+    }
+
+    private func arrow(_ icon: String, _ label: String, _ pan: Int, _ tilt: Int) -> some View {
+        Button {
+            tick += 1
+            session.ptz(pan: pan, tilt: tilt)
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 50, height: 50)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .buttonRepeatBehavior(.enabled)
+        .accessibilityLabel(label)
+    }
+}
+
+// MARK: - Fullscreen
+
+struct FullscreenVideo: View {
+    let session: CameraSession
+    let takePhoto: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var dummy = true
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            VideoStage(session: session, fullscreen: $dummy, showsFullscreenButton: false)
+                .ignoresSafeArea()
+            HStack {
+                OverlayButton(systemImage: "xmark", label: "Close") { dismiss() }
+                Spacer()
+                OverlayButton(systemImage: "camera.fill", label: "Take photo", action: takePhoto)
+            }
+            .padding()
+        }
+        .background(.black)
+        .statusBarHidden()
+        .persistentSystemOverlays(.hidden)
+    }
+}
+
+// MARK: - Notices
+
+extension View {
+    func noticeToast(session: CameraSession) -> some View {
+        modifier(NoticeToast(session: session))
+    }
+}
+
+struct NoticeToast: ViewModifier {
+    let session: CameraSession
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .bottom) {
+            if let n = session.notice {
+                Label(n.text, systemImage: n.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: .capsule)
+                    .padding(.bottom, 24)
+                    .padding(.horizontal, 24)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .task(id: n.id) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        if session.notice?.id == n.id { session.notice = nil }
+                    }
+                    .onTapGesture { session.notice = nil }
+            }
+        }
+        .animation(.spring(duration: 0.35), value: session.notice)
+    }
+}
+
+enum Fmt {
+    static func clock(_ ms: Double) -> String {
+        Date(timeIntervalSince1970: ms / 1000).formatted(date: .omitted, time: .standard)
+    }
+
+    static func time(_ ms: UInt64) -> String {
+        Date(timeIntervalSince1970: Double(ms) / 1000).formatted(date: .omitted, time: .shortened)
+    }
+
+    static func duration(_ ms: UInt64) -> String {
+        let s = Int(ms / 1000)
+        return s < 60 ? "\(max(1, s))s" : "\(s / 60)m \(s % 60)s"
+    }
+
+    static func stats(_ s: StreamStats) -> String {
+        let res = s.height.map { "\($0)p" } ?? ""
+        return "\(res) · \(Int(s.fps.rounded())) fps · \(s.kbps >= 1000 ? String(format: "%.1f Mbps", s.kbps / 1000) : "\(Int(s.kbps)) kbps") · end-to-end encrypted"
+    }
+}
