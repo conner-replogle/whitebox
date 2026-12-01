@@ -89,7 +89,8 @@ Signaling (non-trickle, via hub envelope `{to, from, data_type, data}`): browser
 recorded audio) per whitebox-rebirth; the recorded pair is reserved for playback.
 
 Config: `/etc/whitebox/env` (`WB_SERVER`, optional `WB_FPS`, `WB_BITRATE`, `WB_AUDIO=0`,
-`WB_NIGHT=auto|day|night`, `WB_MAX_VIEWERS`, `WB_OPUS_COMPLEXITY`, `WB_STUN`) and the token in
+`WB_NIGHT=auto|day|night`, `WB_MAX_VIEWERS` (default 2; a viewer in playback counts and gets no
+live stream; at the cap new viewers are refused with `busy`), `WB_OPUS_COMPLEXITY`, `WB_STUN`) and the token in
 `/etc/whitebox/token`. `cargo xtask daemon` deploys and restarts it safely.
 
 Vendored patches (in `vendor/`, see each README): `getrandom` 0.2 uClibc fallback,

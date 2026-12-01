@@ -81,7 +81,10 @@ impl Settings {
             options: Options {
                 audio: on("WB_AUDIO", true),
                 opus_complexity: num("WB_OPUS_COMPLEXITY", 3) as u8,
-                max_viewers: num("WB_MAX_VIEWERS", 3) as usize,
+                // Every connected viewer counts, live or reviewing a recording (a viewer in
+                // playback gets no live stream). Two 1080p streams fit the camera's 2.4 GHz
+                // uplink; three were measured saturating it (send losses, 10-39% loss).
+                max_viewers: num("WB_MAX_VIEWERS", 2) as usize,
                 night,
                 stun_server: env("WB_STUN").unwrap_or_else(|| "stun.cloudflare.com:3478".into()),
                 rec_dir: rec.as_ref().map(|r| r.dir.clone()),

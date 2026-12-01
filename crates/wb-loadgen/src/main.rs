@@ -8,13 +8,15 @@
 //!   WB_VIEWER_PASSWORD=… cargo run -p wb-loadgen --release -- [options] <scenario> [arg]
 //!
 //! Scenarios:
-//!   ramp [secs]       1, 2, 3 live viewers, then a 4th (the camera drops the oldest)
+//!   ramp [secs]       1..cap live viewers, then one more (must be refused: busy)
+//!   cap [secs]        one live + one playback viewer fill the cap; one more is refused
 //!   control [secs]    one viewer sending get_state every 25 ms: data-channel round trip
 //!   playback [secs]   one live + one playback viewer at 1×, 4×, 8× with seeks every 6 s
 //!   churn [cycles]    2 parallel viewers connecting, waiting for a frame, leaving
-//!   soak [minutes]    2 live + 1 seeking playback + churn, in 5-minute phases
-//!   all               ramp, control, playback, churn (default lengths)
+//!   soak [minutes]    alternating: live + seeking playback (5 min), live + churn in the 2nd slot
+//!   all               ramp, cap, control, playback, churn (default lengths)
 //! Options: --server URL (https://dash.whitebox.sh)  --camera ID (pan)  --ssh USER@HOST (root@192.168.0.162)
+//!          --cap N (the camera's WB_MAX_VIEWERS, default 2)
 mod camera;
 mod hub;
 mod viewer;
@@ -35,6 +37,8 @@ struct Ctx {
     cookie: String,
     camera_id: String,
     cam: Camera,
+    /// The camera's viewer limit (WB_MAX_VIEWERS).
+    cap: usize,
 }
 
 #[derive(Serialize)]
@@ -63,6 +67,7 @@ fn main() {
     let server_url = opt("--server", "https://dash.whitebox.sh");
     let camera_id = opt("--camera", "pan");
     let ssh = opt("--ssh", "root@192.168.0.162");
+    let cap: usize = opt("--cap", "2").parse().unwrap_or(2);
     let scenario = args.first().cloned().unwrap_or_else(|| usage());
     let arg: Option<u64> = args.get(1).and_then(|a| a.parse().ok());
 
@@ -73,18 +78,20 @@ fn main() {
     let server = Server::new(&server_url).unwrap_or_else(|e| fail(&e));
     let cookie = server.login(&password).unwrap_or_else(|e| fail(&e));
     drop(password);
-    let ctx = Ctx { server, cookie, camera_id, cam: Camera { ssh, run: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) } };
+    let ctx = Ctx { server, cookie, camera_id, cap, cam: Camera { ssh, run: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) } };
     println!("signed in to {server_url}; camera '{}' via {}", ctx.camera_id, ctx.cam.ssh);
 
     let mut phases = Vec::new();
     match scenario.as_str() {
         "ramp" => ramp(&ctx, arg.unwrap_or(45), &mut phases),
+        "cap" => cap_scenario(&ctx, arg.unwrap_or(30), &mut phases),
         "control" => control(&ctx, arg.unwrap_or(20), &mut phases),
         "playback" => playback(&ctx, arg.unwrap_or(30), &mut phases),
         "churn" => churn(&ctx, arg.unwrap_or(20), &mut phases),
         "soak" => soak(&ctx, arg.unwrap_or(30), &mut phases),
         "all" => {
             ramp(&ctx, 45, &mut phases);
+            cap_scenario(&ctx, 30, &mut phases);
             control(&ctx, 20, &mut phases);
             playback(&ctx, 30, &mut phases);
             churn(&ctx, 20, &mut phases);
@@ -140,14 +147,27 @@ fn phase(ctx: &Ctx, name: &str, plans: Vec<(String, Plan, Duration)>) -> Phase {
 }
 
 fn ramp(ctx: &Ctx, secs: u64, out: &mut Vec<Phase>) {
-    for n in 1..=3 {
+    for n in 1..=ctx.cap {
         let plans = (1..=n).map(|i| (format!("live{i}"), live(secs), Duration::from_millis(300 * i as u64))).collect();
         out.push(phase(ctx, &format!("ramp-{n}-viewers"), plans));
     }
-    // Over the cap: a 4th arrives while 3 are live; the oldest should be dropped, nothing else.
-    let mut plans: Vec<_> = (1..=3).map(|i| (format!("live{i}"), live(secs), Duration::from_millis(300 * i as u64))).collect();
-    plans.push(("late4".into(), live(secs / 2), Duration::from_secs(secs / 3)));
-    out.push(phase(ctx, "ramp-4-over-cap", plans));
+    // Over the cap: one more arrives while the cap is full: it must be refused
+    // (busy) and nobody already watching may be dropped.
+    let mut plans: Vec<_> = (1..=ctx.cap).map(|i| (format!("live{i}"), live(secs), Duration::from_millis(300 * i as u64))).collect();
+    plans.push((format!("late{}", ctx.cap + 1), live(secs / 2), Duration::from_secs(secs / 3)));
+    out.push(phase(ctx, &format!("ramp-{}-over-cap", ctx.cap + 1), plans));
+}
+
+/// The cap counts every viewer, playback included: one live + one playback fill
+/// a cap of 2, a third is refused, and the playback viewer gets no live stream.
+fn cap_scenario(ctx: &Ctx, secs: u64, out: &mut Vec<Phase>) {
+    let pb = Plan { mode: Mode::Playback { speed: 1.0, seek_every: None }, ..live(secs) };
+    let mut plans = vec![("live".to_string(), live(secs), Duration::ZERO), ("play".to_string(), pb, Duration::from_millis(300))];
+    for i in plans.len()..ctx.cap {
+        plans.push((format!("live{}", i + 1), live(secs), Duration::from_millis(600)));
+    }
+    plans.push(("late".into(), live(secs / 2), Duration::from_secs(secs / 3)));
+    out.push(phase(ctx, "cap-live+playback", plans));
 }
 
 fn control(ctx: &Ctx, secs: u64, out: &mut Vec<Phase>) {
@@ -212,18 +232,20 @@ fn soak(ctx: &Ctx, minutes: u64, out: &mut Vec<Phase>) {
     let mut n = 0;
     while started.elapsed() < Duration::from_secs(minutes * 60) {
         n += 1;
+        // Both slots busy: one live, one seeking playback.
         let secs = 300;
         let pb = Plan { mode: Mode::Playback { speed: 1.0, seek_every: Some(Duration::from_secs(20)) }, ..live(secs) };
-        // Two steady viewers + one seeking playback; a churner drives the third slot.
-        let mut plans = vec![
-            ("live1".to_string(), live(secs), Duration::ZERO),
-            ("live2".to_string(), live(secs), Duration::from_millis(300)),
-            ("play".to_string(), pb, Duration::from_millis(600)),
-        ];
-        for c in 0..10 {
-            plans.push((format!("churn{c}"), churn_plan(), Duration::from_secs(20 + c * 25)));
+        out.push(phase(
+            ctx,
+            &format!("soak-{n}-live+playback"),
+            vec![("live".to_string(), live(secs), Duration::ZERO), ("play".to_string(), pb, Duration::from_millis(300))],
+        ));
+        // One steady viewer; the second slot churns (connect, first frame, leave).
+        let mut plans = vec![("live".to_string(), live(120), Duration::ZERO)];
+        for c in 0..10u64 {
+            plans.push((format!("churn{c}"), churn_plan(), Duration::from_secs(5 + c * 11)));
         }
-        out.push(phase(ctx, &format!("soak-{n}"), plans));
+        out.push(phase(ctx, &format!("soak-{n}-live+churn"), plans));
     }
     let rss: Vec<String> = out.iter().filter_map(|p| p.camera.rss_kb_after).map(|v| v.to_string()).collect();
     println!("\nsoak: rss after each phase (kB): {}", rss.join(" → "));
