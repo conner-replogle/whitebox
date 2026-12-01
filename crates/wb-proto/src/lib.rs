@@ -14,7 +14,8 @@
 //!   encrypted to the recipient and signed by the sender (HPKE + ECDSA P-256,
 //!   see `docs/security.md` and the `wb-trust` crate). Signaling (offer /
 //!   answer / hangup), pairing, joining and events travel only this way, so
-//!   the hub can neither read nor forge them.
+//!   the hub can neither read nor forge them. Setup itself happens offline:
+//!   the camera reads a QR code the phone shows it (docs/security.md).
 //! * **Control frames** ([`ControlFrame`]) over the WebRTC data channel
 //!   `"control"`, end to end between a paired device and the camera (DTLS,
 //!   whose fingerprints the sealed SDP authenticates).
@@ -219,8 +220,8 @@ pub enum SealedMsg {
     // device → camera
     Offer { session: String, sdp: String },
     Hangup { session: String },
-    /// First pairing, with the secret from the setup QR code.
-    Pair { secret: String, device: DeviceInfo },
+    /// The phone that set the camera up got `paired` (stops the camera repeating it).
+    SetupDone,
     /// Ask to join, with the secret from an owner's invite.
     Join { secret: String, device: DeviceInfo },
 
@@ -232,8 +233,15 @@ pub enum SealedMsg {
         code: ErrorCode,
         message: String,
     },
-    /// Pairing finished, or a join was approved.
-    Paired { camera: CameraInfo, role: DeviceRole },
+    /// Pairing finished, or a join was approved. After setup (the camera read
+    /// the phone's QR code) it carries that code's secret: the phone's proof
+    /// that this camera, and no one else, read it.
+    Paired {
+        camera: CameraInfo,
+        role: DeviceRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup: Option<String>,
+    },
     JoinPending { request_id: String, safety: String },
     JoinDenied { request_id: String },
     /// To owners: someone asks to join.

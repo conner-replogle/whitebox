@@ -2,8 +2,8 @@ import Foundation
 import Observation
 import WhiteboxKit
 
-/// Pairing (setup QR) or joining (an owner's invite), over a guest socket.
-/// The camera's keys come from the link, so the hub can't stand in for it.
+/// Joining with an owner's invite, over a guest socket. The camera's keys
+/// come from the invite, so the hub can't stand in for it.
 @Observable
 final class PairingFlow {
     enum Phase: Equatable {
@@ -26,8 +26,6 @@ final class PairingFlow {
         (self.link, self.keys, self.device) = (link, keys, device)
     }
 
-    var isJoin: Bool { link.kind == .join }
-
     func start() {
         guard task == nil else { return }
         let channel: CameraChannel
@@ -39,7 +37,7 @@ final class PairingFlow {
         }
         let hub = HubClient(server: link.server, camera: link.hubID, credentials: .guest)
         self.hub = hub
-        let msg: SealedMsg = isJoin ? .join(secret: link.secret, device: device) : .pair(secret: link.secret, device: device)
+        let msg: SealedMsg = .join(secret: link.secret, device: device)
         task = Task { [weak self] in
             await hub.start()
             let deadline = Date().addingTimeInterval(11 * 60)
@@ -72,7 +70,7 @@ final class PairingFlow {
     /// True when finished.
     private func handle(_ msg: SealedMsg) -> Bool {
         switch msg {
-        case .paired(let camera, let role):
+        case .paired(let camera, let role, _):
             // The camera must be the one the code named.
             guard camera.sigPub == link.sigPub.base64URL, camera.kemPub == link.kemPub.base64URL else {
                 fail("The camera's keys don't match the code.")

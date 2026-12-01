@@ -9,8 +9,8 @@
 //!   cargo run -p wb-loadgen --release -- [options] <scenario> [arg]
 //!
 //! First make wb-loadgen a paired device (its keys: ~/.config/whitebox/loadgen):
-//!   pair '<whitebox://pair link>'   from `cargo xtask pair` (becomes the owner)
-//!   join '<whitebox://join link>'   from an owner's invite; waits for approval
+//!   join '<whitebox://join link>'   an owner's invite (iPhone: Devices → Add iPhone → Share);
+//!                                   waits for the owner to approve
 //!   admin list | invite | approve <request id> [owner] | deny <request id> | revoke <device id>
 //!
 //! Scenarios:
@@ -75,9 +75,9 @@ fn main() {
     let arg: Option<u64> = args.get(1).and_then(|a| a.parse().ok());
 
     match scenario.as_str() {
-        "pair" | "join" => {
+        "join" => {
             let link = args.get(1).cloned().unwrap_or_else(|| usage());
-            device::pair_or_join(&link, "wb-loadgen").unwrap_or_else(|e| fail(&e));
+            device::join(&link, "wb-loadgen").unwrap_or_else(|e| fail(&e));
             return;
         }
         "admin" => return admin(&args[1..]),
@@ -134,7 +134,7 @@ fn admin(args: &[String]) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: wb-loadgen [--ssh USER@HOST] [--cap N] <ramp|cap|control|playback|churn|soak|all> [arg]\n       wb-loadgen pair|join '<link>'\n       wb-loadgen admin list|invite|approve <id> [owner]|deny <id>|revoke <device id>");
+    eprintln!("usage: wb-loadgen [--ssh USER@HOST] [--cap N] <ramp|cap|control|playback|churn|soak|all> [arg]\n       wb-loadgen join '<link>'\n       wb-loadgen admin list|invite|approve <id> [owner]|deny <id>|revoke <device id>");
     std::process::exit(2)
 }
 

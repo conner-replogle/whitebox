@@ -6,8 +6,9 @@
 //! * [`sealed`]: sealed boxes (HPKE base mode, DHKEM(P-256)/HKDF-SHA256/AES-256-GCM,
 //!   body signed by the sender), the only thing that crosses the hub.
 //! * [`hubauth`]: the device token the hub checks before relaying.
-//! * [`Trust`]: the camera's device registry and pairing / invite / join /
-//!   revoke policy. Pure: time is an input, persistence is one JSON file.
+//! * [`setup`]: the setup code a phone shows the camera's lens.
+//! * [`Trust`]: the camera's device registry and setup / invite / join /
+//!   revoke policy. Pure: time is an input, persistence is JSON files.
 //!
 //! Everything here is host-tested, including against the vectors the Swift
 //! implementation produces (`proto/fixtures/crypto/`).
@@ -17,9 +18,10 @@ pub mod hubauth;
 mod keys;
 mod registry;
 pub mod sealed;
+pub mod setup;
 
 pub use keys::{verify, Identity, PUB_LEN, SIG_LEN};
-pub use registry::{Action, Incoming, PairSecret, Trust, MAX_INVITES, MAX_PENDING, PAIR_TTL_MS, INVITE_TTL_MS};
+pub use registry::{Action, Incoming, Trust, INVITE_TTL_MS, MAX_INVITES, MAX_PENDING, SETUP_ANNOUNCEMENTS};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

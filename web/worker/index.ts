@@ -24,8 +24,8 @@ const hub = (env: Bindings) => env.HUB.get(env.HUB.idFromName(LOCATION)) as Dura
 //   GET /api/version  deployment version {build} (no auth)
 //   GET /api/ws       WebSocket, subprotocol whitebox.v2:
 //                       camera  Authorization: Bearer <CAMERA_TOKEN>
-//                       device  ?camera=<id>, Authorization: Whitebox <signed token>
-//                       guest   ?camera=<id>&guest=1 (pairing / asking to join)
+//                       device  [?camera=<id>], Authorization: Whitebox <signed token>
+//                       guest   ?camera=<id>&guest=1 (asking to join with an invite)
 //   GET /api/ice      ICE servers (STUN, plus Cloudflare TURN when configured): devices only
 const api = new Hono<AppEnv>()
   .use(async (c, next) => {
@@ -39,7 +39,9 @@ const api = new Hono<AppEnv>()
     if (c.req.header("Upgrade") !== "websocket") return c.json({ error: "expected websocket" }, 426);
     const offered = (c.req.header("Sec-WebSocket-Protocol") ?? "").split(",").map((s) => s.trim());
     if (!offered.includes(SUBPROTOCOL)) return c.json({ error: `subprotocol ${SUBPROTOCOL} required` }, 400);
-    const camera = c.req.query("camera") ?? c.env.CAMERA_ID;
+    // Devices name the camera they want; a phone that just set a camera up
+    // doesn't know its id yet and may leave it out.
+    const camera = c.req.query("camera") ?? "";
     // Rebuild headers so a client can never supply X-Entity-* itself.
     const headers = new Headers({ Upgrade: "websocket", "X-Camera": camera });
     const token = deviceToken(c.req.raw);
@@ -58,7 +60,7 @@ const api = new Hono<AppEnv>()
   })
   .get("/ice", async (c) => {
     const token = deviceToken(c.req.raw);
-    const camera = c.req.query("camera") ?? c.env.CAMERA_ID;
+    const camera = c.req.query("camera") ?? "";
     if (!token || !(await hub(c.env).verifyDevice(camera, token))) return c.json({ error: "unauthorized" }, 401);
     return c.json<IceResponse>({ iceServers: await iceServers(c.env) });
   })

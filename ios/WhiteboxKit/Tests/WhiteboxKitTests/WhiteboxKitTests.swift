@@ -68,6 +68,8 @@ struct HubAuthVector: Codable {
 
 struct Vectors: Codable {
     var camera: Party, device: Party, safety: String, boxes: [SealedVector], hub_auth: HubAuthVector
+    /// A setup code for `device` (Swift vectors); wb-trust must parse it.
+    var setup_code: String?
 }
 
 func load(_ p: Party) throws -> SoftwareKeys {
@@ -151,7 +153,9 @@ func party(_ k: SoftwareKeys) -> Party {
                 camera: party(cam), device: party(dev),
                 safety: Trust.safetyCode(cameraSigPub: cam.sigPub, deviceSigPub: dev.sigPub),
                 boxes: boxes,
-                hub_auth: HubAuthVector(token: try HubAuth.token(keys: dev, nowMs: t), device_id: dev.id, t: t)
+                hub_auth: HubAuthVector(token: try HubAuth.token(keys: dev, nowMs: t), device_id: dev.id, t: t),
+                setup_code: try SetupCode(name: "Swift iPhone & co", model: "iPhone18,1", secret: Data(repeating: 7, count: 16).base64URL,
+                                          wifi: (ssid: "the Matrix ☕", password: "pa&ss=w%rd!")).text(keys: dev)
             )
             let e = JSONEncoder()
             e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -179,13 +183,25 @@ func party(_ k: SoftwareKeys) -> Party {
         #expect(again.camera.id == cam.id)
     }
 
-    /// The exact link `whiteboxd pair` prints (percent-encoded hub and name).
-    @Test func parsesCameraLink() throws {
-        let cam = SoftwareKeys()
-        let s = "whitebox://pair?v=2&hub=https%3A%2F%2Fdash.whitebox.sh&cam=pan&name=Pan%20v3&sig=\(cam.sigPub.base64URL)&kem=\(cam.kemPub.base64URL)&s=\(Data.random(16).base64URL)"
-        let link = try #require(WhiteboxLink(string: s))
-        #expect(link.kind == .pair && link.name == "Pan v3" && link.server.absoluteString == "https://dash.whitebox.sh")
-        #expect(WhiteboxLink(string: s.replacingOccurrences(of: "v=2", with: "v=1")) == nil)
-        #expect(WhiteboxLink(string: "https://example.com") == nil)
+    @Test func setupCodeIsSmall() throws {
+        let code = try SetupCode(name: "Conner's iPhone", model: "iPhone18,1", wifi: (ssid: "a-typical-network", password: "correcthorsebattery")).text(keys: SoftwareKeys())
+        #expect(code.hasPrefix("whitebox://setup?v=2&"))
+        #expect(code.count < 260)
+    }
+
+    @Test func setupAnswerIsVerified() throws {
+        let cam = SoftwareKeys(), phone = SoftwareKeys()
+        let camera = CameraInfo(id: cam.id, hubID: "pan", name: "Pan", sigPub: cam.sigPub.base64URL, kemPub: cam.kemPub.base64URL)
+        func answer(secret: String, signer: SoftwareKeys) throws -> (String, String) {
+            let body = try WhiteboxKit.Wire.encoder.encode(SealedBody(from: cam.id, to: phone.id, ts: 1, n: "n", msg: .paired(camera: camera, role: .owner, setup: secret)))
+            let (e, c) = try Trust.seal(body: body, toKEM: phone.kemPub, signer: signer)
+            return (e.base64URL, c.base64URL)
+        }
+        let (e, c) = try answer(secret: "abc", signer: cam)
+        let (got, role) = try CameraChannel.openSetupAnswer(enc: e, ct: c, keys: phone, secret: "abc")
+        #expect(got == camera && role == .owner)
+        #expect(throws: TrustError.self) { try CameraChannel.openSetupAnswer(enc: e, ct: c, keys: phone, secret: "other") }
+        let (e2, c2) = try answer(secret: "abc", signer: SoftwareKeys())
+        #expect(throws: TrustError.badSignature) { try CameraChannel.openSetupAnswer(enc: e2, ct: c2, keys: phone, secret: "abc") }
     }
 }

@@ -75,6 +75,16 @@ impl PanV3Video {
         })
     }
 
+    /// The current picture's luma plane at full resolution, into `buf`
+    /// (`width × height` bytes); returns the size. Slow: for reading QR codes
+    /// during setup, never per frame.
+    pub fn snap_luma(&self, buf: &mut Vec<u8>) -> Result<(u32, u32)> {
+        let (w, h) = (self.info.width, self.info.height);
+        self.fs.snap_nv12(w, h, buf).map_err(error::imp)?;
+        buf.truncate(w as usize * h as usize);
+        Ok((w, h))
+    }
+
     /// Escape hatch for encoder controls not in the trait (GOP, fps).
     pub fn encoder(&self) -> &imp::Encoder {
         &self.enc

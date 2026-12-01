@@ -2,10 +2,11 @@ import AVFoundation
 import SwiftUI
 import WhiteboxKit
 
-/// First run: name the phone, then scan the camera's setup code or an
-/// owner's invite.
+/// First run: name the phone, then set up a camera (show it a code) or join
+/// one with an owner's invite.
 struct OnboardingView: View {
     @Environment(AppModel.self) private var model
+    @State private var settingUp = false
     @State private var scanning = false
     @State private var pasting = false
 
@@ -41,37 +42,51 @@ struct OnboardingView: View {
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 20)
-            AddCameraButtons(scanning: $scanning, pasting: $pasting)
+            AddCameraButtons(settingUp: $settingUp, scanning: $scanning, pasting: $pasting)
                 .padding(.horizontal, 24)
-            Text("Get a setup code with `cargo xtask pair`, or ask the camera's owner to invite this iPhone.")
+            Text("Already have a camera set up by someone else? Ask its owner for an invite.")
                 .font(.footnote)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
                 .padding(.vertical, 20)
         }
+        .sheet(isPresented: $settingUp) { SetupView() }
         .sheet(isPresented: $scanning) { ScanSheet() }
         .sheet(isPresented: $pasting) { PasteLinkSheet() }
     }
 }
 
 struct AddCameraButtons: View {
+    @Binding var settingUp: Bool
     @Binding var scanning: Bool
     @Binding var pasting: Bool
 
     var body: some View {
         VStack(spacing: 10) {
             Button {
-                scanning = true
+                settingUp = true
             } label: {
-                Label("Scan code", systemImage: "qrcode.viewfinder")
+                Label("Set Up a Camera", systemImage: "plus.viewfinder")
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            Button("Paste link") { pasting = true }
-                .controlSize(.large)
+            HStack(spacing: 10) {
+                Button {
+                    scanning = true
+                } label: {
+                    Label("Scan Invite", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
+                }
+                Button {
+                    pasting = true
+                } label: {
+                    Label("Paste Invite", systemImage: "doc.on.clipboard").frame(maxWidth: .infinity)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
         }
     }
 }
@@ -99,7 +114,7 @@ struct ScanSheet: View {
                     .accessibilityHidden(true)
                 VStack {
                     Spacer()
-                    Text(invalid ? "That isn't a Whitebox code." : "Point at the pairing code")
+                    Text(invalid ? "That isn't a Whitebox invite." : "Point at the invite on the owner's iPhone")
                         .font(.callout.weight(.medium))
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
@@ -107,7 +122,7 @@ struct ScanSheet: View {
                         .padding(.bottom, 40)
                 }
             }
-            .navigationTitle("Scan")
+            .navigationTitle("Scan Invite")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -134,10 +149,10 @@ struct PasteLinkSheet: View {
                         .autocorrectionDisabled()
                         .lineLimit(3...8)
                 } footer: {
-                    Text(text.isEmpty || link != nil ? "A whitebox://pair or whitebox://join link." : "That isn't a valid Whitebox link.")
+                    Text(text.isEmpty || link != nil ? "The whitebox://join link the owner shared." : "That isn't a valid Whitebox invite.")
                 }
             }
-            .navigationTitle("Paste Link")
+            .navigationTitle("Paste Invite")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -157,7 +172,7 @@ struct PasteLinkSheet: View {
     }
 }
 
-/// Pairs with (or asks to join) the camera a link names.
+/// Asks to join the camera an invite names, and waits for an owner.
 struct PairingSheet: View {
     let link: WhiteboxLink
     @Environment(AppModel.self) private var model
@@ -173,7 +188,7 @@ struct PairingSheet: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity)
-            .navigationTitle(link.kind == .join ? "Join Camera" : "Pair Camera")
+            .navigationTitle("Join Camera")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -203,7 +218,7 @@ struct PairingSheet: View {
         switch flow?.phase ?? .connecting {
         case .connecting, .waiting:
             ProgressView().controlSize(.large)
-            Text(link.kind == .join ? "Asking \(link.name)…" : "Pairing with \(link.name)…")
+            Text("Asking \(link.name)…")
                 .font(.headline)
         case .approval(let safety):
             Image(systemName: "person.badge.clock")
@@ -242,7 +257,7 @@ struct PairingSheet: View {
             Image(systemName: "xmark.octagon.fill")
                 .font(.system(size: 48))
                 .foregroundStyle(.red)
-            Text("Couldn't pair")
+            Text("Couldn't join")
                 .font(.title2.bold())
             Text(message)
                 .foregroundStyle(.secondary)

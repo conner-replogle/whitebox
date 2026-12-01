@@ -87,22 +87,19 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parse `whitebox://pair?…` / `whitebox://join?…`.
-fn parse(link: &str) -> Result<(bool, HashMap<String, String>), String> {
+/// Parse `whitebox://join?…`.
+fn parse(link: &str) -> Result<HashMap<String, String>, String> {
     let (head, query) = link.split_once('?').ok_or("not a whitebox link")?;
-    let join = match head {
-        "whitebox://pair" => false,
-        "whitebox://join" => true,
-        _ => return Err("expected a whitebox://pair or whitebox://join link".into()),
-    };
-    let q = query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), decode(v))).collect();
-    Ok((join, q))
+    if head != "whitebox://join" {
+        return Err("expected a whitebox://join link (an owner's invite)".into());
+    }
+    Ok(query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), decode(v))).collect())
 }
 
-/// Pair (setup QR link) or ask to join (an owner's invite link), and wait
-/// until the camera answers `paired`. Saves the pinned camera.
-pub fn pair_or_join(link: &str, name: &str) -> Result<(), String> {
-    let (join, q) = parse(link)?;
+/// Ask to join with an owner's invite link and wait until the camera answers
+/// `paired` (after an owner approves). Saves the pinned camera.
+pub fn join(link: &str, name: &str) -> Result<(), String> {
+    let q = parse(link)?;
     let get = |k: &str| q.get(k).cloned().ok_or(format!("link has no `{k}`"));
     let (server, hub_id, sig_pub, kem_pub, secret) = (get("hub")?, get("cam")?, get("sig")?, get("kem")?, get("s")?);
     let sig = from_b64u(&sig_pub).map_err(|e| e.to_string())?;
@@ -121,7 +118,7 @@ pub fn pair_or_join(link: &str, name: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(11 * 60);
     'connect: while Instant::now() < deadline {
         let hub = srv.open(&hub_id, None, "wb-loadgen/0.2")?;
-        let msg = if join { SealedMsg::Join { secret: secret.clone(), device: info.clone() } } else { SealedMsg::Pair { secret: secret.clone(), device: info.clone() } };
+        let msg = SealedMsg::Join { secret: secret.clone(), device: info.clone() };
         let sealed = sealed::seal_msg(&me, &cam_id, &kem, msg, now_ms()).map_err(|e| e.to_string())?;
         hub.tx.send(HubFrame::new(sealed).to(hub_id.clone())).map_err(|_| "hub closed")?;
         loop {
@@ -135,7 +132,7 @@ pub fn pair_or_join(link: &str, name: &str) -> Result<(), String> {
                 HubMsg::Sealed { enc, ct } => {
                     let body = sealed::open_from(&me, &sig, &enc, &ct).map_err(|e| format!("answer from the camera: {e}"))?;
                     match body.msg {
-                        SealedMsg::Paired { camera, role } => {
+                        SealedMsg::Paired { camera, role, .. } => {
                             if camera.sig_pub != sig_pub || camera.kem_pub != kem_pub {
                                 return Err("camera keys differ from the link".into());
                             }

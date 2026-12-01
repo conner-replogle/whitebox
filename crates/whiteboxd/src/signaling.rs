@@ -20,12 +20,7 @@ use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::Message;
 use wb_proto::{CameraEvent, ErrorCode, HubFrame, HubMsg, PendingJoin, Role, SealedMsg};
-use wb_trust::{Action, Incoming, PairSecret, Trust};
-
-/// Where `whiteboxd pair` finds the one-time pairing secret.
-pub const PAIR_FILE: &str = "/run/whitebox/pair.json";
-/// Written on `welcome`: the hub URL and our id there, for `whiteboxd pair`.
-pub const HUB_FILE: &str = "/run/whitebox/hub.json";
+use wb_trust::{Action, Incoming, Trust};
 
 pub type SharedTrust = Arc<Mutex<Trust>>;
 
@@ -49,19 +44,6 @@ pub enum FromMedia {
     /// Results of an owner command on the control channel (`Revoked` and
     /// `JoinRequested` already handled by the media loop).
     Actions(Vec<Action>),
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct PairFile {
-    pub secret: String,
-    #[serde(default)]
-    pub reset: bool,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct HubFile {
-    pub server: String,
-    pub hub_id: String,
 }
 
 /// The media loop's end of signaling.
@@ -97,10 +79,8 @@ pub fn spawn(server: &str, token: String, capabilities: Vec<String>, trust: Shar
         "{}/api/ws",
         server.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1)
     );
-    let server_owned = server.trim_end_matches('/').to_string();
     thread::Builder::new().name("signaling".into()).spawn(move || {
         let mut s = Worker {
-            server: server_owned,
             trust,
             url,
             tls: tls_config(),
@@ -117,8 +97,6 @@ pub fn spawn(server: &str, token: String, capabilities: Vec<String>, trust: Shar
 }
 
 struct Worker {
-    /// The hub's https origin (for the pairing link).
-    server: String,
     trust: SharedTrust,
     url: String,
     tls: Arc<rustls::ClientConfig>,
@@ -196,8 +174,17 @@ impl Worker {
         let mut last_deep = Instant::now();
         let mut deep_id: u32 = 0;
         let mut deep_pending: Option<(u32, Instant)> = None;
+        let mut last_announce = Instant::now();
         self.build = None;
         loop {
+            // After setup: tell the phone it owns the camera until it confirms.
+            if last_announce.elapsed() > Duration::from_secs(3) {
+                last_announce = Instant::now();
+                let announcement = self.trust().setup_announcement();
+                if let Some(a) = announcement {
+                    self.act(&mut ws, a)?;
+                }
+            }
             loop {
                 let actions = match self.from_media.try_recv() {
                     Ok(FromMedia::Answer { device, session, sdp }) => vec![self.to_device(&device, SealedMsg::Answer { session, sdp })],
@@ -300,10 +287,6 @@ impl Worker {
                 self.to_media(ToMedia::Revoked(id));
                 return Ok(());
             }
-            Action::ConsumePairSecret => {
-                let _ = std::fs::remove_file(PAIR_FILE);
-                return Ok(());
-            }
         };
         ws.send(Message::text(frame.encode())).map_err(|e| format!("send: {e}"))
     }
@@ -324,7 +307,7 @@ impl Worker {
         match frame.msg {
             HubMsg::Sealed { enc, ct } => {
                 let t = Instant::now();
-                let incoming = self.trust().receive(&from, &enc, &ct, wb_media::now_ms(), read_pair_secret);
+                let incoming = self.trust().receive(&from, &enc, &ct, wb_media::now_ms());
                 log::debug!("signaling: sealed box from {from} opened in {:?}", t.elapsed());
                 match incoming {
                     Ok(Incoming::Device { device_id, msg }) => match msg {
@@ -340,14 +323,8 @@ impl Worker {
                 log::info!("signaling: welcome from {server} as {peer_id} (build {})", build.as_deref().unwrap_or("?"));
                 self.build = build;
                 let mut t = self.trust();
-                t.set_hub_id(peer_id.clone());
-                let hub = HubFile { server: self.server.clone(), hub_id: peer_id };
-                if let Err(e) = std::fs::create_dir_all("/run/whitebox")
-                    .and_then(|_| std::fs::write(HUB_FILE, serde_json::to_vec(&hub).expect("serializes")))
-                {
-                    log::warn!("signaling: {HUB_FILE}: {e}");
-                }
-                // The hub forgets nothing across our reconnects, but may be a new deployment.
+                t.set_hub_id(peer_id);
+                // The hub keeps the registry, but this may be a new deployment.
                 return vec![Action::Publish(t.hub_devices())];
             }
             HubMsg::Error { code, message, .. } => log::warn!("signaling: hub error {code:?}: {message}"),
@@ -356,15 +333,6 @@ impl Worker {
         }
         vec![]
     }
-}
-
-/// The pending pairing secret, if `whiteboxd pair` made one. Its age comes
-/// from the file's mtime (camera clock).
-fn read_pair_secret() -> Option<PairSecret> {
-    let meta = std::fs::metadata(PAIR_FILE).ok()?;
-    let f: PairFile = serde_json::from_slice(&std::fs::read(PAIR_FILE).ok()?).ok()?;
-    let created_ms = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
-    Some(PairSecret { secret: wb_trust::from_b64u(&f.secret).ok()?, created_ms, reset: f.reset })
 }
 
 fn kind(m: &SealedMsg) -> String {

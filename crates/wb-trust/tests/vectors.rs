@@ -40,6 +40,9 @@ struct Vectors {
     safety: String,
     boxes: Vec<SealedVector>,
     hub_auth: HubAuth,
+    /// Swift vectors: a setup code for `device`, as the app shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup_code: Option<String>,
 }
 
 fn dir() -> PathBuf {
@@ -85,6 +88,14 @@ fn check(v: &Vectors, who: &str) {
     let got = hubauth::verify_token(&v.hub_auth.token, v.hub_auth.t, |id| (id == dev.id()).then(|| key.clone()))
         .unwrap_or_else(|e| panic!("{who}: hub token: {e}"));
     assert_eq!(got, v.hub_auth.device_id);
+    if let Some(code) = &v.setup_code {
+        let c = wb_trust::setup::SetupCode::parse(code).unwrap_or_else(|e| panic!("{who}: setup code: {e}"));
+        assert_eq!(c.device.id, dev.id(), "{who}: setup code device");
+        assert_eq!(c.device.kem_pub, b64u(dev.kem_pub()));
+        assert_eq!(c.device.name, "Swift iPhone & co");
+        let w = c.wifi.expect("wifi");
+        assert_eq!((w.ssid.as_str(), w.password.as_str()), ("the Matrix ☕", "pa&ss=w%rd!"));
+    }
 }
 
 #[test]
@@ -102,7 +113,7 @@ fn rust_vectors() {
         };
         let msgs = [
             ("device_to_camera", &dev, &cam, wb_proto::SealedMsg::Offer { session: "s-1".into(), sdp: "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\n".into() }),
-            ("device_to_camera", &dev, &cam, wb_proto::SealedMsg::Pair { secret: b64u(&[9; 16]), device: device_info }),
+            ("device_to_camera", &dev, &cam, wb_proto::SealedMsg::Join { secret: b64u(&[9; 16]), device: device_info }),
             ("camera_to_device", &cam, &dev, wb_proto::SealedMsg::Answer { session: "s-1".into(), sdp: "v=0\r\n".into() }),
             ("camera_to_device", &cam, &dev, wb_proto::SealedMsg::Revoked),
         ];
@@ -118,6 +129,7 @@ fn rust_vectors() {
             hub_auth: HubAuth { token: hubauth::make_token(&dev, t), device_id: dev.id(), t },
             device: party(&dev),
             boxes,
+            setup_code: None,
         };
         std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
     }

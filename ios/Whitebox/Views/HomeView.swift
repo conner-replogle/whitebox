@@ -4,6 +4,7 @@ import WhiteboxKit
 /// Cameras on this iPhone. With one camera the app opens straight past this.
 struct HomeView: View {
     @Environment(AppModel.self) private var model
+    @State private var settingUp = false
     @State private var scanning = false
     @State private var pasting = false
     @State private var showPhotos = false
@@ -28,14 +29,16 @@ struct HomeView: View {
                 Button { showPhotos = true } label: { Image(systemName: "photo.on.rectangle") }
                     .accessibilityLabel("Photos")
                 Menu {
-                    Button { scanning = true } label: { Label("Scan Code", systemImage: "qrcode.viewfinder") }
-                    Button { pasting = true } label: { Label("Paste Link", systemImage: "doc.on.clipboard") }
+                    Button { settingUp = true } label: { Label("Set Up a Camera", systemImage: "plus.viewfinder") }
+                    Button { scanning = true } label: { Label("Scan Invite", systemImage: "qrcode.viewfinder") }
+                    Button { pasting = true } label: { Label("Paste Invite", systemImage: "doc.on.clipboard") }
                 } label: {
                     Image(systemName: "plus")
                 }
                 .accessibilityLabel("Add camera")
             }
         }
+        .sheet(isPresented: $settingUp) { SetupView() }
         .sheet(isPresented: $scanning) { ScanSheet() }
         .sheet(isPresented: $pasting) { PasteLinkSheet() }
         .sheet(isPresented: $showPhotos) { PhotosView() }

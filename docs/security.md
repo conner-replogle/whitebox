@@ -2,9 +2,9 @@
 
 Only iPhones paired with a camera can watch it, play its recordings, take
 photos from it or control it. The cloud (Cloudflare Worker + Durable Object
-hub, TURN) relays bytes but cannot read or forge any of them. The first
-iPhone pairs with a one-time QR code from the camera's setup command; every
-later device must be approved by an owner device. The web viewer is removed.
+hub, TURN) relays bytes but cannot read or forge any of them. A camera is set up by showing it a QR code from the iPhone app (the
+camera reads it through its own lens); every later device must be approved by
+an owner device. The web viewer is removed.
 
 ## Threat model
 
@@ -83,10 +83,11 @@ attacker cannot finish the DTLS handshake without the device's DTLS key.
 Sender keys:
 
 * Camera opening: `body.from` must be a registered device, **except** for
-  `pair` and `join`, which carry the sender's `DeviceInfo`. The camera then
+  `join`, which carries the sender's `DeviceInfo`. The camera then
   uses `device.sig_pub`, and requires `keyid(device.sig_pub) == body.from`.
-* Device opening: `body.from` must be the camera's key id pinned at pairing,
-  verified with the camera `sig_pub` pinned at pairing (from the QR code).
+* Device opening: `body.from` must be the camera's key id pinned at pairing
+  (from the invite, or from the setup answer, see below), verified with the
+  pinned camera `sig_pub`.
 
 ### Messages inside a sealed box (`msg.type`)
 
@@ -96,7 +97,7 @@ Device → camera:
 |---|---|---|
 | `offer` | `session`, `sdp` | registered device |
 | `hangup` | `session` | registered device |
-| `pair` | `secret`, `device: DeviceInfo` | anyone holding the setup QR |
+| `setup_done` | (none) | the phone that set the camera up: stop announcing |
 | `join` | `secret`, `device: DeviceInfo` | anyone holding an owner's invite |
 
 Camera → device:
@@ -105,7 +106,7 @@ Camera → device:
 |---|---|
 | `answer` | `session`, `sdp` |
 | `error` | `session?`, `code` (ErrorCode), `message` |
-| `paired` | `camera: CameraInfo`, `role` (`owner`/`member`): pairing finished or join approved |
+| `paired` | `camera: CameraInfo`, `role` (`owner`/`member`), `setup?`: set up (with the setup code's secret) or join approved |
 | `join_pending` | `request_id`, `safety`: waiting for an owner |
 | `join_denied` | `request_id` |
 | `join_request` | `request: PendingJoin`: to owners, when someone asks to join |
@@ -128,7 +129,9 @@ socket:
   `{"v":2,"type":"devices","devices":[{"id":"…","sig_pub":"…"}]}` (no `to`).
   The hub stores it and closes the sockets of devices no longer listed.
   The camera's hub id is `CAMERA_ID`, as before.
-* **device**: `GET /api/ws?camera=<hub id>` with
+* **device**: `GET /api/ws?camera=<hub id>` (the camera may be left out: a
+  phone that just set a camera up doesn't know its id, and the hub looks in
+  every registry) with
   `Authorization: Whitebox <token>`, where
   `token = b64u(payload) + "." + b64u(sig)`,
   `payload = {"d":"<device id>","t":<unix ms>}` (JSON), and
@@ -140,7 +143,7 @@ socket:
   This check only keeps strangers off the relay. Security comes from the
   sealed boxes.
 * **guest**: `GET /api/ws?camera=<hub id>&guest=1` with no credentials, used
-  for `pair` and `join` only. Hub id `g-<uuid>`. Limits: at most 4 guest
+  for `join` only. Hub id `g-<uuid>`. Limits: at most 4 guest
   sockets (the oldest is closed), each closed after 3 minutes, and at most 16
   frames per socket. A guest may send only `sealed` frames.
 
@@ -153,27 +156,33 @@ recipient). Hub-level messages: `hello`, `welcome`, `ping`/`pong`, `cameras`
 Removed from v1: `offer`, `answer`, `hangup`, `event` as hub messages (they
 are sealed now); the password login, session cookie and the PWA.
 
-## Pairing the first device (owner)
+## Setting up a camera (first owner)
 
-1. `cargo xtask pair [--reset]` runs `whiteboxd pair` on the camera over SSH.
-   That writes a fresh 16-byte secret to `/run/whitebox/pair.json` (tmpfs,
-   mode 600) and prints a link, which xtask also renders as a QR code:
-   `whitebox://pair?v=2&hub=<https origin>&cam=<hub id>&name=<camera name>&sig=<b64u>&kem=<b64u>&s=<b64u secret>`
-   The secret is valid for 10 minutes (from the file's mtime, camera clock)
-   and for one use. Without `--reset` it is refused when the camera already
-   has an owner. With `--reset` a successful pairing replaces every
-   registered device.
-2. The iPhone scans the code (or the link is pasted, for the simulator),
-   connects as a guest, and sends a sealed `pair {secret, device}` to the
-   camera's `kem` from the QR.
-3. The camera checks the secret (constant time), registers the device as
-   `owner`, deletes the secret file, publishes the registry to the hub, and
-   answers `paired {camera, role:"owner"}`, sealed to the device's `kem`.
-4. The phone checks `camera.sig_pub`/`kem_pub` equal the QR values, stores the
-   camera, and reconnects as a device.
+The camera reads a QR code the phone shows it, through its own lens. Being
+close enough to hold a phone up to the camera is the proof that you may own
+it; the code carries the phone's keys, so nothing on the network (the hub
+included) can claim the camera or stand in for the phone.
 
-The QR is the trust anchor: it carries the camera's keys, so the hub can
-neither read the secret nor swap in its own camera key.
+1. The camera is in **setup mode** while it has no owner, and for 5 minutes
+   after its button is held for 5 seconds (thingino-button touches
+   `/run/whitebox/setup`; holding 20 seconds still factory-resets). It beeps
+   (two rising tones) and searches a frame about once a second.
+2. In the app, **Set Up a Camera**: the Wi-Fi name and password, then a code:
+   `whitebox://setup?v=2&n=<phone name>&m=<model>&k=<sig key>&e=<kem key>&s=<secret>[&w=<ssid>&p=<password>]`
+   (keys as compressed P-256 points, b64u; `s` 16 random bytes; values
+   percent-encoded; about 230 characters, QR version 11). The phone holds it
+   up to the lens at full brightness.
+3. The camera reads it (`crates/wb-trust/src/setup.rs`), makes that phone its
+   only **owner** (any previous devices are revoked; invites and pending
+   requests are dropped), publishes the registry to the hub, chimes, and joins
+   the Wi-Fi network (`wlan configure`, then a restart) unless it is already on it.
+4. Meanwhile the phone keeps opening a device socket without a camera id; the
+   hub lets it in once the registry names it. The camera sends `paired
+   {camera, role, setup: <secret>}` sealed to the phone's KEM key from the code,
+   every 3 s (kept on flash across the Wi-Fi restart) until the phone answers
+   `setup_done`. The phone accepts it only if it decrypts, echoes the secret
+   (only a camera that read the code knows it) and is signed by the key it
+   names; it then pins that camera.
 
 ## Adding a device (owner approval)
 
@@ -222,8 +231,7 @@ sealed the offer that created the peer.
 * `/etc/whitebox/identity.json`: `{"sig":"<b64u 32-byte scalar>","kem":"<b64u 32-byte scalar>"}`, mode 600.
 * `/etc/whitebox/devices.json`: the registry (atomic replace), and `WB_NAME`
   (camera name, default `Pan v3`).
-* `/run/whitebox/hub.json`: `{server, hub_id}` written on `welcome`, so
-  `whiteboxd pair` can build the link.
+* `/etc/whitebox/setup.json`: while announcing `paired` after setup.
 * Code: `crates/wb-trust` (keys, sealed boxes, registry, pairing and invite
   policy). It is pure and tested on the host; whiteboxd only wires it in.
 

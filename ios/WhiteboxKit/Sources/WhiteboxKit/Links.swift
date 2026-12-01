@@ -1,10 +1,12 @@
-// whitebox://pair (setup QR from `cargo xtask pair`) and whitebox://join
-// (an owner's invite) links. They carry the camera's public keys: the trust
-// anchor that keeps the hub from substituting its own (docs/security.md).
+// whitebox://join links (an owner's invite) carry the camera's public keys:
+// the trust anchor that keeps the hub from substituting its own. Setup codes
+// go the other way: the phone shows one to the camera's lens
+// (docs/security.md).
+import CryptoKit
 import Foundation
 
 public struct WhiteboxLink: Sendable, Equatable, Hashable {
-    public enum Kind: String, Sendable { case pair, join }
+    public enum Kind: String, Sendable { case join }
 
     public var kind: Kind
     /// The hub's https origin.
@@ -102,5 +104,60 @@ public struct CameraChannel: Sendable {
         guard parsed.from == camera.id else { throw TrustError.rejected("message from another camera") }
         guard parsed.to == keys.id else { throw TrustError.rejected("message for another device") }
         return parsed
+    }
+}
+
+/// The code a phone shows the camera's lens to set it up (crates/wb-trust
+/// setup.rs has the format). Keys are compressed to keep the QR code small.
+public struct SetupCode: Sendable, Equatable {
+    public var name: String
+    public var model: String
+    public var secret: String
+    public var wifi: (ssid: String, password: String)?
+
+    public init(name: String, model: String, secret: String = Data.random(16).base64URL, wifi: (ssid: String, password: String)?) {
+        (self.name, self.model, self.secret, self.wifi) = (name, model, secret, wifi)
+    }
+
+    public static func == (a: SetupCode, b: SetupCode) -> Bool {
+        a.name == b.name && a.model == b.model && a.secret == b.secret && a.wifi?.ssid == b.wifi?.ssid && a.wifi?.password == b.wifi?.password
+    }
+
+    static func encode(_ s: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+    }
+
+    public func text(keys: some DeviceKeys) throws -> String {
+        let sig = try P256.Signing.PublicKey(x963Representation: keys.sigPub).compressedRepresentation
+        let kem = try P256.KeyAgreement.PublicKey(x963Representation: keys.kemPub).compressedRepresentation
+        var t = "whitebox://setup?v=2&n=\(Self.encode(name))&m=\(Self.encode(model))&k=\(sig.base64URL)&e=\(kem.base64URL)&s=\(secret)"
+        if let w = wifi, !w.ssid.isEmpty {
+            t += "&w=\(Self.encode(w.ssid))&p=\(Self.encode(w.password))"
+        }
+        return t
+    }
+}
+
+public extension CameraChannel {
+    /// The camera's answer to a setup code: `paired` sealed to us, signed by
+    /// the camera's key, echoing the code's secret (which only a camera that
+    /// read the code can know). Returns the camera to pin.
+    static func openSetupAnswer(enc: String, ct: String, keys: some DeviceKeys, secret: String) throws -> (CameraInfo, DeviceRole) {
+        guard let e = Data(base64URL: enc), let c = Data(base64URL: ct) else { throw TrustError.encoding("sealed box") }
+        let (sig, body) = try Trust.open(enc: e, ct: c, keys: keys)
+        let parsed = try JSONDecoder().decode(SealedBody.self, from: body)
+        guard case .paired(let camera, let role, let setup) = parsed.msg, setup == secret else {
+            throw TrustError.rejected("not the answer to this setup code")
+        }
+        guard let camSig = Data(base64URL: camera.sigPub) else { throw TrustError.encoding("camera key") }
+        try Trust.checkPoint(camSig)
+        guard Trust.keyID(camSig) == camera.id, parsed.from == camera.id, parsed.to == keys.id else {
+            throw TrustError.rejected("camera identity mismatch")
+        }
+        guard Trust.verify(sigPub: camSig, message: Trust.signedBytes(enc: e, body: body), signature: sig) else {
+            throw TrustError.badSignature
+        }
+        return (camera, role)
     }
 }

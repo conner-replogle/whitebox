@@ -27,6 +27,7 @@ public actor HubClient {
     private let camera: String
     private let credentials: Credentials
     private let client: String
+    private let unauthorizedRetry: Double
 
     private var task: URLSessionWebSocketTask?
     private var loop: Task<Void, Never>?
@@ -36,8 +37,12 @@ public actor HubClient {
     private var deepPending: (id: UInt32, sent: Date)?
     private var nextID: UInt32 = 1
 
-    public init(server: URL, camera: String, credentials: Credentials, client: String = "whitebox-ios/1.0") {
+    /// `camera`: empty for a phone that just set a camera up and doesn't know
+    /// its id yet. `unauthorizedRetry`: how soon to retry a refused token (a
+    /// phone mid-setup waits for the camera to publish it).
+    public init(server: URL, camera: String, credentials: Credentials, client: String = "whitebox-ios/1.0", unauthorizedRetry: Double = 10) {
         (self.server, self.camera, self.credentials, self.client) = (server, camera, credentials, client)
+        self.unauthorizedRetry = unauthorizedRetry
         (events, continuation) = AsyncStream.makeStream(of: Event.self, bufferingPolicy: .unbounded)
     }
 
@@ -76,7 +81,10 @@ public actor HubClient {
             switch outcome {
             case .unauthorized:
                 continuation.yield(.unauthorized)
-                backoff = max(backoff, 10)
+                backoff = unauthorizedRetry
+                if Task.isCancelled { break }
+                try? await Task.sleep(for: .seconds(backoff))
+                continue
             case .closed(let reason):
                 continuation.yield(.disconnected(reason: reason))
             }
@@ -94,7 +102,7 @@ public actor HubClient {
     private func request() throws -> URLRequest {
         var c = URLComponents(url: server.appending(path: "api/ws"), resolvingAgainstBaseURL: false)!
         c.scheme = server.scheme == "http" ? "ws" : "wss"
-        var items = [URLQueryItem(name: "camera", value: camera)]
+        var items = camera.isEmpty ? [] : [URLQueryItem(name: "camera", value: camera)]
         var r = URLRequest(url: c.url!)
         switch credentials {
         case .device(let keys): r.setValue(try Self.authorization(keys: keys), forHTTPHeaderField: "Authorization")

@@ -22,5 +22,4 @@ cargo xtask run hwtest
 cargo xtask run h264dump -- /tmp/dump.h264 150 --night
 cargo xtask run motiontest -- 20
 cargo test -p wb-core
-cargo xtask pair                 # setup QR code for the first iPhone
 ```

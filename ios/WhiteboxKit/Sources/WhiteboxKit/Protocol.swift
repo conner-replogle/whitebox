@@ -321,11 +321,12 @@ public struct SealedBody: Codable, Sendable, Equatable {
 public enum SealedMsg: Codable, Sendable, Equatable {
     case offer(session: String, sdp: String)
     case hangup(session: String)
-    case pair(secret: String, device: DeviceInfo)
+    case setupDone
     case join(secret: String, device: DeviceInfo)
     case answer(session: String, sdp: String)
     case error(session: String?, code: ErrorCode, message: String)
-    case paired(camera: CameraInfo, role: DeviceRole)
+    /// `setup`: after setup, the secret from the phone's setup code.
+    case paired(camera: CameraInfo, role: DeviceRole, setup: String?)
     case joinPending(requestID: String, safety: String)
     case joinDenied(requestID: String)
     case joinRequest(PendingJoin)
@@ -338,11 +339,11 @@ public enum SealedMsg: Codable, Sendable, Equatable {
         switch try c.get("type") as String {
         case "offer": self = .offer(session: try c.get("session"), sdp: try c.get("sdp"))
         case "hangup": self = .hangup(session: try c.get("session"))
-        case "pair": self = .pair(secret: try c.get("secret"), device: try c.get("device"))
+        case "setup_done": self = .setupDone
         case "join": self = .join(secret: try c.get("secret"), device: try c.get("device"))
         case "answer": self = .answer(session: try c.get("session"), sdp: try c.get("sdp"))
         case "error": self = .error(session: try c.opt("session"), code: try c.get("code"), message: try c.get("message"))
-        case "paired": self = .paired(camera: try c.get("camera"), role: try c.get("role"))
+        case "paired": self = .paired(camera: try c.get("camera"), role: try c.get("role"), setup: try c.opt("setup"))
         case "join_pending": self = .joinPending(requestID: try c.get("request_id"), safety: try c.get("safety"))
         case "join_denied": self = .joinDenied(requestID: try c.get("request_id"))
         case "join_request": self = .joinRequest(try c.get("request"))
@@ -357,12 +358,13 @@ public enum SealedMsg: Codable, Sendable, Equatable {
         switch self {
         case .offer(let s, let sdp): try c.put("type", "offer"); try c.put("session", s); try c.put("sdp", sdp)
         case .hangup(let s): try c.put("type", "hangup"); try c.put("session", s)
-        case .pair(let secret, let d): try c.put("type", "pair"); try c.put("secret", secret); try c.put("device", d)
+        case .setupDone: try c.put("type", "setup_done")
         case .join(let secret, let d): try c.put("type", "join"); try c.put("secret", secret); try c.put("device", d)
         case .answer(let s, let sdp): try c.put("type", "answer"); try c.put("session", s); try c.put("sdp", sdp)
         case .error(let s, let code, let m):
             try c.put("type", "error"); try c.put("session", s); try c.put("code", code); try c.put("message", m)
-        case .paired(let cam, let role): try c.put("type", "paired"); try c.put("camera", cam); try c.put("role", role)
+        case .paired(let cam, let role, let setup):
+            try c.put("type", "paired"); try c.put("camera", cam); try c.put("role", role); try c.put("setup", setup)
         case .joinPending(let r, let s): try c.put("type", "join_pending"); try c.put("request_id", r); try c.put("safety", s)
         case .joinDenied(let r): try c.put("type", "join_denied"); try c.put("request_id", r)
         case .joinRequest(let r): try c.put("type", "join_request"); try c.put("request", r)

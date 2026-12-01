@@ -26,6 +26,7 @@ use wb_proto::{CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, Mo
 
 use crate::peer::{Peer, PeerEvent};
 use crate::playback::{Cmd, Feed, Item};
+use crate::setup::{Setup, Tone, Tones};
 use crate::signaling::{FromMedia, SharedTrust, Signaling, ToMedia};
 use wb_proto::DeviceRole;
 use wb_trust::Action;
@@ -166,6 +167,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let motion_warmup = started + Duration::from_secs(3);
     let mut next_motion = Instant::now();
 
+    let mut setup = Setup::spawn()?;
+    let mut tones = Tones::default();
+
     let mut peers: Vec<Peer> = Vec::new();
     let mut events = Vec::new();
     let mut buf = vec![0u8; 2048];
@@ -260,6 +264,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         let mut wait = next_wake.saturating_duration_since(Instant::now()).as_millis() as i32;
         if opus.is_some() {
             wait = wait.min(10);
+        }
+        if tones.pending() {
+            wait = wait.min(20);
         }
         let waited = Instant::now();
         or_fatal!(fatal, 'main, "poll", wb_os::poll_readable(&mut fds, wait.max(0)).map_err(wb_core::Error::Io));
@@ -486,6 +493,45 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
         stats.maybe_report(now, &peers, rec.as_ref());
+
+        // Setup mode: read a phone's setup code through the lens.
+        let event = setup.tick(now, &mut cam, || trust.lock().unwrap_or_else(|p| p.into_inner()).has_owner());
+        match event {
+            Some(crate::setup::Event::Entered) => {
+                log::info!("setup: waiting for a setup code (show it to the camera)");
+                tones.play(Tone::Ready);
+            }
+            Some(crate::setup::Event::Left) => log::info!("setup: left setup mode"),
+            Some(crate::setup::Event::Code(code)) => {
+                let claimed = trust.lock().unwrap_or_else(|p| p.into_inner()).claim(code.device.clone(), code.secret.clone(), now_ms());
+                match claimed {
+                    Ok(mut actions) => {
+                        tones.play(Tone::Success);
+                        setup.done();
+                        let revoked: Vec<String> =
+                            actions.iter().filter_map(|a| if let Action::Revoked(id) = a { Some(id.clone()) } else { None }).collect();
+                        drop_revoked(&mut peers, &revoked);
+                        actions.retain(|a| !matches!(a, Action::Revoked(_)));
+                        let _ = sig.tx.send(FromMedia::Actions(actions));
+                        if let Some(w) = code.wifi {
+                            crate::setup::apply_wifi(w.ssid, w.password);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("setup: {e}");
+                        tones.play(Tone::Error);
+                    }
+                }
+            }
+            Some(crate::setup::Event::Rejected(why)) => {
+                if setup.active() {
+                    log::warn!("setup: unusable code: {why}");
+                    tones.play(Tone::Error);
+                }
+            }
+            None => {}
+        }
+        tones.feed(now, &mut cam);
 
         // Tell every viewer when who-is-watching changes (join, leave, playback
         // start/end). A viewer whose control channel opens later gets the counts

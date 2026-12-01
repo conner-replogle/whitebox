@@ -154,6 +154,35 @@ impl FrameSource {
     pub fn is_enabled(&self) -> bool {
         self.inner.enabled.get()
     }
+
+    /// Copy the current picture as NV12 (`width × height` luma, then
+    /// interleaved chroma at half resolution) into `out`. `width`/`height`
+    /// must be this channel's output size. Slow (a full-frame copy by the
+    /// vendor library): for occasional stills such as reading a QR code, not
+    /// for streaming. The channel must be enabled.
+    pub fn snap_nv12(&self, width: u32, height: u32, out: &mut Vec<u8>) -> Result<()> {
+        if !self.inner.enabled.get() {
+            return Err(crate::error::usage("snap_nv12: channel not enabled"));
+        }
+        out.clear();
+        out.resize(width as usize * height as usize * 3 / 2, 0);
+        // IMPFrameInfo ends in a vendor-private flexible array the library may
+        // write into: give it a zeroed, generously sized, 8-byte-aligned buffer.
+        let mut info = [0u64; 128];
+        check("IMP_FrameSource_SnapFrame", unsafe {
+            // SAFETY: `out` holds exactly one NV12 frame of the requested size and
+            // `info` is larger than IMPFrameInfo plus its private tail; both outlive
+            // the call, which copies synchronously.
+            sys::IMP_FrameSource_SnapFrame(
+                self.inner.chn,
+                sys::PIX_FMT_NV12,
+                width as i32,
+                height as i32,
+                out.as_mut_ptr().cast(),
+                info.as_mut_ptr().cast(),
+            )
+        })
+    }
 }
 
 impl crate::bind::sealed::Sealed for FrameSource {}

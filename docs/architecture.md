@@ -98,8 +98,9 @@ Config: `/etc/whitebox/env` (`WB_SERVER`, optional `WB_FPS`, `WB_BITRATE`, `WB_A
 `WB_NIGHT=auto|day|night`, `WB_NAME` (camera name shown in the app), `WB_MAX_VIEWERS` (default 2; a viewer in playback counts and gets no
 live stream; at the cap new viewers are refused with `busy`), `WB_OPUS_COMPLEXITY`, `WB_STUN`) and the token in
 `/etc/whitebox/token`; the camera's keys are in `/etc/whitebox/identity.json` (made on first
-start). `cargo xtask daemon` deploys and restarts it safely; `cargo xtask pair [--reset]`
-shows the setup QR code for the first iPhone.
+start). `cargo xtask daemon` deploys and restarts it safely (and points the button's
+5-second hold at setup mode). Setup: the camera reads a QR code from the
+iPhone app through its lens (setup.rs, docs/security.md).
 
 Vendored patches (in `vendor/`, see each README): `getrandom` 0.2 uClibc fallback,
 `str0m-rust-crypto` without aws-lc.
@@ -114,4 +115,5 @@ relays. See [web/README.md](../web/README.md).
 `ios/` is the iPhone app (Swift 6, SwiftUI, WebRTC): pairing by QR code, live
 view, talk-back, PTZ, night mode, recordings timeline and playback, photos,
 and device management (owners invite new iPhones and approve them with Face
-ID). Its keys live in the Secure Enclave. See [ios/README.md](../ios/README.md).
+ID). Its keys live in the Secure Enclave. A camera is set up by holding the
+app's setup code up to its lens. See [ios/README.md](../ios/README.md).

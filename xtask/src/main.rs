@@ -81,14 +81,13 @@ fn main() {
                 .expect("write index.ts");
             println!("[xtask] wrote {} protocol types to proto/ts", names.len());
         }
-        "pair" => pair(&default_host, rest.iter().any(|a| a == "--reset")),
         "stop-stock" => stop_stock(rest.first().map_or(default_host.as_str(), String::as_str)),
         _ => usage(),
     }
 }
 
 fn usage() -> ! {
-    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|pair [--reset]|stop-stock|proto] ...  (see xtask/src/main.rs)");
+    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|stop-stock|proto] ...  (see xtask/src/main.rs)");
     exit(2)
 }
 
@@ -232,6 +231,9 @@ fn deploy(bin: &str, host: &str) {
     println!("[xtask] deployed /tmp/{bin} to {host}");
 }
 
+/// Install whiteboxd as the boot service. Also points the button's 5-second
+/// hold (thingino: "reset Wi-Fi and reboot") at whitebox setup mode; the
+/// 20-second hold still factory-resets the camera.
 fn install(host: &str) {
     build(&["whiteboxd".to_string()]);
     let root = workspace_root();
@@ -250,6 +252,8 @@ fn install(host: &str) {
         "set -e; [ -s /etc/whitebox/env ] || { echo 'no /etc/whitebox/env: create it first (see docs/architecture.md)'; exit 1; }; \
          for s in /etc/init.d/S31raptor /etc/init.d/S32raptor-motion; do \
            [ -x \"$s\" ] && { $s stop >/dev/null 2>&1 || true; chmod -x \"$s\"; echo \"disabled $s\"; }; done; \
+         sed -i 's#^KEY_ENTER TIMED 5 .*#KEY_ENTER TIMED 5 mkdir -p /run/whitebox; touch /run/whitebox/setup#' /etc/thingino-button.conf; \
+         grep -q 'whitebox/setup' /etc/thingino-button.conf && /etc/init.d/S15thingino-button restart >/dev/null 2>&1; \
          /etc/init.d/S95whitebox restart; rm -f /tmp/whiteboxd /tmp/whiteboxd.log; \
          for i in $(seq 1 40); do logread | grep -q 'whiteboxd.*welcome from' && break; sleep 0.5; done; \
          /etc/init.d/S95whitebox status; logread | grep whitebox | grep -v 'FPGA\\|Board\\|-----' | tail -12",
@@ -275,33 +279,6 @@ fn upload(local: &str, remote: &str, host: &str) {
         exit(1);
     }
     println!("[xtask] installed {remote}");
-}
-
-/// Open pairing on the camera and show the setup QR code for the first iPhone
-/// (docs/security.md). The code is valid for 10 minutes and one use.
-fn pair(host: &str, reset: bool) {
-    let cmd = format!("set -a; . /etc/whitebox/env; set +a; whiteboxd pair{}", if reset { " --reset" } else { "" });
-    let out = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", &format!("root@{host}"), &cmd])
-        .output()
-        .unwrap_or_else(|e| {
-            eprintln!("[xtask] ssh: {e}");
-            exit(1)
-        });
-    if !out.status.success() {
-        eprint!("{}", String::from_utf8_lossy(&out.stderr));
-        exit(1);
-    }
-    let link = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let png = workspace_root().join("target/pair.png");
-    let qr = Command::new("qrencode").args(["-t", "ANSIUTF8", "-m", "2", &link]).status();
-    if qr.map(|s| s.success()).unwrap_or(false) {
-        let _ = Command::new("qrencode").args(["-o", png.to_str().unwrap(), "-s", "8", &link]).status();
-        println!("\nScan with the Whitebox app (Pair a camera). Also saved as {}", png.display());
-    } else {
-        println!("(install qrencode to see a QR code here)");
-    }
-    println!("Valid for 10 minutes, one use{}.\nLink (paste it in the app on a simulator):\n{link}", if reset { "; pairing replaces every paired device" } else { "" });
 }
 
 fn stop_stock(host: &str) {

@@ -33,13 +33,15 @@ cd ios && xcodebuild -project Whitebox.xcodeproj -scheme Whitebox \
 Signing for a device needs the login keychain unlocked, so device builds over
 SSH fail with `errSecInternalComponent`; build those from Xcode.
 
-## Pairing
+## Setting up and adding iPhones
 
-1. `cargo xtask pair` prints a QR code (valid 10 minutes, one use). Scan it in the
-   app; in the simulator, paste the link it prints. That phone becomes the owner.
-2. More phones: on an owner phone, **Devices → Add iPhone** shows an invite code.
-   The new phone scans it, both phones show the same 8-digit code, and the owner
-   approves with Face ID.
+1. **Set Up a Camera**: enter the Wi-Fi details and the app shows a code. A new
+   camera is already looking for one; an owned camera needs its button held
+   for 5 seconds (it beeps). Hold the screen 20–30 cm from the lens; the camera
+   chimes, joins Wi-Fi and this iPhone becomes its owner.
+2. More iPhones: on an owner phone, **Devices → Add iPhone** shows an invite.
+   The new phone scans it (or pastes the shared link), both phones show the
+   same 8-digit code, and the owner approves with Face ID.
 
 ## Design notes
 
