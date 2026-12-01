@@ -150,6 +150,7 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
 
     let session = format!("s-bench-{}-{}", std::process::id(), now.elapsed().as_nanos() ^ (r.name.len() as u128 * 7919));
     let offer_at = Instant::now();
+    let trace = std::env::var_os("WB_LOADGEN_TRACE").is_some();
     hub.tx
         .send(HubFrame::new(HubMsg::Offer { session: session.clone(), sdp: offer.to_sdp_string() }).to(camera))
         .map_err(|_| "hub closed")?;
@@ -184,6 +185,10 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
             match f.msg {
                 HubMsg::Answer { session: s, sdp } if s == session => {
                     r.answer_ms = Some(ms(offer_at.elapsed()));
+                    if trace {
+                        let cands: Vec<&str> = sdp.lines().filter(|l| l.starts_with("a=candidate")).collect();
+                        eprintln!("    [{}] +{:>5.0} ms answer, candidates {cands:?}", r.name, r.answer_ms.unwrap_or(0.0));
+                    }
                     let answer = SdpAnswer::from_sdp_string(&sdp).map_err(|e| format!("bad answer: {e}"))?;
                     if let Some(p) = pending.take() {
                         rtc.sdp_api().accept_answer(p, answer).map_err(|e| format!("accept answer: {e}"))?;
@@ -231,6 +236,9 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
                 }
                 Ok(Output::Event(e)) => {
                     let now = Instant::now();
+                    if trace && !matches!(e, Event::MediaData(_) | Event::MediaIngressStats(_) | Event::PeerStats(_) | Event::MediaEgressStats(_) | Event::ChannelData(_)) {
+                        eprintln!("    [{}] +{:>5.0} ms {e:?}", r.name, ms(now.duration_since(offer_at)));
+                    }
                     match e {
                         Event::Connected => {
                             connected_at = Some(now);

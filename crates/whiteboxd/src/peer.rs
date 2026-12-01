@@ -12,6 +12,7 @@ use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
 use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::Protocol;
+use str0m::crypto::dtls::DtlsCert;
 use str0m::{Candidate, Event, IceConnectionState, Output, Rtc};
 use wb_media::{FrameKind, MediaFrame, Player};
 
@@ -55,9 +56,11 @@ pub enum PeerEvent {
 }
 
 impl Peer {
-    pub fn answer(session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>) -> Result<(Peer, String), String> {
+    /// `cert` is generated once per process: creating one per viewer (ECDSA in
+    /// software on this core) was part of a 0.4-2 s connection setup.
+    pub fn answer(session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>, cert: &DtlsCert) -> Result<(Peer, String), String> {
         let now = Instant::now();
-        let mut rtc = Rtc::builder().set_rtp_mode(false).build(now);
+        let mut rtc = Rtc::builder().set_rtp_mode(false).set_dtls_cert(cert.clone()).build(now);
         rtc.add_local_candidate(Candidate::host(host, Protocol::Udp).map_err(|e| format!("host candidate: {e}"))?);
         if let Some(public) = srflx {
             if let Ok(c) = Candidate::server_reflexive(public, host, Protocol::Udp) {

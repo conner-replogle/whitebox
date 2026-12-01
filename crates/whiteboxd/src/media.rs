@@ -106,6 +106,14 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
         cam.speaker().is_some()
     );
 
+    // One DTLS certificate for every viewer of this process (see Peer::answer).
+    let t = Instant::now();
+    let dtls_cert = str0m::crypto::from_feature_flags()
+        .dtls_provider
+        .generate_certificate()
+        .ok_or(wb_core::Error::Invalid("DTLS certificate generation failed"))?;
+    log::info!("media: DTLS certificate generated in {:?}", t.elapsed());
+
     let mut stun = Stun::new();
     let mut stun_addr: Option<SocketAddr> = None;
     let mut next_stun = Instant::now();
@@ -237,9 +245,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                         let oldest = peers.remove(0);
                         log::info!("media: viewer cap reached, dropping {}", oldest.session);
                     }
-                    match Peer::answer(session.clone(), &sdp, host, stun.mapped) {
+                    let t = Instant::now();
+                    match Peer::answer(session.clone(), &sdp, host, stun.mapped, &dtls_cert) {
                         Ok((peer, answer)) => {
-                            log::info!("media: answering viewer {session}");
+                            log::info!("media: answering viewer {session} (answer built in {:?})", t.elapsed());
                             peers.push(peer);
                             let _ = sig.tx.send(FromMedia::Answer { to: from, session, sdp: answer });
                         }
