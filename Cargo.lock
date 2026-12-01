@@ -1443,6 +1443,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wb-loadgen"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "serde",
+ "serde_json",
+ "str0m",
+ "tungstenite",
+ "wb-proto",
+ "webpki-roots",
+]
+
+[[package]]
 name = "wb-media"
 version = "0.1.0"
 dependencies = [
@@ -1478,6 +1491,8 @@ dependencies = [
  "t31-hal",
  "wb-core",
  "wb-device-t31",
+ "wb-media",
+ "wb-os",
 ]
 
 [[package]]

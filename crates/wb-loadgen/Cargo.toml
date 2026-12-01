@@ -1,0 +1,17 @@
+[package]
+name = "wb-loadgen"
+version = "0.1.0"
+edition.workspace = true
+description = "Host-side load generator and benchmark for whiteboxd: headless WebRTC viewers through the real hub, with camera-side stats over ssh."
+
+[dependencies]
+wb-proto = { path = "../wb-proto" }
+str0m = { version = "0.25", default-features = false, features = ["rust-crypto"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

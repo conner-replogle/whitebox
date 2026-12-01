@@ -1,0 +1,287 @@
+//! wb-loadgen: stress test and benchmark whiteboxd end to end.
+//!
+//! Headless WebRTC viewers (str0m) sign in through the real hub exactly like
+//! the web app, while the camera's own stats are read over ssh. Each scenario
+//! runs in phases; every phase prints a summary and the whole run is saved as
+//! JSON in target/bench/.
+//!
+//!   WB_VIEWER_PASSWORD=… cargo run -p wb-loadgen --release -- [options] <scenario> [arg]
+//!
+//! Scenarios:
+//!   ramp [secs]       1, 2, 3 live viewers, then a 4th (the camera drops the oldest)
+//!   control [secs]    one viewer sending get_state every 25 ms: data-channel round trip
+//!   playback [secs]   one live + one playback viewer at 1×, 4×, 8× with seeks every 6 s
+//!   churn [cycles]    2 parallel viewers connecting, waiting for a frame, leaving
+//!   soak [minutes]    2 live + 1 seeking playback + churn, in 5-minute phases
+//!   all               ramp, control, playback, churn (default lengths)
+//! Options: --server URL (https://dash.whitebox.sh)  --camera ID (pan)  --ssh USER@HOST (root@192.168.0.162)
+mod camera;
+mod hub;
+mod viewer;
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use camera::{CamPhase, Camera};
+use hub::Server;
+use viewer::{Mode, Plan, Report};
+
+struct Ctx {
+    server: Server,
+    cookie: String,
+    camera_id: String,
+    cam: Camera,
+}
+
+#[derive(Serialize)]
+struct Phase {
+    name: String,
+    viewers: Vec<Report>,
+    camera: CamPhase,
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut opt = |name: &str, default: &str| -> String {
+        match args.iter().position(|a| a == name) {
+            Some(i) if i + 1 < args.len() => {
+                let v = args.remove(i + 1);
+                args.remove(i);
+                v
+            }
+            _ => default.to_string(),
+        }
+    };
+    let server_url = opt("--server", "https://dash.whitebox.sh");
+    let camera_id = opt("--camera", "pan");
+    let ssh = opt("--ssh", "root@192.168.0.162");
+    let scenario = args.first().cloned().unwrap_or_else(|| usage());
+    let arg: Option<u64> = args.get(1).and_then(|a| a.parse().ok());
+
+    let password = std::env::var("WB_VIEWER_PASSWORD").unwrap_or_else(|_| {
+        eprintln!("set WB_VIEWER_PASSWORD (the dashboard password; read from the environment only, never stored)");
+        std::process::exit(2)
+    });
+    let server = Server::new(&server_url).unwrap_or_else(|e| fail(&e));
+    let cookie = server.login(&password).unwrap_or_else(|e| fail(&e));
+    drop(password);
+    let ctx = Ctx { server, cookie, camera_id, cam: Camera { ssh } };
+    println!("signed in to {server_url}; camera '{}' via {}", ctx.camera_id, ctx.cam.ssh);
+
+    let mut phases = Vec::new();
+    match scenario.as_str() {
+        "ramp" => ramp(&ctx, arg.unwrap_or(45), &mut phases),
+        "control" => control(&ctx, arg.unwrap_or(20), &mut phases),
+        "playback" => playback(&ctx, arg.unwrap_or(30), &mut phases),
+        "churn" => churn(&ctx, arg.unwrap_or(20), &mut phases),
+        "soak" => soak(&ctx, arg.unwrap_or(30), &mut phases),
+        "all" => {
+            ramp(&ctx, 45, &mut phases);
+            control(&ctx, 20, &mut phases);
+            playback(&ctx, 30, &mut phases);
+            churn(&ctx, 20, &mut phases);
+        }
+        _ => usage(),
+    }
+    save(&scenario, &phases);
+}
+
+fn usage() -> ! {
+    eprintln!("usage: wb-loadgen [--server URL] [--camera ID] [--ssh USER@HOST] <ramp|control|playback|churn|soak|all> [arg]");
+    std::process::exit(2)
+}
+
+fn fail(e: &str) -> ! {
+    eprintln!("wb-loadgen: {e}");
+    std::process::exit(1)
+}
+
+fn live(secs: u64) -> Plan {
+    Plan {
+        mode: Mode::Live,
+        duration: Duration::from_secs(secs),
+        ping_every: Some(Duration::from_secs(1)),
+        leave_after_first_frame: false,
+        connect_timeout: Duration::from_secs(15),
+    }
+}
+
+/// Run viewers in parallel (started `stagger` apart), wrapped in a camera phase.
+fn phase(ctx: &Ctx, name: &str, plans: Vec<(String, Plan, Duration)>) -> Phase {
+    println!("\n── {name} ──");
+    let mark = ctx.cam.mark(name);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reports = thread::scope(|s| {
+        let handles: Vec<_> = plans
+            .into_iter()
+            .map(|(vname, plan, delay)| {
+                let stop = stop.clone();
+                s.spawn(move || {
+                    thread::sleep(delay);
+                    viewer::run(&ctx.server, &ctx.cookie, &ctx.camera_id, &vname, &plan, &stop)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("viewer thread")).collect::<Vec<_>>()
+    });
+    // Let the camera log one more stats line covering the end of the phase.
+    thread::sleep(Duration::from_secs(11));
+    let cam = ctx.cam.collect(name, mark);
+    print_phase(&reports, &cam);
+    Phase { name: name.into(), viewers: reports, camera: cam }
+}
+
+fn ramp(ctx: &Ctx, secs: u64, out: &mut Vec<Phase>) {
+    for n in 1..=3 {
+        let plans = (1..=n).map(|i| (format!("live{i}"), live(secs), Duration::from_millis(300 * i as u64))).collect();
+        out.push(phase(ctx, &format!("ramp-{n}-viewers"), plans));
+    }
+    // Over the cap: a 4th arrives while 3 are live; the oldest should be dropped, nothing else.
+    let mut plans: Vec<_> = (1..=3).map(|i| (format!("live{i}"), live(secs), Duration::from_millis(300 * i as u64))).collect();
+    plans.push(("late4".into(), live(secs / 2), Duration::from_secs(secs / 3)));
+    out.push(phase(ctx, "ramp-4-over-cap", plans));
+}
+
+fn control(ctx: &Ctx, secs: u64, out: &mut Vec<Phase>) {
+    let plan = Plan { ping_every: Some(Duration::from_millis(25)), ..live(secs) };
+    out.push(phase(ctx, "control-rtt", vec![("ctl".into(), plan, Duration::ZERO)]));
+}
+
+fn playback(ctx: &Ctx, secs: u64, out: &mut Vec<Phase>) {
+    for speed in [1.0f32, 4.0, 8.0] {
+        let pb = Plan { mode: Mode::Playback { speed, seek_every: Some(Duration::from_secs(6)) }, ..live(secs) };
+        out.push(phase(
+            ctx,
+            &format!("playback-{speed}x"),
+            vec![("live".into(), live(secs), Duration::ZERO), ("play".into(), pb, Duration::from_millis(300))],
+        ));
+    }
+}
+
+fn churn_plan() -> Plan {
+    Plan { leave_after_first_frame: true, ping_every: None, ..live(0) }
+}
+
+fn churn(ctx: &Ctx, cycles: u64, out: &mut Vec<Phase>) {
+    println!("\n── churn ({cycles} cycles × 2 parallel) ──");
+    let name = "churn";
+    let mark = ctx.cam.mark(name);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reports: Vec<Report> = thread::scope(|s| {
+        let hs: Vec<_> = (0..2)
+            .map(|w| {
+                let stop = stop.clone();
+                s.spawn(move || {
+                    (0..cycles)
+                        .map(|c| {
+                            let r = viewer::run(&ctx.server, &ctx.cookie, &ctx.camera_id, &format!("churn{w}.{c}"), &churn_plan(), &stop);
+                            thread::sleep(Duration::from_millis(200));
+                            r
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().expect("churn thread")).collect()
+    });
+    thread::sleep(Duration::from_secs(11));
+    let cam = ctx.cam.collect(name, mark);
+    let ok = reports.iter().filter(|r| r.error.is_none() && r.first_frame_ms.is_some()).count();
+    let mut ttff: Vec<f64> = reports.iter().filter_map(|r| r.first_frame_ms).collect();
+    println!("sessions {} ok {} failed {} | time to first frame ms {}", reports.len(), ok, reports.len() - ok, pct(&mut ttff));
+    for r in reports.iter().filter(|r| r.error.is_some()).take(5) {
+        println!("  {}: {}", r.name, r.error.as_deref().unwrap_or_default());
+    }
+    println!("{}", cam.summary());
+    for p in &cam.problems {
+        println!("  ! {p}");
+    }
+    out.push(Phase { name: name.into(), viewers: reports, camera: cam });
+}
+
+fn soak(ctx: &Ctx, minutes: u64, out: &mut Vec<Phase>) {
+    let started = Instant::now();
+    let mut n = 0;
+    while started.elapsed() < Duration::from_secs(minutes * 60) {
+        n += 1;
+        let secs = 300;
+        let pb = Plan { mode: Mode::Playback { speed: 1.0, seek_every: Some(Duration::from_secs(20)) }, ..live(secs) };
+        // Two steady viewers + one seeking playback; a churner drives the third slot.
+        let mut plans = vec![
+            ("live1".to_string(), live(secs), Duration::ZERO),
+            ("live2".to_string(), live(secs), Duration::from_millis(300)),
+            ("play".to_string(), pb, Duration::from_millis(600)),
+        ];
+        for c in 0..10 {
+            plans.push((format!("churn{c}"), churn_plan(), Duration::from_secs(20 + c * 25)));
+        }
+        out.push(phase(ctx, &format!("soak-{n}"), plans));
+    }
+    let rss: Vec<String> = out.iter().filter_map(|p| p.camera.rss_kb_after).map(|v| v.to_string()).collect();
+    println!("\nsoak: rss after each phase (kB): {}", rss.join(" → "));
+}
+
+/// "p50/p95/max" of a sample.
+fn pct(v: &mut [f64]) -> String {
+    if v.is_empty() {
+        return "-".into();
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    format!("{:.0}/{:.0}/{:.0}", at(0.5), at(0.95), v[v.len() - 1])
+}
+
+fn print_phase(reports: &[Report], cam: &CamPhase) {
+    for r in reports {
+        if let Some(e) = &r.error {
+            println!("  {:<7} ERROR {e}", r.name);
+            continue;
+        }
+        let mut rtt = r.rtt_ms.clone();
+        let mut seek = r.seek_ms.clone();
+        let speed = if r.playback_speed.is_empty() {
+            String::new()
+        } else {
+            format!(" | speed {}", r.playback_speed.iter().map(|s| format!("{s:.2}")).collect::<Vec<_>>().join(","))
+        };
+        println!(
+            "  {:<7} answer {:.0} ms, connect {:.0} ms, first frame {:.0} ms | live {:.1} fps {:.0} kbps gap≤{:.0} ms, audio {:.0}/s | rec {:.1} fps {:.0} kbps{speed}{} | rtt p50/p95/max {} | loss {:.1}% nack {} pli {}{}{}",
+            r.name,
+            r.answer_ms.unwrap_or(f64::NAN),
+            r.connect_ms.unwrap_or(f64::NAN),
+            r.first_frame_ms.unwrap_or(f64::NAN),
+            r.live_video.fps,
+            r.live_video.kbps,
+            r.live_video.max_gap_ms,
+            r.live_audio.fps,
+            r.rec_video.fps,
+            r.rec_video.kbps,
+            if seek.is_empty() { String::new() } else { format!(" | seek p50/p95/max {} ms", pct(&mut seek)) },
+            pct(&mut rtt),
+            r.max_loss * 100.0,
+            r.nacks,
+            r.plis,
+            if r.dropped_by_camera { " | DROPPED by camera" } else { "" },
+            if r.control_errors.is_empty() { String::new() } else { format!(" | control errors: {}", r.control_errors.join("; ")) },
+        );
+    }
+    println!("  {}", cam.summary());
+    for p in &cam.problems {
+        println!("  ! {p}");
+    }
+}
+
+fn save(scenario: &str, phases: &[Phase]) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/bench");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let path = dir.join(format!("loadgen-{scenario}-{ts}.json"));
+    match serde_json::to_vec_pretty(phases).map(|b| std::fs::write(&path, b)) {
+        Ok(Ok(())) => println!("\nsaved {}", path.display()),
+        _ => eprintln!("could not save {}", path.display()),
+    }
+}
