@@ -59,7 +59,8 @@ struct CameraScreen: View {
             }
         }
         .onAppear { session.setWantsStream(true) }
-        .onDisappear { session.setWantsStream(false) }
+        // Presenting full screen can report a disappear; the stream must survive it.
+        .onDisappear { if !fullscreen { session.setWantsStream(false) } }
         .onChange(of: tab) { _, t in
             if t == .live, session.mode == .playback { session.goLive() }
             if t == .recordings { Task { await session.refreshRecordings() } }
@@ -98,15 +99,17 @@ struct VideoStage: View {
     @Binding var fullscreen: Bool
     var flash = false
     var showsFullscreenButton = true
+    /// The inline stage owns the photo grabber; a second stage must not detach it.
+    var grabs = true
     @State private var fill = false
     @State private var drag: CGSize = .zero
 
     var body: some View {
         ZStack {
             Color.black
-            VideoView(track: session.liveTrack, fill: fill, grabber: session.mode == .live ? session.grabber : nil)
+            VideoView(track: session.liveTrack, fill: fill, grabber: grabs && session.mode == .live ? session.grabber : nil)
                 .opacity(session.mode == .live ? 1 : 0)
-            VideoView(track: session.recordedTrack, fill: fill, grabber: session.mode == .playback ? session.grabber : nil)
+            VideoView(track: session.recordedTrack, fill: fill, grabber: grabs && session.mode == .playback ? session.grabber : nil)
                 .opacity(session.mode == .playback ? 1 : 0)
             if session.status != .live {
                 StatusOverlay(session: session)
@@ -422,7 +425,7 @@ struct FullscreenVideo: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            VideoStage(session: session, fullscreen: $dummy, showsFullscreenButton: false)
+            VideoStage(session: session, fullscreen: $dummy, showsFullscreenButton: false, grabs: false)
                 .ignoresSafeArea()
             HStack {
                 OverlayButton(systemImage: "xmark", label: "Close") { dismiss() }

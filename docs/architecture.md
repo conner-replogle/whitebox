@@ -1,13 +1,15 @@
 # Architecture
 
 whitebox-wyze is our own end-to-end stack for a Wyze Cam Pan v3: a Rust camera
-daemon on thingino's kernel, a Cloudflare Workers backend, and a PWA.
+daemon on thingino's kernel, a Cloudflare Workers relay, and a native iPhone app.
+Only paired iPhones can view or control a camera, end to end encrypted
+(docs/security.md).
 
 ## Layers (camera)
 
 ```
 L5  apps        whiteboxd (daemon)          wb-tools (bring-up/diagnostics)
-L4  services    wb-media (recording/playback, later)
+L4  services    wb-media (recording/playback)   wb-trust (paired devices, sealed boxes)
 L3  device      wb-device-t31  ── the Pan v3 as a wb-core device
 L2  contract    wb-core        ── traits + types + pure policy, no unsafe
 L1  drivers     imp (safe libimp)   t31-hal (kernel)   opus (libopus)   wb-os (poll/signals/lock/entropy)
@@ -73,25 +75,31 @@ Target spec: `targets/mipsel-thingino-linux-uclibc.json` (hard-float, matches th
 
 ```
 signaling thread ── TLS WebSocket (rustls+ring, webpki roots) ── cloud hub DO
+        │  opens/seals boxes, runs pairing/join policy (wb-trust, shared with the media loop)
         │ channel + wake pipe
 media thread: poll(udp, encoder eventfd, wake pipe; ≤10 ms while audio is live)
    ├─ str0m Rtc per viewer (≤3), one UDP socket, demux via Rtc::accepts
    ├─ video: encoder frame (zero-copy slice) → each viewer's live video mid
    ├─ audio: mic (non-blocking) → Opus (complexity 3) → live audio mid
-   ├─ "control" data channel: ptz {pan,tilt} | ptz_stop | night {mode} | state
+   ├─ "control" data channel: ptz | night | state | recordings/playback | devices (owner: invite/approve/revoke)
    ├─ STUN (own client on the media socket) → server-reflexive candidate
    └─ AutoDayNight policy every 1 s (IR-cut + illuminator + ISP mode)
 ```
 
-Signaling (non-trickle, via hub envelope `{to, from, data_type, data}`): browser → `Offer
-{session, sdp}`; camera → `Answer {session, sdp}` or `Error {session, message}`; browser →
-`Hangup {session}`. The browser offers 4 recvonly m-lines (live video, live audio, recorded video,
-recorded audio) per whitebox-rebirth; the recorded pair is reserved for playback.
+Signaling (non-trickle, protocol v2): every message between a device and the camera is a
+sealed box (HPKE to the recipient, ECDSA-signed by the sender; docs/security.md), so the
+DTLS fingerprints in the SDP are authenticated end to end. Device → `offer {session, sdp}`;
+camera → `answer {session, sdp}` or `error`; device → `hangup {session}`. Offers come only
+from devices in the camera's registry (`/etc/whitebox/devices.json`). The device offers 4
+m-lines (live video, live audio sendrecv for talk-back, recorded video, recorded audio) per
+whitebox-rebirth; the recorded pair carries playback.
 
 Config: `/etc/whitebox/env` (`WB_SERVER`, optional `WB_FPS`, `WB_BITRATE`, `WB_AUDIO=0`,
-`WB_NIGHT=auto|day|night`, `WB_MAX_VIEWERS` (default 2; a viewer in playback counts and gets no
+`WB_NIGHT=auto|day|night`, `WB_NAME` (camera name shown in the app), `WB_MAX_VIEWERS` (default 2; a viewer in playback counts and gets no
 live stream; at the cap new viewers are refused with `busy`), `WB_OPUS_COMPLEXITY`, `WB_STUN`) and the token in
-`/etc/whitebox/token`. `cargo xtask daemon` deploys and restarts it safely.
+`/etc/whitebox/token`; the camera's keys are in `/etc/whitebox/identity.json` (made on first
+start). `cargo xtask daemon` deploys and restarts it safely; `cargo xtask pair [--reset]`
+shows the setup QR code for the first iPhone.
 
 Vendored patches (in `vendor/`, see each README): `getrandom` 0.2 uClibc fallback,
 `str0m-rust-crypto` without aws-lc.
@@ -99,7 +107,11 @@ Vendored patches (in `vendor/`, see each README): `getrandom` 0.2 uClibc fallbac
 ## Cloud and app
 
 `web/` is a single Cloudflare Worker: a Hono API with a Durable Object hub that
-relays signaling between the camera and browsers, plus the React PWA viewer (live
-view, talk-back, PTZ, day/night, recordings timeline and playback over the recorded
-track pair) served as its static assets. Vite builds both; `npm run deploy` ships
-them as one deployment. See [web/README.md](../web/README.md).
+relays sealed boxes between paired devices and the camera, and hands out TURN
+credentials to paired devices. It is untrusted: it cannot read or forge what it
+relays. See [web/README.md](../web/README.md).
+
+`ios/` is the iPhone app (Swift 6, SwiftUI, WebRTC): pairing by QR code, live
+view, talk-back, PTZ, night mode, recordings timeline and playback, photos,
+and device management (owners invite new iPhones and approve them with Face
+ID). Its keys live in the Secure Enclave. See [ios/README.md](../ios/README.md).
