@@ -172,11 +172,15 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                     PeerEvent::KeyframeRequest => want_idr = true,
                     PeerEvent::Control(data) => {
                         let ctx = Ctx { rec_dir: opts.rec_dir.as_deref(), viewers: ViewerCounts::of(&peers), recording: rec.is_some() };
+                        let was_playing = peers[i].playback.is_some();
                         let replies = control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &ctx, &data, now);
                         for r in replies {
                             peers[i].send_control(&r);
                         }
-                        want_idr |= peers[i].playback.is_none();
+                        // A viewer back from playback needs a keyframe to resume live. Only
+                        // then: forcing one on every control message (state polls, PTZ
+                        // clicks) multiplied the bitrate and caused loss under load.
+                        want_idr |= was_playing && peers[i].playback.is_none();
                     }
                     PeerEvent::TalkAudio(packet) => {
                         if let (Some(dec), Some(spk)) = (talk.as_mut(), cam.speaker()) {
