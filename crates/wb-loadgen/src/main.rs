@@ -69,7 +69,7 @@ fn main() {
     let server = Server::new(&server_url).unwrap_or_else(|e| fail(&e));
     let cookie = server.login(&password).unwrap_or_else(|e| fail(&e));
     drop(password);
-    let ctx = Ctx { server, cookie, camera_id, cam: Camera { ssh } };
+    let ctx = Ctx { server, cookie, camera_id, cam: Camera { ssh, run: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) } };
     println!("signed in to {server_url}; camera '{}' via {}", ctx.camera_id, ctx.cam.ssh);
 
     let mut phases = Vec::new();

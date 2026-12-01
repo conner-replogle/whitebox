@@ -6,6 +6,8 @@ use serde::Serialize;
 
 pub struct Camera {
     pub ssh: String,
+    /// Makes this run's syslog markers unique (labels repeat across runs).
+    pub run: u64,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -87,14 +89,14 @@ impl Camera {
     }
 
     pub fn mark(&self, label: &str) -> CamPhase {
-        let _ = self.sh(&format!("logger -t wb-bench 'begin {label}'"));
+        let _ = self.sh(&format!("logger -t wb-bench 'begin {label}#{}'", self.run));
         let (pid, rss) = self.pid_rss();
         CamPhase { pid_before: pid, rss_kb_before: rss, ..Default::default() }
     }
 
     /// Close a phase: everything logged since `mark(label)`.
     pub fn collect(&self, label: &str, mut phase: CamPhase) -> CamPhase {
-        let script = format!("logread | sed -n '/wb-bench: begin {label}$/,$p'");
+        let script = format!("logread | sed -n '/wb-bench: begin {label}#{}$/,$p'", self.run);
         let log = self.sh(&script).unwrap_or_default();
         for line in log.lines() {
             if let Some(i) = line.find("stats: ") {
