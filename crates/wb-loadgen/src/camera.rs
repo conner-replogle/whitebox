@@ -18,6 +18,8 @@ pub struct CamStat {
     pub viewers: u32,
     pub playing: u32,
     pub tx_kbps: f64,
+    /// UDP packets the camera failed to send (full socket buffer).
+    pub tx_lost: u64,
     pub rec_dropped: u64,
     pub rec_errors: u64,
 }
@@ -53,12 +55,13 @@ impl CamPhase {
         };
         let dropped = self.stats.last().map(|s| s.rec_dropped).unwrap_or(0) - self.stats.first().map(|s| s.rec_dropped).unwrap_or(0);
         format!(
-            "camera (min/avg/max over {} samples): {} % | {} fps | {} ms slowest pass | {} kbps tx | rec dropped +{} | rss {} → {} kB{}",
+            "camera (min/avg/max over {} samples): {} % | {} fps | {} ms slowest pass | {} kbps tx | {} packets lost at send | rec dropped +{} | rss {} → {} kB{}",
             self.stats.len(),
             fmt("cpu", self.agg(|s| s.cpu)),
             fmt("", self.agg(|s| s.fps)).trim_start(),
             fmt("", self.agg(|s| s.slowest_pass_ms)).trim_start(),
             fmt("", self.agg(|s| s.tx_kbps)).trim_start(),
+            self.stats.iter().map(|s| s.tx_lost).sum::<u64>(),
             dropped,
             self.rss_kb_before.map_or("?".into(), |v| v.to_string()),
             self.rss_kb_after.map_or("?".into(), |v| v.to_string()),
@@ -128,6 +131,7 @@ fn parse_stats(s: &str) -> CamStat {
         viewers: num_after("viewers ") as u32,
         playing: num_after("(") as u32,
         tx_kbps: num_after("tx "),
+        tx_lost: num_after("kbps (") as u64,
         rec_dropped: num_after("dropped ") as u64,
         rec_errors: num_after("errors ") as u64,
     }
@@ -137,7 +141,7 @@ fn parse_stats(s: &str) -> CamStat {
 mod tests {
     #[test]
     fn parses_a_stats_line() {
-        let s = super::parse_stats("cpu 37% | 30.1 fps | slowest pass 67 ms | viewers 2 (1 playing) | tx 2767 kbps rx 15 kbps | rec segs 56 1350 MB dropped 3 errors 1 deleted 0");
-        assert_eq!((s.cpu, s.fps, s.slowest_pass_ms, s.viewers, s.playing, s.tx_kbps, s.rec_dropped, s.rec_errors), (37.0, 30.1, 67.0, 2, 1, 2767.0, 3, 1));
+        let s = super::parse_stats("cpu 37% | 30.1 fps | slowest pass 67 ms | viewers 2 (1 playing) | tx 2767 kbps (12 lost) rx 15 kbps | rec segs 56 1350 MB dropped 3 errors 1 deleted 0");
+        assert_eq!((s.cpu, s.fps, s.slowest_pass_ms, s.viewers, s.playing, s.tx_kbps, s.tx_lost, s.rec_dropped, s.rec_errors), (37.0, 30.1, 67.0, 2, 1, 2767.0, 12, 3, 1));
     }
 }

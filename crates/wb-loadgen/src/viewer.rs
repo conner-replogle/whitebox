@@ -89,7 +89,7 @@ pub struct Report {
     pub live_audio: Track,
     pub rec_video: Track,
     pub rec_audio: Track,
-    /// Recorded media time advanced / wall time, per playback interval (should equal the speed).
+    /// Recording position advanced / wall time per seek interval, from the camera's position reports (should equal the speed).
     pub playback_speed: Vec<f64>,
     /// `play` sent → first recorded frame after the ack (ms), per seek.
     pub seek_ms: Vec<f64>,
@@ -278,6 +278,13 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
                                 }
                             } else if let ControlMsg::Viewers { live, playback } = f.msg {
                                 r.viewer_pushes.push((live, playback));
+                            } else if let ControlMsg::Playback { position_ms, paused: false, .. } = f.msg {
+                                // Speed = recording position advanced / wall time, per seek interval.
+                                let pos = position_ms as f64 / 1000.0;
+                                window = Some(match window {
+                                    None => (now, pos, now, pos),
+                                    Some((w0, p0, _, _)) => (w0, p0, now, pos),
+                                });
                             }
                         }
                         Event::MediaData(m) => {
@@ -299,11 +306,6 @@ fn session(server: &Server, cookie: &str, camera: &str, plan: &Plan, stop: &Arc<
                                         r.seek_ms.push(ms(now.duration_since(t)));
                                     }
                                 }
-                                let media = m.time.as_seconds();
-                                window = Some(match window {
-                                    None => (now, media, now, media),
-                                    Some((w0, m0, _, _)) => (w0, m0, now, media),
-                                });
                             } else if m.mid == rec_a {
                                 r.rec_audio.note(now, bytes);
                             }
