@@ -1,5 +1,5 @@
 //! One viewer: a str0m `Rtc`, the m-lines negotiated for it, and (when the
-//! viewer is reviewing recordings) its own playback player.
+//! viewer is reviewing recordings) its own playback thread (see playback.rs).
 //!
 //! Following whitebox-rebirth, the browser offers live video+audio then a
 //! recorded video+audio pair. The first m-line of each kind is live, the
@@ -14,7 +14,9 @@ use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::Protocol;
 use str0m::crypto::dtls::DtlsCert;
 use str0m::{Candidate, Event, IceConnectionState, Output, Rtc};
-use wb_media::{FrameKind, MediaFrame, Player};
+use wb_media::{FrameKind, MediaFrame};
+
+use crate::playback::Feed;
 
 pub struct Peer {
     pub session: String,
@@ -26,23 +28,8 @@ pub struct Peer {
     pub control: Option<ChannelId>,
     pub connected: bool,
     pub created: Instant,
-    pub playback: Option<Playback>,
-}
-
-/// Per-viewer playback: the player plus monotonic RTP clocks for the
-/// recorded track pair (never reset within the session, as in rebirth).
-pub struct Playback {
-    pub player: Player,
-    video_ts: u64,
-    audio_ts: u64,
-    last_video_pts: Option<u64>,
-    pub last_report: Instant,
-}
-
-impl Playback {
-    pub fn new(player: Player, now: Instant) -> Self {
-        Self { player, video_ts: 0, audio_ts: 0, last_video_pts: None, last_report: now }
-    }
+    /// Set while this viewer reviews a recording (its playback thread).
+    pub playback: Option<Feed>,
 }
 
 /// Things the media loop must act on.
@@ -173,36 +160,18 @@ impl Peer {
         }
     }
 
-    /// Push every recorded frame that is due into the recorded track pair.
-    /// Returns false when playback has finished.
-    pub fn pump_playback(&mut self, now: Instant) -> bool {
-        let Some(mut pb) = self.playback.take() else { return true };
-        let mut emitted = 0;
-        while let Some(f) = pb.player.poll(now) {
-            self.write_recorded(&mut pb, now, &f);
-            emitted += 1;
-            if emitted >= 300 {
-                break;
-            }
-        }
-        let done = pb.player.is_done();
-        self.playback = Some(pb);
-        !done
-    }
-
-    fn write_recorded(&mut self, pb: &mut Playback, now: Instant, f: &MediaFrame) {
+    /// Send one recorded frame on the recorded track pair. RTP time is the
+    /// frame's due time on this viewer's clock: monotonic across seeks, pauses
+    /// and speed changes, and independent of when the loop got to it.
+    pub fn write_recorded(&mut self, now: Instant, f: &MediaFrame, due: Instant) {
+        let since = due.saturating_duration_since(self.created);
         match f.kind {
             FrameKind::Video => {
-                if let Some(last) = pb.last_video_pts {
-                    pb.video_ts += f.pts_us.saturating_sub(last) * 90 / 1000;
-                }
-                pb.last_video_pts = Some(f.pts_us);
-                let ts = MediaTime::new(pb.video_ts, Frequency::NINETY_KHZ);
+                let ts = MediaTime::new((since.as_micros() * 9 / 100) as u64, Frequency::NINETY_KHZ);
                 self.write(self.rec_video, now, ts, &f.data);
             }
             FrameKind::Audio => {
-                let ts = MediaTime::new(pb.audio_ts, Frequency::FORTY_EIGHT_KHZ);
-                pb.audio_ts += 960;
+                let ts = MediaTime::new((since.as_micros() * 48 / 1000) as u64, Frequency::FORTY_EIGHT_KHZ);
                 self.write(self.rec_audio, now, ts, &f.data);
             }
         }

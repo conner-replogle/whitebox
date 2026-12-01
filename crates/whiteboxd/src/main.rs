@@ -13,6 +13,7 @@ static ALLOC: wb_os::ProbeAlloc = wb_os::ProbeAlloc;
 
 mod media;
 mod peer;
+mod playback;
 mod signaling;
 mod stun;
 
@@ -146,6 +147,18 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
     // After vendor init: libimp/libalog may install their own handlers.
     let stop = wb_os::stop_flag();
     let recorder = s.rec.clone().map(Recorder::spawn).transpose()?;
+    // Index older segments (no .wbidx) so seeking into them is fast too. Off the
+    // media loop and the recorder thread; after startup has settled.
+    if let Some(dir) = s.rec.as_ref().map(|r| r.dir.clone()) {
+        let _ = std::thread::Builder::new().name("indexer".into()).spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            let t = std::time::Instant::now();
+            let n = wb_media::store::build_missing_indexes(&dir);
+            if n > 0 {
+                log::info!("indexer: indexed {n} older segments in {:.1} s", t.elapsed().as_secs_f64());
+            }
+        });
+    }
     let sig = signaling::spawn(&s.server, s.token.clone(), s.capabilities())?;
     media::run(cam, sig, recorder, s.options, stop)?;
     drop(lock);

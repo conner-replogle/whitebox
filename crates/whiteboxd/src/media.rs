@@ -20,11 +20,12 @@ use wb_core::{
     MotionSensor, MotionTransition, NightVision, PcmFrame, Ptz, Result, VideoSource,
 };
 use wb_device_t31::PanV3;
-use wb_media::{now_ms, MediaFrame, MotionBookmark, Player, Recorder};
+use wb_media::{now_ms, MediaFrame, MotionBookmark, Recorder};
 use wb_os::PollFd;
 use wb_proto::{CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, MotionSpan, NightMode, PtzState, RecordingSpan};
 
-use crate::peer::{Peer, PeerEvent, Playback};
+use crate::peer::{Peer, PeerEvent};
+use crate::playback::{Cmd, Feed, Item};
 use crate::signaling::{FromMedia, Signaling, ToMedia};
 use crate::stun::Stun;
 
@@ -96,6 +97,10 @@ const HEARTBEAT_FILE: &str = "/run/whitebox/heartbeat";
 pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options, stop: &AtomicBool) -> Result<()> {
     let udp = UdpSocket::bind("0.0.0.0:0")?;
     udp.set_nonblocking(true)?;
+    match wb_os::set_send_buffer(udp.as_raw_fd(), 1 << 20) {
+        Ok(n) => log::info!("media: udp send buffer {} KB", n / 1024),
+        Err(e) => log::warn!("media: udp send buffer: {e}"),
+    }
     let host = SocketAddr::new(local_ip(), udp.local_addr()?.port());
     log::info!(
         "media: udp {host}, ≤{} viewers, audio {}, recording {}, motion {}, talk-back {}",
@@ -175,13 +180,16 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                 match ev {
                     PeerEvent::Transmit { dest, data } => {
                         stats.tx_bytes += data.len() as u64;
-                        let _ = udp.send_to(&data, dest);
+                        if udp.send_to(&data, dest).is_err() {
+                            // Full send buffer (EAGAIN/ENOBUFS): the packet is lost. Counted, never silent.
+                            stats.tx_errors += 1;
+                        }
                     }
                     PeerEvent::KeyframeRequest => want_idr = true,
                     PeerEvent::Control(data) => {
                         let ctx = Ctx { rec_dir: opts.rec_dir.as_deref(), viewers: ViewerCounts::of(&peers), recording: rec.is_some() };
                         let was_playing = peers[i].playback.is_some();
-                        let replies = control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &ctx, &data, now);
+                        let replies = control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &ctx, &data);
                         for r in replies {
                             peers[i].send_control(&r);
                         }
@@ -215,10 +223,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
                 let _ = v.request_keyframe();
             }
         }
-        for p in &peers {
-            if let Some(due) = p.playback.as_ref().and_then(|pb| pb.player.next_due()) {
-                next_wake = next_wake.min(due);
-            }
+        // Playback threads pace their own frames; drain them at least every 10 ms.
+        if peers.iter().any(|p| p.playback.is_some()) {
+            next_wake = next_wake.min(now + Duration::from_millis(10));
         }
 
         // 2. Wait for I/O. The mic and IVS have no fd: cap the wait while they're live.
@@ -336,29 +343,50 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
             }
         }
 
-        // 7. Playback: pump due recorded frames; report position; finish.
+        // 7. Playback: take what each viewer's playback thread has ready (bounded per
+        //    pass), acknowledge `play` once it opened, relay position, finish.
         for p in peers.iter_mut() {
-            if p.playback.is_none() {
-                continue;
+            let Some(mut feed) = p.playback.take() else { continue };
+            let mut keep = true;
+            for _ in 0..96 {
+                match feed.rx.try_recv() {
+                    Ok(Item::Frame { frame, due }) => p.write_recorded(now, &frame, due),
+                    Ok(Item::Opened) => {
+                        feed.opened = true;
+                        if let Some(id) = feed.pending_ack.take() {
+                            p.send_control(&ControlFrame::ok(id));
+                        }
+                    }
+                    Ok(Item::NotFound) => {
+                        if let Some(id) = feed.pending_ack.take() {
+                            p.send_control(&ControlFrame::err(id, ErrorCode::NotFound, "nothing recorded at or after that time"));
+                        }
+                        keep = false;
+                        break;
+                    }
+                    Ok(Item::Failed(e)) => {
+                        if let Some(id) = feed.pending_ack.take() {
+                            p.send_control(&ControlFrame::err(id, ErrorCode::Internal, e));
+                        }
+                        keep = false;
+                        break;
+                    }
+                    Ok(Item::Position { ms, speed, paused }) => {
+                        p.send_control(&ControlFrame::new(ControlMsg::Playback { position_ms: ms, speed, paused }));
+                    }
+                    Ok(Item::Ended) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        p.send_control(&ControlFrame::new(ControlMsg::PlaybackEnded));
+                        keep = false;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
             }
-            let more = p.pump_playback(now);
-            let report = p.playback.as_ref().is_some_and(|pb| now.duration_since(pb.last_report) >= Duration::from_secs(1));
-            if !more {
-                p.playback = None;
-                p.send_control(&ControlFrame::new(ControlMsg::PlaybackEnded));
-                if let Some(v) = cam.video() {
-                    let _ = v.request_keyframe();
-                }
-            } else if report {
-                if let Some(pb) = p.playback.as_mut() {
-                    pb.last_report = now;
-                    let msg = ControlMsg::Playback {
-                        position_ms: pb.player.position_ms(),
-                        speed: pb.player.speed(),
-                        paused: pb.player.is_paused(),
-                    };
-                    p.send_control(&ControlFrame::new(msg));
-                }
+            if keep {
+                p.playback = Some(feed);
+            } else if let Some(v) = cam.video() {
+                // Back to live (wants_live is true again): resume with a keyframe.
+                let _ = v.request_keyframe();
             }
         }
 
@@ -522,7 +550,6 @@ fn control(
     auto: &mut AutoDayNight,
     ctx: &Ctx,
     data: &[u8],
-    now: Instant,
 ) -> Vec<ControlFrame> {
     let frame = match ControlFrame::decode(data) {
         Ok(f) if f.v == wb_proto::VERSION => f,
@@ -597,24 +624,25 @@ fn control(
             if peer.rec_video.is_none() {
                 return fail(ErrorCode::BadRequest, "offer has no recorded track pair".into());
             }
-            match Player::open(dir, start_ms, speed, now) {
-                Ok(Some(player)) => {
+            // Opening and seeking read the SD card: done on the feed's thread. The
+            // ack goes out when it reports Opened (or the error), see the pump.
+            match Feed::start(dir.to_path_buf(), start_ms, speed, id) {
+                Ok(feed) => {
                     log::info!("peer {}: playback from {start_ms} at {speed}x", peer.session);
-                    peer.playback = Some(Playback::new(player, now));
-                    ok()
+                    peer.playback = Some(feed); // replaces (ends) any previous playback
+                    vec![]
                 }
-                Ok(None) => fail(ErrorCode::NotFound, "nothing recorded at or after that time".into()),
                 Err(e) => fail(ErrorCode::Internal, e.to_string()),
             }
         }
         ControlMsg::Pause | ControlMsg::Resume | ControlMsg::SetSpeed { .. } => {
-            let Some(pb) = peer.playback.as_mut() else { return fail(ErrorCode::BadRequest, "not playing".into()) };
-            match frame.msg {
-                ControlMsg::Pause => pb.player.pause(now),
-                ControlMsg::Resume => pb.player.resume(now),
-                ControlMsg::SetSpeed { speed } => pb.player.set_speed(speed, now),
+            let Some(feed) = peer.playback.as_ref() else { return fail(ErrorCode::BadRequest, "not playing".into()) };
+            feed.command(match frame.msg {
+                ControlMsg::Pause => Cmd::Pause,
+                ControlMsg::Resume => Cmd::Resume,
+                ControlMsg::SetSpeed { speed } => Cmd::Speed(speed),
                 _ => unreachable!(),
-            }
+            });
             ok()
         }
         ControlMsg::Live => {
@@ -655,6 +683,8 @@ struct Stats {
     rx_bytes: u64,
     /// Longest loop pass (excluding the poll wait) since the last report.
     max_pass: Duration,
+    /// UDP sends that failed (packets lost at the camera) since the last report.
+    tx_errors: u64,
 }
 
 /// Wall time of a loop pass minus what it spent waiting in poll (consumed).
@@ -664,7 +694,7 @@ fn busy_since(start: Instant, now: Instant, poll_wait: &mut Duration) -> Duratio
 
 impl Stats {
     fn new() -> Self {
-        Self { since: Instant::now(), cpu0: wb_os::process_cpu_time(), frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO }
+        Self { since: Instant::now(), cpu0: wb_os::process_cpu_time(), frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO, tx_errors: 0 }
     }
 
     fn note_pass(&mut self, busy: Duration) {
@@ -691,15 +721,16 @@ impl Stats {
             )
         });
         log::info!(
-            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | viewers {} ({} playing) | tx {:.0} kbps rx {:.0} kbps{rec_line}",
+            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | viewers {} ({} playing) | tx {:.0} kbps ({} lost) rx {:.0} kbps{rec_line}",
             (cpu - self.cpu0).as_secs_f64() / secs * 100.0,
             self.frames as f64 / secs,
             self.max_pass.as_millis(),
             peers.iter().filter(|p| p.connected).count(),
             peers.iter().filter(|p| p.playback.is_some()).count(),
             self.tx_bytes as f64 * 8.0 / 1000.0 / secs,
+            self.tx_errors,
             self.rx_bytes as f64 * 8.0 / 1000.0 / secs,
         );
-        *self = Self { since: now, cpu0: cpu, frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO };
+        *self = Self { since: now, cpu0: cpu, frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO, tx_errors: 0 };
     }
 }

@@ -96,6 +96,31 @@ pub fn process_cpu_time() -> Duration {
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
+// ──────────────────────────── sockets ───────────────────────────
+
+/// Ask for a `SO_SNDBUF` of `bytes` (the kernel caps it at `net.core.wmem_max`
+/// and doubles it for bookkeeping); returns what the socket actually got.
+/// The 160 KB default overflowed on 1080p keyframe bursts to several viewers:
+/// the kernel counted tens of thousands of SndbufErrors (silently lost packets).
+pub fn set_send_buffer(fd: RawFd, bytes: usize) -> io::Result<usize> {
+    let want: libc::c_int = bytes.min(libc::c_int::MAX as usize) as libc::c_int;
+    // SAFETY: `fd` is a socket the caller owns; we pass a valid c_int and its size.
+    let r = unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &want as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t)
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut got: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: valid out-pointers for a c_int and its length.
+    let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &mut got as *mut libc::c_int as *mut libc::c_void, &mut len) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(got.max(0) as usize)
+}
+
 // ──────────────────────────── filesystems ───────────────────────
 
 /// Size and free space of the filesystem holding a path, in bytes.
@@ -186,6 +211,7 @@ extern "C" fn probe_frame(ctx: *mut UnwindCtx, arg: *mut std::ffi::c_void) -> i3
     // `ctx` is the unwinder's context for this frame.
     let f = unsafe { &mut *(arg as *mut Frames) };
     if f.n < f.ips.len() {
+        // SAFETY: `ctx` is the live unwind context the unwinder passed to this callback.
         f.ips[f.n] = unsafe { _Unwind_GetIP(ctx) };
         f.n += 1;
         0 // _URC_NO_REASON: keep going
