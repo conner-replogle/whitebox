@@ -233,7 +233,10 @@ fn deploy(bin: &str, host: &str) {
 
 /// Install whiteboxd as the boot service. Also points the button's 5-second
 /// hold (thingino: "reset Wi-Fi and reboot") at whitebox setup mode; the
-/// 20-second hold still factory-resets the camera.
+/// 20-second hold still factory-resets the camera. thingino's init script
+/// records the wrong pid (the pre-fork one), so `restart` would leave the old
+/// daemon running with the old action: kill it by name and check exactly one
+/// copy runs with the new action.
 fn install(host: &str) {
     build(&["whiteboxd".to_string()]);
     let root = workspace_root();
@@ -253,7 +256,10 @@ fn install(host: &str) {
          for s in /etc/init.d/S31raptor /etc/init.d/S32raptor-motion; do \
            [ -x \"$s\" ] && { $s stop >/dev/null 2>&1 || true; chmod -x \"$s\"; echo \"disabled $s\"; }; done; \
          sed -i 's#^KEY_ENTER TIMED 5 .*#KEY_ENTER TIMED 5 mkdir -p /run/whitebox; touch /run/whitebox/setup#' /etc/thingino-button.conf; \
-         grep -q 'whitebox/setup' /etc/thingino-button.conf && /etc/init.d/S15thingino-button restart >/dev/null 2>&1; \
+         grep -q 'TIMED 5 .*whitebox/setup' /etc/thingino-button.conf || { echo 'thingino-button.conf: 5 s hold not changed'; exit 1; }; \
+         killall thingino-button 2>/dev/null; sleep 1; /etc/init.d/S15thingino-button start >/dev/null 2>&1; sleep 1; \
+         n=$(ps | grep -v grep | grep -c 'thingino-button'); [ \"$n\" = 1 ] || { echo \"thingino-button: $n copies running\"; exit 1; }; \
+         logread | grep 'thingino-button' | grep 'TIMED, time=5' | tail -1 | grep -q 'whitebox/setup' || { echo 'thingino-button did not load the setup action'; exit 1; }; \
          /etc/init.d/S95whitebox restart; rm -f /tmp/whiteboxd /tmp/whiteboxd.log; \
          for i in $(seq 1 40); do logread | grep -q 'whiteboxd.*welcome from' && break; sleep 0.5; done; \
          /etc/init.d/S95whitebox status; logread | grep whitebox | grep -v 'FPGA\\|Board\\|-----' | tail -12",
