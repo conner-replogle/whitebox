@@ -50,7 +50,7 @@ struct CameraRow: View {
         HStack(spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10).fill(.quaternary).frame(width: 44, height: 44)
-                Image(systemName: "web.camera").foregroundStyle(.secondary)
+                Image("Logo").resizable().scaledToFit().frame(height: 22).foregroundStyle(.primary)
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(session.name).font(.headline)

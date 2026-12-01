@@ -13,10 +13,13 @@ struct OnboardingView: View {
         @Bindable var model = model
         VStack(spacing: 0) {
             Spacer()
-            Image(systemName: "web.camera.fill")
-                .font(.system(size: 56, weight: .regular))
-                .foregroundStyle(.tint)
-                .padding(.bottom, 20)
+            Image("Logo")
+                .resizable()
+                .scaledToFit()
+                .frame(height: 72)
+                .foregroundStyle(.white)
+                .padding(.bottom, 22)
+                .accessibilityHidden(true)
             Text("Whitebox")
                 .font(.largeTitle.bold())
             Text("Your camera, end-to-end encrypted. Only iPhones you approve can watch it or control it.")
