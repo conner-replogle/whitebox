@@ -306,7 +306,7 @@ export class CameraSession {
     };
 
     await conn.setLocalDescription(await conn.createOffer());
-    await gatheringComplete(conn, 3000);
+    await candidatesSettled(conn);
     if (this.pc !== conn) return;
     this.hub.send({ type: "offer", session: id, sdp: conn.localDescription!.sdp }, this.opts.cameraId);
     this.lastBytes = 0;
@@ -395,15 +395,45 @@ export class CameraSession {
 
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-function gatheringComplete(conn: RTCPeerConnection, timeoutMs: number) {
+/**
+ * Wait until the offer carries the candidates worth having, then send it
+ * (non-trickle). Gathering often never reports "complete" with Cloudflare's
+ * STUN/TURN list (measured: every candidate, relays included, by ~130 ms, then
+ * nothing for 12 s+), so waiting for "complete" meant always sitting out the
+ * timeout: ~3.4 s per connect. Instead: once a server-reflexive or relay
+ * candidate is in, send after `settleMs` with no new candidate; never wait
+ * longer than `capMs`.
+ */
+function candidatesSettled(conn: RTCPeerConnection, settleMs = 150, capMs = 1500) {
   if (conn.iceGatheringState === "complete") return Promise.resolve();
   return new Promise<void>((resolve) => {
-    const t = setTimeout(resolve, timeoutMs);
-    conn.addEventListener("icegatheringstatechange", () => {
-      if (conn.iceGatheringState === "complete") {
-        clearTimeout(t);
-        resolve();
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    let haveRemoteUseful = false;
+    const done = () => {
+      clearTimeout(cap);
+      clearTimeout(quiet);
+      conn.removeEventListener("icecandidate", onCandidate);
+      conn.removeEventListener("icegatheringstatechange", onState);
+      resolve();
+    };
+    const onCandidate = (e: RTCPeerConnectionIceEvent) => {
+      if (!e.candidate) return done(); // end of candidates
+      if (e.candidate.type === "srflx" || e.candidate.type === "relay") haveRemoteUseful = true;
+      if (haveRemoteUseful) {
+        clearTimeout(quiet);
+        quiet = setTimeout(done, settleMs);
       }
-    });
+    };
+    const onState = () => {
+      if (conn.iceGatheringState === "complete") done();
+    };
+    const cap = setTimeout(done, capMs);
+    // Candidates that arrived before we started listening are already in the SDP.
+    if (/ typ (srflx|relay) /.test(conn.localDescription?.sdp ?? "")) {
+      haveRemoteUseful = true;
+      quiet = setTimeout(done, settleMs);
+    }
+    conn.addEventListener("icecandidate", onCandidate);
+    conn.addEventListener("icegatheringstatechange", onState);
   });
 }
