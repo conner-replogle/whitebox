@@ -248,9 +248,20 @@ pub fn run(mut cam: PanV3, sig: Signaling, rec: Option<Recorder>, opts: Options,
             match msg {
                 ToMedia::Offer { from, session, sdp } => {
                     peers.retain(|p| p.session != session);
+                    // A viewer that never finished connecting can't hold a slot.
+                    peers.retain(|p| p.connected || p.created.elapsed() < Duration::from_secs(20));
+                    // At the limit, refuse the newcomer rather than evict someone watching:
+                    // evicting let a reconnecting tab and the others knock each other off
+                    // in a loop. Refusing is cheap (no answer is built); the app shows the
+                    // message and retries until a slot frees.
                     if peers.len() >= opts.max_viewers {
-                        let oldest = peers.remove(0);
-                        log::info!("media: viewer cap reached, dropping {}", oldest.session);
+                        log::info!("media: at the {}-viewer limit, refusing {session}", opts.max_viewers);
+                        let message = format!(
+                            "The camera is already streaming to {} viewers, its limit. It will connect when someone leaves.",
+                            opts.max_viewers
+                        );
+                        let _ = sig.tx.send(FromMedia::Error { to: from, session, code: ErrorCode::Busy, message });
+                        continue;
                     }
                     let t = Instant::now();
                     match Peer::answer(session.clone(), &sdp, host, stun.mapped, &dtls_cert) {
