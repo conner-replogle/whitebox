@@ -95,6 +95,32 @@ pub fn prune_events(dir: &Path, cutoff_ms: u64) {
     }
 }
 
+/// Write a keyframe index for every completed segment that has none (the old
+/// flat layout, salvaged segments). One header scan per segment (~1.5 s for a
+/// 20 MB segment on the camera's card): run it off the media loop and the
+/// recorder thread. Returns how many indexes were written.
+pub fn build_missing_indexes(dir: &Path) -> usize {
+    let mut built = 0;
+    for seg in list_segments(dir) {
+        let Some(parent) = seg.path.parent() else { continue };
+        let index = index_path(parent, seg.start_ms);
+        if index.exists() {
+            continue;
+        }
+        let Ok(keyframes) = crate::container::Reader::open(&seg.path).and_then(|mut r| r.keyframe_offsets()) else { continue };
+        if keyframes.is_empty() || crate::container::write_index(&index, &keyframes).is_err() {
+            continue;
+        }
+        // Retention may have deleted the segment meanwhile: don't leave an orphan.
+        if !seg.path.exists() {
+            let _ = fs::remove_file(&index);
+            continue;
+        }
+        built += 1;
+    }
+    built
+}
+
 /// Delete a segment and its index; drop its hour bucket once empty.
 fn remove_segment(dir: &Path, s: &Segment) -> bool {
     if fs::remove_file(&s.path).is_err() {

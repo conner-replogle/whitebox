@@ -435,4 +435,22 @@ mod tests {
         assert_eq!(enforce_budget(&dir, 0), 1);
         assert!(!b.exists(), "empty bucket removed");
     }
+
+    #[test]
+    fn backfilled_index_matches_what_the_recorder_writes() {
+        let dir = tmpdir("backfill");
+        // A flat, unindexed segment (old layout) ...
+        write_segment(&dir, 8_000_000, 4, 0);
+        assert_eq!(crate::store::build_missing_indexes(&dir), 1);
+        assert_eq!(crate::store::build_missing_indexes(&dir), 0, "idempotent");
+        let built = crate::container::read_index(&crate::store::index_path(&dir, 8_000_000)).unwrap();
+        // ... gets the same entries a Writer records while writing it.
+        let h = Header { h265: false, width: 1920, height: 1080, start_wall_ms: 8_000_000 };
+        let mut w = Writer::new(Vec::new(), &h).unwrap();
+        for f in frames(4, 0) {
+            w.write(&f).unwrap();
+        }
+        assert_eq!(built, w.keyframes().to_vec());
+        assert_eq!(built.len(), 4);
+    }
 }

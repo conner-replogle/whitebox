@@ -119,6 +119,24 @@ impl Reader {
         Ok(span)
     }
 
+    /// (pts_us, offset) of every video keyframe, scanning record headers only:
+    /// rebuilds the index of a segment that has none (older or salvaged ones).
+    pub fn keyframe_offsets(&mut self) -> io::Result<Vec<(u64, u64)>> {
+        self.rdr.seek(SeekFrom::Start(HEADER_LEN))?;
+        let mut out = Vec::new();
+        loop {
+            let pos = self.rdr.stream_position()?;
+            let Some((kind, key, pts, len)) = self.read_rec_header() else { break };
+            if kind == FrameKind::Video && key {
+                out.push((pts, pos));
+            }
+            if self.rdr.seek_relative(len as i64).is_err() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Next frame; `None` at end of file or at a truncated/corrupt tail.
     pub fn next_frame(&mut self) -> Option<MediaFrame> {
         let (kind, keyframe, pts_us, len) = self.read_rec_header()?;
@@ -193,7 +211,9 @@ pub fn read_index(path: &Path) -> Option<Vec<(u64, u64)>> {
     }
     Some(
         b[8..]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|c| (u64::from_le_bytes(c[0..8].try_into().expect("8")), u64::from_le_bytes(c[8..16].try_into().expect("8"))))
             .collect(),
     )
