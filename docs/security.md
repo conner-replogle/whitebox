@@ -83,7 +83,7 @@ attacker cannot finish the DTLS handshake without the device's DTLS key.
 Sender keys:
 
 * Camera opening: `body.from` must be a registered device, **except** for
-  `join`, which carries the sender's `DeviceInfo`. The camera then
+  `join` and `claim`, which carry the sender's `DeviceInfo`. The camera then
   uses `device.sig_pub`, and requires `keyid(device.sig_pub) == body.from`.
 * Device opening: `body.from` must be the camera's key id pinned at pairing
   (from the invite, or from the setup answer, see below), verified with the
@@ -97,7 +97,7 @@ Device → camera:
 |---|---|---|
 | `offer` | `session`, `sdp` | registered device |
 | `hangup` | `session` | registered device |
-| `setup_done` | (none) | the phone that set the camera up: stop announcing |
+| `claim` | `secret`, `device: DeviceInfo` | the phone whose setup code the camera read |
 | `join` | `secret`, `device: DeviceInfo` | anyone holding an owner's invite |
 
 Camera → device:
@@ -106,7 +106,7 @@ Camera → device:
 |---|---|
 | `answer` | `session`, `sdp` |
 | `error` | `session?`, `code` (ErrorCode), `message` |
-| `paired` | `camera: CameraInfo`, `role` (`owner`/`member`), `setup?`: set up (with the setup code's secret) or join approved |
+| `paired` | `camera: CameraInfo`, `role` (`owner`/`member`): setup or join finished |
 | `join_pending` | `request_id`, `safety`: waiting for an owner |
 | `join_denied` | `request_id` |
 | `join_request` | `request: PendingJoin`: to owners, when someone asks to join |
@@ -129,9 +129,7 @@ socket:
   `{"v":2,"type":"devices","devices":[{"id":"…","sig_pub":"…"}]}` (no `to`).
   The hub stores it and closes the sockets of devices no longer listed.
   The camera's hub id is `CAMERA_ID`, as before.
-* **device**: `GET /api/ws?camera=<hub id>` (the camera may be left out: a
-  phone that just set a camera up doesn't know its id, and the hub looks in
-  every registry) with
+* **device**: `GET /api/ws?camera=<hub id>` with
   `Authorization: Whitebox <token>`, where
   `token = b64u(payload) + "." + b64u(sig)`,
   `payload = {"d":"<device id>","t":<unix ms>}` (JSON), and
@@ -143,7 +141,8 @@ socket:
   This check only keeps strangers off the relay. Security comes from the
   sealed boxes.
 * **guest**: `GET /api/ws?camera=<hub id>&guest=1` with no credentials, used
-  for `join` only. Hub id `g-<uuid>`. Limits: at most 4 guest
+  for `join` and setup (`&rendezvous=<rv>`: it receives the camera's
+  `setup_hello`) only. Hub id `g-<uuid>`. Limits: at most 4 guest
   sockets (the oldest is closed), each closed after 3 minutes, and at most 16
   frames per socket. A guest may send only `sealed` frames.
 
@@ -160,29 +159,41 @@ are sealed now); the password login, session cookie and the PWA.
 
 The camera reads a QR code the phone shows it, through its own lens. Being
 close enough to hold a phone up to the camera is the proof that you may own
-it; the code carries the phone's keys, so nothing on the network (the hub
-included) can claim the camera or stand in for the phone.
+it. The code carries a 128-bit secret that only the phone and the camera
+know; everything after that is bound to it.
 
-1. The camera is in **setup mode** while it has no owner, and for 5 minutes
-   after its button is held for 5 seconds (thingino-button touches
-   `/run/whitebox/setup`; holding 20 seconds still factory-resets). It beeps
-   (two rising tones) and searches a frame about once a second.
-2. In the app, **Set Up a Camera**: the Wi-Fi name and password, then a code:
-   `whitebox://setup?v=2&n=<phone name>&m=<model>&k=<sig key>&e=<kem key>&s=<secret>[&w=<ssid>&p=<password>]`
-   (keys as compressed P-256 points, b64u; `s` 16 random bytes; values
-   percent-encoded; about 230 characters, QR version 11). The phone holds it
-   up to the lens at full brightness.
-3. The camera reads it (`crates/wb-trust/src/setup.rs`), makes that phone its
-   only **owner** (any previous devices are revoked; invites and pending
-   requests are dropped), publishes the registry to the hub, chimes, and joins
-   the Wi-Fi network (`wlan configure`, then a restart) unless it is already on it.
-4. Meanwhile the phone keeps opening a device socket without a camera id; the
-   hub lets it in once the registry names it. The camera sends `paired
-   {camera, role, setup: <secret>}` sealed to the phone's KEM key from the code,
-   every 3 s (kept on flash across the Wi-Fi restart) until the phone answers
-   `setup_done`. The phone accepts it only if it decrypts, echoes the secret
-   (only a camera that read the code knows it) and is signed by the key it
-   names; it then pins that camera.
+1. The camera is in **setup mode** while it has no owner (and hasn't read a
+   code yet), and for 5 minutes after its button is held for 5 seconds
+   (thingino-button touches `/run/whitebox/setup`; 20 seconds still
+   factory-resets). It beeps, then ticks every 3 s while it looks. It searches
+   about 3 frames a second (rxing, ~60 ms per 960×540 frame on the T31), holds
+   day mode (the IR lights glare off a phone's glass), cycles its exposure
+   target darker (a screen in a dark room blows out), and **does not record**
+   (the footage would show the code and any Wi-Fi password in it).
+2. The app (**Set Up a Camera**) shows `WB2:<secret>[:<ssid>:<password>]`:
+   16 random bytes b64u, plus percent-encoded Wi-Fi details if the camera
+   should join a network. 26–70 characters, QR version 2–5, small enough for
+   the fixed-focus lens to read a blurry close-up.
+3. The camera reads it, chimes, and starts saying **hello** every 2 s (kept on
+   flash, so a Wi-Fi switch and restart don't lose it): a hub frame
+   `{"type":"setup_hello","to":"rv:<rendezvous>","hello":"<b64u>"}` where
+   `rendezvous = b64u(HKDF-SHA256(secret, info "whitebox.v2 setup rendezvous")[0..12])`
+   and `hello = nonce[12] ‖ AES-256-GCM(HKDF(secret, info "whitebox.v2 setup key"),
+   CameraInfo JSON, aad "whitebox.v2 setup hello")`. If the code has Wi-Fi
+   details and the camera is on another network, it runs `wlan configure`
+   and restarts.
+4. The phone waits as a guest at the rendezvous (`?guest=1&rendezvous=<rv>`).
+   It opens the hello (only a camera that read its code can seal one), pins
+   that camera's keys, and sends a normal sealed `claim {secret, device}`.
+5. The camera checks the secret (constant time), makes that device its only
+   **owner** (any previous devices are revoked; invites and pending requests
+   are dropped), publishes the registry, and answers `paired`.
+
+Trade-off: unlike a code that carries the phone's own keys, someone who
+photographs the screen while it is showing could race the phone to the claim.
+The phone claims on the first hello (within about 2 s of the camera reading
+the code), the secret is single-use, and a lost race shows as an error on the
+phone.
 
 ## Adding a device (owner approval)
 
@@ -231,7 +242,7 @@ sealed the offer that created the peer.
 * `/etc/whitebox/identity.json`: `{"sig":"<b64u 32-byte scalar>","kem":"<b64u 32-byte scalar>"}`, mode 600.
 * `/etc/whitebox/devices.json`: the registry (atomic replace), and `WB_NAME`
   (camera name, default `Pan v3`).
-* `/etc/whitebox/setup.json`: while announcing `paired` after setup.
+* `/etc/whitebox/setup.json`: the setup secret, between reading a code and the claim.
 * Code: `crates/wb-trust` (keys, sealed boxes, registry, pairing and invite
   policy). It is pure and tested on the host; whiteboxd only wires it in.
 

@@ -170,6 +170,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut setup = Setup::spawn()?;
     let mut tones = Tones::default();
     let mut next_tick = Instant::now();
+    let mut rec_paused = false;
 
     let mut peers: Vec<Peer> = Vec::new();
     let mut events = Vec::new();
@@ -346,6 +347,16 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
 
+        // No recording while in setup mode: the footage would show the setup
+        // code (and any Wi-Fi password in it) held up to the lens.
+        let rec_now = rec.as_ref().filter(|_| !setup.active());
+        if setup.active() != rec_paused {
+            rec_paused = setup.active();
+            log::info!("media: recording {}", if rec_paused { "paused for setup" } else { "resumed after setup" });
+            // Segments must start on a keyframe.
+            want_idr |= !rec_paused;
+        }
+
         // 5. Video: always drain the encoder (a full stream buffer stalls it);
         //    fan each frame out live (zero-copy until str0m) and to the recorder.
         if let Some(video) = cam.video().filter(|_| !fake_stall) {
@@ -354,7 +365,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 stats.frames += 1;
                 last_video = now;
                 let live = peers.iter().any(|p| p.wants_live());
-                if !live && rec.is_none() {
+                if !live && rec_now.is_none() {
                     continue;
                 }
                 let pts_us = frame.pts_us().max(0) as u64;
@@ -372,7 +383,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         p.write_live_video(now, ts, data);
                     }
                 }
-                if let Some(r) = &rec {
+                if let Some(r) = rec_now {
                     r.send(MediaFrame::video(pts_us, frame.is_keyframe(), data.to_vec()));
                 }
             }
@@ -383,7 +394,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             for _ in 0..16 {
                 let Some(f) = or_fatal!(fatal, 'main, "mic", mic.read(0)) else { break };
                 let listeners = peers.iter().any(|p| p.wants_live_audio());
-                if !listeners && rec.is_none() {
+                if !listeners && rec_now.is_none() {
                     continue;
                 }
                 let pts_us = f.pts_us().max(0) as u64;
@@ -395,7 +406,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                                 p.write_live_audio(now, ts, &opus_buf[..len]);
                             }
                         }
-                        if let Some(r) = &rec {
+                        if let Some(r) = rec_now {
                             r.send(MediaFrame::audio(pts_us, opus_buf[..len].to_vec()));
                         }
                     }

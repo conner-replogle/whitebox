@@ -245,7 +245,7 @@ impl Tones {
             for i in 0..n {
                 let env = (i.min(n - 1 - i) as f32 / fade.max(1) as f32).min(1.0);
                 let v = if hz == 0.0 { 0.0 } else { (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() };
-                self.queue.push_back((v * env * 9000.0) as i16);
+                self.queue.push_back((v * env * 26000.0) as i16);
             }
         }
     }

@@ -81,17 +81,11 @@ export class Hub extends DurableObject<HubEnv> {
 		return false;
 	}
 
-	/**
-	 * The device id a token proves, if its key is in `camera`'s registry, or
-	 * (no camera given: a phone that just set a camera up and doesn't know
-	 * its id yet) in any camera's registry here.
-	 */
+	/** The device id a token proves, if its key is in `camera`'s registry. */
 	async verifyDevice(camera: string, token: string): Promise<string | null> {
-		const registries = camera
-			? [(await this.ctx.storage.get<HubDevice[]>(registryKey(camera))) ?? []]
-			: [...(await this.ctx.storage.list<HubDevice[]>({ prefix: "devices:" })).values()];
-		const all = registries.flat();
-		return verifyDeviceToken(token, (id) => all.find((d) => d.id === id)?.sig_pub ?? null);
+		if (!camera) return null;
+		const registry = (await this.ctx.storage.get<HubDevice[]>(registryKey(camera))) ?? [];
+		return verifyDeviceToken(token, (id) => registry.find((d) => d.id === id)?.sig_pub ?? null);
 	}
 
 	async fetch(req: Request): Promise<Response> {
