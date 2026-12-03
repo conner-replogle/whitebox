@@ -68,9 +68,9 @@ public actor HubClient {
         try await t.send(.string(try frame.encoded()))
     }
 
-    /// The device token header value (also used for /api/ice).
-    public static func authorization(keys: some DeviceKeys) throws -> String {
-        "Whitebox \(try HubAuth.token(keys: keys))"
+    /// The device token header value for one request to `camera`'s `purpose` endpoint.
+    public static func authorization(keys: some DeviceKeys, camera: String, purpose: HubAuth.Purpose) throws -> String {
+        "Whitebox \(try HubAuth.token(keys: keys, camera: camera, purpose: purpose))"
     }
 
     private func run() async {
@@ -107,7 +107,7 @@ public actor HubClient {
         var items = camera.isEmpty ? [] : [URLQueryItem(name: "camera", value: camera)]
         var r = URLRequest(url: c.url!)
         switch credentials {
-        case .device(let keys): r.setValue(try Self.authorization(keys: keys), forHTTPHeaderField: "Authorization")
+        case .device(let keys): r.setValue(try Self.authorization(keys: keys, camera: camera, purpose: .ws), forHTTPHeaderField: "Authorization")
         case .guest: items.append(URLQueryItem(name: "guest", value: "1"))
         case .setupGuest(let rv):
             items.append(URLQueryItem(name: "guest", value: "1"))
@@ -217,7 +217,7 @@ public enum ICE {
         var c = URLComponents(url: server.appending(path: "api/ice"), resolvingAgainstBaseURL: false)!
         c.queryItems = [URLQueryItem(name: "camera", value: camera)]
         var r = URLRequest(url: c.url!)
-        r.setValue(try HubClient.authorization(keys: keys), forHTTPHeaderField: "Authorization")
+        r.setValue(try HubClient.authorization(keys: keys, camera: camera, purpose: .ice), forHTTPHeaderField: "Authorization")
         r.timeoutInterval = 10
         let (data, resp) = try await URLSession.shared.data(for: r)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.userAuthenticationRequired) }

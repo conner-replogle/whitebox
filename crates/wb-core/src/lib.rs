@@ -12,12 +12,14 @@ pub mod media;
 pub mod motion;
 pub mod night;
 pub mod ptz;
+pub mod track;
 
 pub use audio::{AudioFormat, AudioSink, AudioSource, PcmFrame};
 pub use error::{Error, Result};
 pub use media::{EncodedFrame, Snapshot, StreamInfo, VideoCodec, VideoSource};
 pub use motion::{
-    MotionEvent, MotionEvents, MotionEventsConfig, MotionSample, MotionSensor, MotionTransition,
+    MotionEvent, MotionEvents, MotionEventsConfig, MotionMap, MotionSample, MotionSensor, MotionTransition,
 };
 pub use night::{AutoDayNight, AutoDayNightConfig, DayNight, LightLevel, NightVision};
 pub use ptz::{Ptz, PtzPosition};
+pub use track::{HighlightConfig, Highlighter, Rect, TrackMove, Tracker, TrackerConfig};

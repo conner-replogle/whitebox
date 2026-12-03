@@ -11,11 +11,14 @@ an owner device. The web viewer is removed.
 * **Trusted:** the camera (root on it is game over anyway) and each paired
   device's Secure Enclave / keychain.
 * **Untrusted:** the Worker, the hub Durable Object, Cloudflare TURN, the
-  network, Apple push (later). A malicious hub can drop or delay messages
+  network, Apple push (APNs). A malicious hub can drop or delay messages
   (denial of service), but cannot read media, SDP or control messages, cannot
   impersonate a device or the camera, and cannot add a device.
-* **Out of scope for this pass:** recordings at rest on the SD card are not
-  encrypted (an attacker who takes the card can read it); push notifications.
+* **Physical access** to the camera is not defended: holding its button for
+  5 s lets whoever then shows it a setup code become its only owner (by
+  design), and its keys (including the recording key) are on its flash with
+  no secure element to protect them. Recordings are sealed, so a card taken
+  *without* the camera reveals only timing and sizes (see "Recordings").
 
 ## Why this is end to end
 
@@ -76,8 +79,12 @@ Opening: decrypt with the recipient's KEM private key; split off the first 64
 bytes as `sig`; parse `body`; require `body.to` == own key id; find the
 sender's signing key for `body.from` (below); verify `sig` over
 `"whitebox.v2 sealed-body" ‖ 0x00 ‖ enc ‖ body` (the exact received bytes). The camera rejects a
-repeated `n` (it remembers the last 512). `ts` is informational: the camera's
-clock may be wrong before NTP. A replayed offer is harmless anyway: the
+repeated `n` (it remembers the last 512). `ts` is the sender's clock; the
+camera's own clock may be wrong before NTP, so it never compares `ts` with
+it. Instead it keeps, per paired device, the newest `ts` seen (on flash in
+`replay.json`, saved when it moves 5 min) and refuses a box more than 10 min
+older than that, so a box recorded before a restart can't be replayed after
+it, when the nonce memory is empty. A replayed offer is harmless anyway: the
 attacker cannot finish the DTLS handshake without the device's DTLS key.
 
 Sender keys:
@@ -99,6 +106,7 @@ Device → camera:
 | `hangup` | `session` | registered device |
 | `claim` | `secret`, `device: DeviceInfo` | the phone whose setup code the camera read |
 | `join` | `secret`, `device: DeviceInfo` | anyone holding an owner's invite |
+| `notify` | `settings: {token, env, key, mode}` | registered device (see "Push alerts") |
 
 Camera → device:
 
@@ -132,25 +140,54 @@ socket:
 * **device**: `GET /api/ws?camera=<hub id>` with
   `Authorization: Whitebox <token>`, where
   `token = b64u(payload) + "." + b64u(sig)`,
-  `payload = {"d":"<device id>","t":<unix ms>}` (JSON), and
+  `payload = {"d":"<device id>","t":<unix ms>,"c":"<camera hub id>","p":"ws"|"ice","n":"<b64u 12 random bytes>"}` (JSON), and
   `sig = ECDSA_Sign(dev_sig, "whitebox.v2 hub-auth" ‖ 0x00 ‖ b64u(payload))` over the ASCII of the
-  first part. The hub requires `|t − now| ≤ 5 min` and `d` in the registry, and
-  verifies with the registered `sig_pub`. The socket's hub id is the device
-  id; a new socket for the same device replaces the old one. The same header
-  authorises `GET /api/ice`.
+  first part. The hub requires `|t − now| ≤ 5 min`, `d` in the registry, `c`
+  the requested camera, `p` the endpoint (`ws` here, `ice` for
+  `GET /api/ice`), and a nonce `n` it hasn't seen (it keeps them, in its
+  SQLite, until they expire), and verifies with the registered `sig_pub`. So a
+  captured token can't be reused. The socket's hub id is the device id; a new
+  socket for the same device replaces the old one. A device socket may address
+  only the camera it connected for, and a camera's `devices` closes only its
+  own devices' sockets. Clients use `https` only (invite links naming an
+  `http` relay are refused).
   This check only keeps strangers off the relay. Security comes from the
   sealed boxes.
 * **guest**: `GET /api/ws?camera=<hub id>&guest=1` with no credentials, used
   for `join` and setup (`&rendezvous=<rv>`: it receives the camera's
-  `setup_hello`) only. Hub id `g-<uuid>`. Limits: at most 4 guest
-  sockets (the oldest is closed), each closed after 3 minutes, and at most 16
-  frames per socket. A guest may send only `sealed` frames.
+  `setup_hello`) only. Hub id `g-<uuid>`. Guests are what a stranger can use
+  to make the camera work (it must open every box), so they are bounded:
+  * The camera tells the hub `{"v":2,"type":"guests","open":<bool>}` whenever
+    it starts or stops expecting a guest (it read a setup code, or an invite or
+    a join request is open). While closed, the hub refuses new invite guests
+    (403) and drops every guest's `sealed` frames. Setup guests may still
+    connect (the phone waits before the camera reads its code).
+  * At most 6 new guest sockets a minute per client address (IPv4, or IPv6
+    /64) and 60 in all (429).
+  * Setup guests and invite guests have separate pools of 8. A client holds
+    at most 2 in a pool (its own oldest is closed); when a pool is full, new
+    guests are refused (503), never pushed out.
+  * Each socket closes after 3 minutes or 16 frames (every frame counts,
+    malformed or not). Guests may send `hello`, `ping` and `sealed` only.
+* Any frame over 64 KiB closes its socket (1009); the camera accepts at most
+  256 KiB.
+
+The camera also limits itself: a box from a sender that isn't a paired device
+is dropped unopened unless the camera expects a guest, and such boxes are
+opened at most 6 at once, then one per 2 s. Boxes the hub labels as from a
+paired device have their own budget (20 at once, then one a second): a hostile
+hub could put a paired id on junk to make the camera open it. Sealing and opening run without
+the registry lock, so the media loop never waits on them.
+
+* **presence**: `POST /api/presence`, no credentials (see "Push alerts"):
+  relayed only for a device in the named camera's registry.
 
 Routing: devices and guests may address only the camera. The camera may
 address one device or guest id (no broadcast: each box is encrypted to one
 recipient). Hub-level messages: `hello`, `welcome`, `ping`/`pong`, `cameras`
 (presence, to devices), `error` (hub errors such as `camera_offline`,
-`unauthorized`), `sealed`, `devices`.
+`unauthorized`), `sealed`, `devices`, and for alerts `push` (camera → hub),
+`push_failed` and `presence` (hub → camera).
 
 Removed from v1: `offer`, `answer`, `hangup`, `event` as hub messages (they
 are sealed now); the password login, session cookie and the PWA.
@@ -172,7 +209,11 @@ know; everything after that is bound to it.
    (the footage would show the code and any Wi-Fi password in it).
 2. The app (**Set Up a Camera**) shows `WB2:<secret>[:<ssid>:<password>]`:
    16 random bytes b64u, plus percent-encoded Wi-Fi details if the camera
-   should join a network. 26–70 characters, QR version 2–5, small enough for
+   should join a network. Anyone who can show the lens a code in setup mode
+   controls those details, and thingino's `wlan configure` writes the name
+   into `wpa_supplicant.conf` unescaped, so both sides require: a name of
+   1–32 bytes without control characters, `"` or `\`, not starting with
+   `-`; a password of 8–63 printable ASCII characters, not starting with `-`. 26–70 characters, QR version 2–5, small enough for
    the fixed-focus lens to read a blurry close-up.
 3. The camera reads it, chimes, and starts saying **hello** every 2 s (kept on
    flash, so a Wi-Fi switch and restart don't lose it): a hub frame
@@ -218,9 +259,92 @@ phone.
    the request's current state).
 
 Owners can `revoke_device {device_id}` (not the last owner). The camera
-removes it, ends its sessions, publishes the registry (the hub drops its
-socket) and sends it `revoked`. Members can watch and control but cannot
+removes it, ends its sessions, sends it `revoked`, then publishes the
+registry (the hub drops its socket). A phone forgets a camera only on that
+sealed `revoked`: a relay refusal (401) is not authenticated, so it shows an
+error and keeps the pairing. Members can watch and control but cannot
 invite, approve or revoke.
+
+## Push alerts (motion) and "quiet at home"
+
+When motion starts, the camera alerts paired phones through Apple push. The
+camera decides who is alerted, so the relay never learns who is home.
+
+**Settings (phone → camera, sealed).** On every hub connect the app sends
+`notify {settings: {token, env, key, mode}}`: its APNs token (hex; empty for
+none) and gateway (`sandbox` for development builds), a **push key** (32
+random bytes it made for this camera), and a mode:
+
+| mode | alert when motion starts… |
+|---|---|
+| `always` | every time |
+| `away` | unless this phone is home |
+| `everyone_away` (default) | unless any phone paired with the camera is home |
+| `off` | never |
+
+The camera keeps these in `/etc/whitebox/notify.json` (mode 600: it holds the
+push keys), drops a device's entry when it is revoked, sends at most one alert
+per phone a minute, and forgets a token Apple reports dead.
+
+**Alert (camera → hub → Apple → phone).** The camera seals a note
+`{camera, name, kind: "motion", at_ms}` with the phone's push key:
+`b64u(nonce[12] ‖ AES-256-GCM(key, note JSON, aad "whitebox.v2 push" ‖ 0x00 ‖ camera key id))`,
+and sends the hub `{"type":"push","to":<device id>,"token","env","camera","payload"}`.
+The hub refuses devices not in that camera's registry, allows 30 a minute per
+camera, and posts to APNs (token auth: `APNS_KEY`, `APNS_KEY_ID`,
+`APNS_TEAM_ID`, `APNS_TOPIC`) a generic alert ("Motion detected",
+`mutable-content`, collapse id per camera, expiring after 5 minutes) with
+`{"c": camera key id, "p": payload}`. On the phone the **WhiteboxNotify**
+notification service extension opens the note with the push key and shows
+the camera's name. If it can't, the generic text shows. Failures come back
+to the camera as `push_failed {device, status, reason, gone}`.
+
+**Alert picture.** A push holds 4 KB, so an alert's picture is kept by the
+relay, sealed. About 0.7 s after motion starts the camera takes a 640x360 JPEG
+(see "Thumbnails"), makes a fresh 32-byte key K and 16-byte id for this alert,
+and sends the hub `{"type":"alert_image","image":<id>,"blob":b64u(nonce[12] ‖
+AES-256-GCM(K, len u32 LE ‖ JPEG ‖ zeros to 40 KiB, aad "whitebox.v2
+alert-image" ‖ 0x00 ‖ camera key id ‖ 0x00 ‖ id ‖ 0x00 ‖ at_ms))}`, then the
+pushes. Each alerted phone's note (sealed with its own push key) carries
+`img: {id, key: K}`, unless that phone turned pictures off (`images: false`
+in its settings). The alerts wait up to 3 s for the picture and go without one
+if it doesn't come. The hub keeps blobs (all exactly the same size) for 10
+minutes, at most 10 a minute and 20 per camera, and serves them by id at
+`GET /api/alert-image?camera=<hub id>&id=<id>` (no signature: the extension
+runs on a locked phone; 60 fetches a minute per client address). The
+extension finds the relay in a keychain item shared with it (`push-relays`:
+server and hub id per camera, no secrets), checks the AAD, and attaches the
+picture. The relay learns that an alert had a picture and when phones fetch
+it; it can't open it, swap in another alert's picture, or forge one. A phone
+not alerted never gets K. Lock-screen previews follow iOS's Show Previews.
+
+**Presence (phone → hub → camera).** The app can keep a **home** geofence
+(`CLMonitor`, about 150 m, "Always" location access). The phone's location
+never leaves it; it reports only home/away, on each crossing. A geofence
+usually wakes the app while the phone is locked, when its Secure Enclave keys
+(`WhenUnlockedThisDeviceOnly`) can't sign a hub token or seal a box, so
+presence uses the push key instead:
+`POST /api/presence?camera=<hub id>` with `{"d": <device id>, "p": blob}`,
+`blob = b64u(nonce[12] ‖ AES-256-GCM(HKDF-SHA256(push key, info "whitebox.v2 presence"), {"home","ts"} JSON, aad "whitebox.v2 presence" ‖ 0x00 ‖ device key id))`.
+The hub checks only that `d` is in the camera's registry (30 an hour per
+device and camera), keeps the latest blob per device (repeated to the camera
+when it connects, deleted when the device is removed), and relays
+`{"type":"presence","device","blob"}`. The camera opens it with that
+device's push key and ignores any report whose `ts` is not newer than the
+last, so a replayed "home" can't silence alerts. A phone that never reported
+counts as away.
+
+What each party learns: **Apple and the relay** see when a push goes to which
+phone (that is, when motion starts and who wants alerts), and when a phone
+crosses its geofence (not which way). They can't read either, or forge an
+alert or a report. They can drop or delay either (a hostile relay could
+withhold alerts, as it can withhold everything). **The camera** learns each
+phone's home/away state. **Other paired phones** learn nothing.
+
+On the phone the push keys are in a keychain item shared with the extension
+(`<team>.sh.whitebox.shared`, `AfterFirstUnlockThisDeviceOnly`, so alerts
+open on a locked phone); the camera list for presence (hub, ids, no keys) is
+in the app's defaults for the same reason. Removing a camera deletes its key.
 
 ## Control channel additions (DTLS data channel, `ControlFrame` v2)
 
@@ -239,12 +363,84 @@ sealed the offer that created the peer.
 
 ## On the camera
 
+* LAN exposure (`cargo xtask harden`, also run by `install`): ONVIF and its
+  discovery are disabled (they took thingino's factory `thingino`/`thingino`
+  login), thingino's web UI listens on localhost only (use
+  `ssh -L 8443:127.0.0.1:443 root@<camera>`; the recovery hotspot portal is
+  unchanged), SSH takes keys only, and thingino's `thingino` account is
+  locked. From the LAN, only SSH and the media UDP port are open. The kernel
+  has no netfilter, so there is no firewall; sysctls refuse spoofed sources
+  (`rp_filter`), ICMP redirects and source routing.
+
 * `/etc/whitebox/identity.json`: `{"sig":"<b64u 32-byte scalar>","kem":"<b64u 32-byte scalar>"}`, mode 600.
 * `/etc/whitebox/devices.json`: the registry (atomic replace), and `WB_NAME`
   (camera name, default `Pan v3`).
-* `/etc/whitebox/setup.json`: the setup secret, between reading a code and the claim.
+* `/etc/whitebox/setup.json`: the setup secret and the hellos sent so far
+  (saved every 15, so restarts don't extend its 15 minutes), between reading a
+  code and the claim.
+* `/etc/whitebox/replay.json`: the newest `ts` seen from each paired device.
+* `/etc/whitebox/recording.key`: 32 random bytes, mode 600 (see "Recordings").
+* Every private file is written to a fresh temp file (mode 600) and renamed.
+* Setup diagnostics (`touch /run/whitebox/setup-dump`) keep frames, which can
+  show the code and its Wi-Fi password, in `/run/whitebox`, mode 600.
 * Code: `crates/wb-trust` (keys, sealed boxes, registry, pairing and invite
   policy). It is pure and tested on the host; whiteboxd only wires it in.
+
+## Recordings
+
+Segments on the SD card are sealed (`crates/wb-media/src/container.rs`):
+the `.wbrec` layout is unchanged, but each record's data is
+ChaCha20-Poly1305 ciphertext and tag. The segment key is
+`HKDF-SHA256(recording.key, salt = 12-byte random file id in the header,
+info "whitebox.v1 recording")`, the nonce is the record's file offset, and the
+record header is the AAD. Record headers (kind, keyframe flag, time, length)
+stay readable, so indexing, salvage and seeking work without the key; a card
+on its own shows only when and how much was recorded. ChaCha, not AES: the T31
+has no AES hardware (AES-GCM cost about 10% CPU while recording, ChaCha about
+2–3%). Segments from before sealing stay readable until they age out.
+
+## Thumbnails
+
+While it records, the camera takes a 640x360 JPEG every 10 s
+(`WB_THUMB_SECS`; 0 turns thumbnails off), and one when motion starts, from a
+hardware JPEG channel chained after the motion detectors (FrameSource 1 →
+IVS → encoder group 1, so it costs no CPU). None are taken in setup mode,
+when the lens may see a setup code with a Wi-Fi password in it. They are kept
+in `<start_ms>.wbthm` beside each segment and retired with it, sealed like
+segments with their own key per file: `HKDF-SHA256(recording.key, salt = the
+file's random id, info "whitebox.v1 thumbnail")`, ChaCha20-Poly1305, nonce =
+record offset, AAD = record header (`crates/wb-media/src/thumbs.rs`). A card
+on its own shows when pictures were taken and their sizes.
+
+A paired phone asks with `thumbs {req, times_ms, tolerance_ms}` on the
+control channel (at most 64 times) and gets one binary reply per time on a
+second DTLS data channel, `thumbs` (`ver | status | flags | pad | req u32 |
+asked_ms u64 | wall_ms u64 | JPEG`). A thread reads the card, never the media
+loop; a viewer's newer request replaces its older one. The phone keeps them
+in memory only, for the filmstrip, the scrub preview and the motion list.
+
+## Privacy mode
+
+`set_privacy {on}` on the control channel, from any paired device; the camera
+tells every connected viewer with `privacy {on}`, and `state` carries
+`privacy`. While it is on, the camera:
+
+* sends no live video or sound (viewers stay connected; the encoder keeps
+  running but its frames go nowhere),
+* records nothing, takes no thumbnails, and detects no motion, so it sends
+  no alerts (an event in progress ends),
+* keeps the night lights off (a night-vision change applies when it ends),
+* refuses pan/tilt and doesn't track, and
+* turns the lens down into its base (bottom of tilt travel), so anyone in the
+  room can see it isn't looking. Where it looked is saved, and the lens goes
+  back there when privacy mode ends.
+
+Recordings made before stay viewable. The setting and the return pose are
+kept in `/etc/whitebox/prefs.json`, so privacy survives a restart (the lens
+is turned away again at startup). Holding the camera's button for setup mode
+ends privacy mode: the lens has to see the setup code, and the person holding
+the button is in the room. Code: `crates/whiteboxd/src/privacy.rs` and the
+media loop.
 
 ## On the iPhone
 
@@ -260,6 +456,8 @@ sealed the offer that created the peer.
 ## Test vectors
 
 `proto/fixtures/crypto/` holds fixed keys and sealed boxes produced by Rust
-(`wb-trust`) and by Swift (`WhiteboxKit`). Each side's tests open the other
+(`wb-trust`) and by Swift (`WhiteboxKit`), and `push.json`: a push note and a
+presence blob with a fixed nonce, which Swift opens and reproduces byte for
+byte. Each side's tests open the other
 side's boxes and verify its signatures and safety codes, so the two
 implementations cannot drift apart.

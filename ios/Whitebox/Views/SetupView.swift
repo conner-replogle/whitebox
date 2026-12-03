@@ -15,7 +15,7 @@ struct SetupView: View {
     @State private var error: String?
 
     private var wifiValid: Bool {
-        skipWifi || (!ssid.isEmpty && ssid.utf8.count <= 32 && (password.isEmpty || (8...63).contains(password.utf8.count)))
+        skipWifi || SetupCode.Wifi(ssid: ssid, password: password).isValid
     }
 
     var body: some View {
@@ -73,7 +73,7 @@ struct SetupView: View {
             } header: {
                 Text("Wi-Fi")
             } footer: {
-                Text(skipWifi ? "The camera keeps its current network." : "A 2.4 GHz network. The details go only to the camera, inside the code it reads.")
+                Text(skipWifi ? "The camera keeps its current network." : "A 2.4 GHz network with a password (8–63 characters). The name can't contain \" or \\. The details go only to the camera, inside the code it reads.")
             }
             Section {
                 TextField("Server", text: $server)

@@ -96,9 +96,9 @@ fn check(v: &Vectors, who: &str) {
         sealed::open_from(to, from.sig_pub(), &b.enc, &b.ct).unwrap();
     }
     let key = dev.sig_pub().to_vec();
-    let got = hubauth::verify_token(&v.hub_auth.token, v.hub_auth.t, |id| (id == dev.id()).then(|| key.clone()))
+    let got = hubauth::verify_token(&v.hub_auth.token, v.hub_auth.t, "pan", hubauth::PURPOSE_WS, |id| (id == dev.id()).then(|| key.clone()))
         .unwrap_or_else(|e| panic!("{who}: hub token: {e}"));
-    assert_eq!(got, v.hub_auth.device_id);
+    assert_eq!(got.device, v.hub_auth.device_id);
     if let Some(code) = &v.setup_code {
         let c = wb_trust::setup::SetupCode::parse(code).unwrap_or_else(|e| panic!("{who}: setup code: {e}"));
         assert_eq!(c.secret, b64u(&[7; 16]), "{who}: setup secret");
@@ -140,7 +140,7 @@ fn rust_vectors() {
         let v = Vectors {
             safety: safety_code(cam.sig_pub(), dev.sig_pub()),
             camera: party(&cam),
-            hub_auth: HubAuth { token: hubauth::make_token(&dev, t), device_id: dev.id(), t },
+            hub_auth: HubAuth { token: hubauth::make_token(&dev, "pan", hubauth::PURPOSE_WS, t), device_id: dev.id(), t },
             device: party(&dev),
             boxes,
             setup_code: None,
@@ -174,4 +174,80 @@ fn swift_vectors() {
         return;
     };
     check(&serde_json::from_str(&text).unwrap(), "swift");
+}
+
+/// Push notes (`push.json`): a fixed key, nonce and note. AES-GCM is
+/// deterministic given the nonce, so Swift both opens `payload` and seals
+/// `note` (these exact bytes) to the same `payload`.
+#[derive(Serialize, Deserialize)]
+struct PushVector {
+    key: String,
+    camera: String,
+    nonce: String,
+    note: String,
+    payload: String,
+    /// `{"home":true,"ts":…}` from device `device`, sealed with the same nonce.
+    device: String,
+    presence: String,
+    presence_blob: String,
+    /// An alert picture (`image_jpeg`, b64u) for the note's `at_ms` from
+    /// `camera`, sealed with `image_key`, id `image_id` and the same nonce.
+    #[serde(default)]
+    image_id: String,
+    #[serde(default)]
+    image_key: String,
+    #[serde(default)]
+    image_jpeg: String,
+    #[serde(default)]
+    image_blob: String,
+}
+
+#[test]
+fn push_vector() {
+    use wb_trust::push;
+    let path = dir().join("push.json");
+    if std::env::var("WB_WRITE_VECTORS").is_ok() || !path.exists() {
+        let (key, nonce) = (b64u(&[0x42; 32]), [0x24; 12]);
+        let (camera, at_ms) = ("5HrdVB40iAMWCRjA5jQquA", 1_764_547_200_000);
+        let jpeg = b"\xff\xd8\xff\xe0 a tiny not-really-JPEG \xff\xd9";
+        let (img, blob) = push::seal_alert_image_with(camera, at_ms, jpeg, [0x11; 16], [0x33; 32], nonce).unwrap();
+        let note = wb_proto::PushNote {
+            camera: camera.into(),
+            name: "Front door ☕".into(),
+            kind: wb_proto::PushKind::Motion,
+            at_ms,
+            img: Some(img.clone()),
+        };
+        let device = "fW3SC6KxeiuMXl4lGjCsTA".to_string();
+        let presence = wb_proto::PresenceNote { home: true, ts: 1_764_547_200_123 };
+        let v = PushVector {
+            image_id: img.id,
+            image_key: img.key,
+            image_jpeg: b64u(jpeg),
+            image_blob: b64u(&blob),
+            presence_blob: push::seal_presence_with(&key, &device, &presence, nonce).unwrap(),
+            presence: serde_json::to_string(&presence).unwrap(),
+            device,
+            payload: push::seal_note_with(&key, &note, nonce).unwrap(),
+            note: serde_json::to_string(&note).unwrap(),
+            camera: note.camera,
+            nonce: b64u(&nonce),
+            key,
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+    }
+    let v: PushVector = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let note = push::open_note(&v.key, &v.camera, &v.payload).unwrap();
+    assert_eq!(serde_json::to_string(&note).unwrap(), v.note);
+    let nonce: [u8; 12] = from_b64u(&v.nonce).unwrap().try_into().unwrap();
+    assert_eq!(push::seal_note_with(&v.key, &note, nonce).unwrap(), v.payload);
+    let p = push::open_presence(&v.key, &v.device, &v.presence_blob).unwrap();
+    assert_eq!(serde_json::to_string(&p).unwrap(), v.presence);
+    let img = note.img.clone().expect("the note carries the picture");
+    assert_eq!((img.id.as_str(), img.key.as_str()), (v.image_id.as_str(), v.image_key.as_str()));
+    let blob = from_b64u(&v.image_blob).unwrap();
+    assert_eq!(push::open_alert_image(&img, &v.camera, note.at_ms, &blob).unwrap(), from_b64u(&v.image_jpeg).unwrap());
+    let (id, key): ([u8; 16], [u8; 32]) = (from_b64u(&v.image_id).unwrap().try_into().unwrap(), from_b64u(&v.image_key).unwrap().try_into().unwrap());
+    let (_, again) = push::seal_alert_image_with(&v.camera, note.at_ms, &from_b64u(&v.image_jpeg).unwrap(), id, key, nonce).unwrap();
+    assert_eq!(again, blob);
 }

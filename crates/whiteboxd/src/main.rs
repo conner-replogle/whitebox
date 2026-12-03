@@ -16,11 +16,16 @@
 static ALLOC: wb_os::ProbeAlloc = wb_os::ProbeAlloc;
 
 mod media;
+mod motion;
+mod notify;
 mod peer;
 mod playback;
+mod prefs;
+mod privacy;
 mod setup;
 mod signaling;
 mod stun;
+mod thumbs;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -40,6 +45,9 @@ struct Settings {
     bitrate_kbps: u32,
     motion: bool,
     talkback: bool,
+    /// Mic input volume (-30..=120, vendor scale) and analog gain (0..=31).
+    mic_volume: i32,
+    mic_gain: i32,
     rec: Option<RecorderConfig>,
     options: Options,
 }
@@ -79,6 +87,18 @@ impl Settings {
             }
             c
         });
+        // Recordings are sealed with a key kept on the flash (never on the
+        // card): a card taken from the camera can't be watched.
+        let mut rec = rec;
+        if let Some(c) = rec.as_mut() {
+            let path = env("WB_REC_KEY").unwrap_or_else(|| "/etc/whitebox/recording.key".into());
+            let (key, created) =
+                wb_media::RecordingKey::load_or_create(std::path::Path::new(&path)).map_err(|e| format!("{path}: {e}"))?;
+            if created {
+                log::info!("recorder: new recording key in {path}");
+            }
+            c.key = Some(key);
+        }
         Ok(Self {
             server,
             name: env("WB_NAME").unwrap_or_else(|| "Pan v3".into()),
@@ -89,6 +109,10 @@ impl Settings {
             bitrate_kbps,
             motion: on("WB_MOTION", true),
             talkback: on("WB_TALKBACK", true),
+            // The driver's defaults are near silent (peaks about -65 dBFS);
+            // these are thingino's (prudynt) for this camera.
+            mic_volume: env("WB_MIC_VOLUME").and_then(|v| v.parse().ok()).unwrap_or(80),
+            mic_gain: env("WB_MIC_GAIN").and_then(|v| v.parse().ok()).unwrap_or(20),
             options: Options {
                 audio: on("WB_AUDIO", true),
                 opus_complexity: num("WB_OPUS_COMPLEXITY", 3) as u8,
@@ -99,7 +123,11 @@ impl Settings {
                 night,
                 stun_server: env("WB_STUN").unwrap_or_else(|| "stun.cloudflare.com:3478".into()),
                 rec_dir: rec.as_ref().map(|r| r.dir.clone()),
+                rec_key: rec.as_ref().and_then(|r| r.key.clone()),
                 stall_after: Some(num("WB_STALL_SECS", 10)).filter(|&n| n > 0).map(Duration::from_secs),
+                prefs: env("WB_PREFS").unwrap_or_else(|| "/etc/whitebox/prefs.json".into()).into(),
+                // Recording thumbnails (scrubbing, motion events, alert pictures); WB_THUMB_SECS=0: off.
+                thumbs_every: Some(num("WB_THUMB_SECS", 10)).filter(|&n| n > 0).map(Duration::from_secs),
             },
             rec,
         })
@@ -142,9 +170,12 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
     let mut lock = wb_os::InstanceLock::acquire("/run/whiteboxd.lock", Duration::from_secs(20))?;
     let mut cfg = Config {
         video: Some(VideoSettings::h264_1080p(s.fps, s.bitrate_kbps)),
-        mic: s.options.audio.then(AudioSettings::default),
+        mic: s.options.audio.then(|| AudioSettings { volume: Some(s.mic_volume), gain: Some(s.mic_gain), ..AudioSettings::default() }),
         speaker: s.talkback.then(AudioSettings::default),
-        motion: s.motion.then(MotionSettings::default),
+        motion: s.motion.then(|| MotionSettings {
+            thumb_quality: s.options.thumbs_every.map(|_| wb_device_t31::THUMB_QUALITY),
+            ..MotionSettings::default()
+        }),
         night_vision: true,
         ptz: true,
     };
@@ -186,7 +217,8 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
         if trust.has_owner() { "" } else { "; no owner yet: show it a setup code from the app" }
     );
     let trust = std::sync::Arc::new(std::sync::Mutex::new(trust));
-    let sig = signaling::spawn(&s.server, s.token.clone(), s.capabilities(), trust.clone())?;
+    let notify = s.devices.with_file_name("notify.json");
+    let sig = signaling::spawn(&s.server, s.token.clone(), s.capabilities(), trust.clone(), notify)?;
     media::run(cam, sig, trust, recorder, s.options, stop)?;
     drop(lock);
     Ok(())

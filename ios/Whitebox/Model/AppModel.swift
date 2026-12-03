@@ -29,6 +29,16 @@ final class AppModel {
         }
         cameras = CameraStore.load()
         rebuildSessions()
+        let alerts = Alerts.shared
+        alerts.updateTargets(cameras, deviceID: keys?.id)
+        alerts.onSettingsChanged = { [weak self] in
+            guard let self else { return }
+            for s in sessions.values { s.sendNotify() }
+        }
+        alerts.onOpenCamera = { [weak self] id in
+            guard let self, cameras.contains(where: { $0.id == id }) else { return }
+            path = [id]
+        }
         // One camera: open straight into its live view.
         if cameras.count == 1 { path = [cameras[0].id] }
     }
@@ -58,6 +68,8 @@ final class AppModel {
             } else if let s = try? CameraSession(paired: c, keys: keys) {
                 let id = c.id
                 s.onRevoked = { [weak self] in self?.forget(id, removed: true) }
+                s.notifySettings = { Alerts.shared.settings(for: id) }
+                s.onNotifySent = { Alerts.shared.settingsDelivered(camera: id) }
                 next[c.id] = s
             }
         }
@@ -70,6 +82,7 @@ final class AppModel {
         cameras.append(camera)
         try? CameraStore.save(cameras)
         rebuildSessions()
+        Alerts.shared.updateTargets(cameras, deviceID: keys?.id)
         sessions[camera.id]?.activate()
         path = [camera.id]
     }
@@ -81,6 +94,7 @@ final class AppModel {
         try? CameraStore.save(cameras)
         path.removeAll { $0 == id }
         rebuildSessions()
+        Alerts.shared.updateTargets(cameras, deviceID: keys?.id)
         if removed { removedNotice = "This iPhone was removed from \(name)." }
     }
 

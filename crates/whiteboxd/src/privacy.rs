@@ -1,0 +1,75 @@
+//! Privacy mode (`set_privacy`; docs/security.md, "Privacy mode").
+//!
+//! While it is on, the media loop sends no live video or sound, records
+//! nothing, detects no motion (so no alerts), takes no pictures and keeps the
+//! night lights off. Here: the setting itself and the lens, which turns down
+//! into the camera's base (bottom of tilt travel) so anyone in the room can
+//! see the camera isn't looking, and comes back where it was afterwards.
+use wb_core::Ptz;
+use wb_device_t31::PanV3;
+
+use crate::prefs::{Pose, PrefsFile};
+
+/// Turn privacy mode on or off, move the lens, and remember both. The mode
+/// changes even if saving fails (the error says it won't survive a restart).
+pub fn set(cam: &mut PanV3, prefs: &mut PrefsFile, on: bool) -> std::io::Result<()> {
+    if prefs.prefs.privacy == on {
+        return Ok(());
+    }
+    prefs.prefs.privacy = on;
+    if on {
+        remember(cam, prefs);
+        hide(cam);
+    } else if let (Some(back), Some(p)) = (prefs.prefs.privacy_return.take(), cam.ptz()) {
+        if let Err(e) = p.move_to(back.pan, back.tilt) {
+            log::warn!("privacy: turning the lens back: {e}");
+        }
+    }
+    log::info!("privacy: {}", if on { "on" } else { "off" });
+    prefs.save()
+}
+
+/// At startup: in privacy mode, turn the lens away again (the motor may have
+/// re-centred); out of it, finish turning it back if that was cut short.
+pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
+    let save = if prefs.prefs.privacy {
+        log::info!("privacy: on (kept from before the restart)");
+        let noted = prefs.prefs.privacy_return.is_none() && remember(cam, prefs);
+        hide(cam);
+        noted
+    } else if let Some(back) = prefs.prefs.privacy_return.take() {
+        if let Some(p) = cam.ptz() {
+            log::info!("privacy: turning the lens back to pan {} tilt {}", back.pan, back.tilt);
+            if let Err(e) = p.move_to(back.pan, back.tilt) {
+                log::warn!("privacy: turning the lens back: {e}");
+            }
+        }
+        true
+    } else {
+        false
+    };
+    if save {
+        if let Err(e) = prefs.save() {
+            log::warn!("privacy: saving the setting: {e}");
+        }
+    }
+}
+
+/// Note where the lens looks, unless it is already turned away (keeps the
+/// pose from before). Whether it noted one.
+fn remember(cam: &mut PanV3, prefs: &mut PrefsFile) -> bool {
+    let at = cam.ptz().and_then(|p| p.position().ok()).filter(|a| a.tilt > 0);
+    if let Some(at) = at {
+        prefs.prefs.privacy_return = Some(Pose { pan: at.pan, tilt: at.tilt });
+    }
+    at.is_some()
+}
+
+/// Turn the lens down into the base.
+fn hide(cam: &mut PanV3) {
+    let Some(p) = cam.ptz() else { return };
+    let pan = p.position().map(|a| a.pan).unwrap_or(0);
+    if let Err(e) = p.move_to(pan, 0) {
+        log::warn!("privacy: turning the lens away: {e}");
+    }
+}

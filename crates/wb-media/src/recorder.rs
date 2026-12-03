@@ -1,6 +1,7 @@
 //! The recorder thread. The live loop calls [`Recorder::send`] (never
 //! blocks); the thread writes rolling segments that each start on a video
-//! keyframe, enforces the byte budget, and appends motion bookmarks.
+//! keyframe, enforces the byte budget, and appends motion bookmarks and
+//! thumbnails (each segment's in its own `.wbthm`, see thumbs.rs).
 //! Dropping the [`Recorder`] closes the current segment cleanly and joins.
 use std::fs::{self, File};
 use std::io;
@@ -12,8 +13,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::container::{Header, Writer};
+use crate::container::{Header, RecordingKey, Writer};
 use crate::store::{self, MotionBookmark};
+use crate::thumbs::{thumbs_path, ThumbWriter};
 use crate::{now_ms, FrameKind, MediaFrame};
 
 #[derive(Debug, Clone)]
@@ -35,12 +37,15 @@ pub struct RecorderConfig {
     pub h265: bool,
     pub width: u16,
     pub height: u16,
+    /// Seal segments with this key (kept off the card), so a card taken
+    /// from the camera can't be watched. `None`: plain segments.
+    pub key: Option<RecordingKey>,
 }
 
 impl RecorderConfig {
     /// Defaults for a store directory: no free-space floor, no device guard.
     pub fn new(dir: PathBuf, segment: Duration, max_bytes: u64) -> Self {
-        Self { dir, segment, max_bytes, min_free_bytes: 0, free_bytes: None, guard_dev: None, h265: false, width: 1920, height: 1080 }
+        Self { dir, segment, max_bytes, min_free_bytes: 0, free_bytes: None, guard_dev: None, h265: false, width: 1920, height: 1080, key: None }
     }
 
     /// Make sure the store directory exists on an allowed device.
@@ -70,11 +75,13 @@ pub struct RecorderStats {
     pub write_errors: AtomicU32,
     pub deleted: AtomicU32,
     pub events: AtomicU32,
+    pub thumbs: AtomicU32,
 }
 
 enum Msg {
     Frame(MediaFrame),
     Event(MotionBookmark),
+    Thumb { wall_ms: u64, flags: u8, jpeg: Vec<u8> },
 }
 
 pub struct Recorder {
@@ -116,6 +123,15 @@ impl Recorder {
         }
     }
 
+    /// A thumbnail of the scene now (a JPEG; `flags` from thumbs.rs), kept
+    /// with the segment being written. Dropped if no segment is open (the
+    /// recorder is waiting for a card or a keyframe) or the recorder is behind.
+    pub fn thumbnail(&self, wall_ms: u64, flags: u8, jpeg: Vec<u8>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(Msg::Thumb { wall_ms, flags, jpeg });
+        }
+    }
+
     pub fn stats(&self) -> &RecorderStats {
         &self.stats
     }
@@ -135,6 +151,8 @@ struct Open {
     part: PathBuf,
     start_ms: u64,
     first_pts: u64,
+    /// This segment's thumbnails, created with the first one.
+    thumbs: Option<ThumbWriter>,
 }
 
 fn run(rx: Receiver<Msg>, cfg: RecorderConfig, stats: Arc<RecorderStats>) {
@@ -159,6 +177,18 @@ fn run(rx: Receiver<Msg>, cfg: RecorderConfig, stats: Arc<RecorderStats>) {
                         stats.write_errors.fetch_add(1, Relaxed)
                     }
                 };
+                continue;
+            }
+            Msg::Thumb { wall_ms, flags, jpeg } => {
+                if let Some(s) = seg.as_mut() {
+                    match add_thumb(s, &cfg, wall_ms, flags, &jpeg) {
+                        Ok(()) => stats.thumbs.fetch_add(1, Relaxed),
+                        Err(e) => {
+                            warn_rate_limited(&stats, format_args!("thumbnail: {e}"));
+                            stats.write_errors.fetch_add(1, Relaxed)
+                        }
+                    };
+                }
                 continue;
             }
         };
@@ -231,7 +261,15 @@ fn open(cfg: &RecorderConfig, first_pts: u64) -> std::io::Result<Open> {
     let part = bucket.join(format!("{start_ms}.wbrec.part"));
     let file = File::create(&part)?;
     let header = Header { h265: cfg.h265, width: cfg.width, height: cfg.height, start_wall_ms: start_ms };
-    Ok(Open { writer: Writer::new(file, &header)?, part, start_ms, first_pts })
+    Ok(Open { writer: Writer::new_sealed(file, &header, cfg.key.as_ref())?, part, start_ms, first_pts, thumbs: None })
+}
+
+fn add_thumb(s: &mut Open, cfg: &RecorderConfig, wall_ms: u64, flags: u8, jpeg: &[u8]) -> io::Result<()> {
+    if s.thumbs.is_none() {
+        let dir = s.part.parent().ok_or_else(|| io::Error::other("segment has no directory"))?;
+        s.thumbs = Some(ThumbWriter::create(&thumbs_path(dir, s.start_ms), cfg.key.as_ref())?);
+    }
+    s.thumbs.as_mut().expect("just made").append(wall_ms, flags, jpeg)
 }
 
 fn close(s: Open, stats: &RecorderStats) {

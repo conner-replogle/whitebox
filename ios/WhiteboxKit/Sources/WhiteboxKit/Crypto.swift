@@ -194,9 +194,20 @@ public struct SecureEnclaveKeys: DeviceKeys, @unchecked Sendable {
 // MARK: - Hub auth
 
 public enum HubAuth {
-    /// `b64u({"d":id,"t":ms}) "." b64u(sig)` (see wb-trust hubauth.rs).
-    public static func token(keys: some DeviceKeys, nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) throws -> String {
-        let payload = Data("{\"d\":\"\(keys.id)\",\"t\":\(nowMs)}".utf8).base64URL
+    /// What a token is for (`p`): the WebSocket or TURN credentials.
+    public enum Purpose: String, Sendable { case ws, ice }
+
+    private struct Payload: Encodable {
+        let d: String, t: UInt64, c: String, p: String, n: String
+    }
+
+    /// `b64u({"d":id,"t":ms,"c":camera,"p":purpose,"n":nonce}) "." b64u(sig)`
+    /// (see wb-trust hubauth.rs). Good for one request to one camera's
+    /// endpoint: the hub refuses a nonce it has seen.
+    public static func token(keys: some DeviceKeys, camera: String, purpose: Purpose,
+                             nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) throws -> String {
+        let p = Payload(d: keys.id, t: nowMs, c: camera, p: purpose.rawValue, n: Data.random(12).base64URL)
+        let payload = try JSONEncoder().encode(p).base64URL
         let sig = try keys.sign(Data((Trust.hubAuthContext + payload).utf8))
         return "\(payload).\(sig.base64URL)"
     }

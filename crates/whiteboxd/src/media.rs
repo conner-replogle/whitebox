@@ -4,7 +4,7 @@
 //!
 //! Per pass: drain viewers → wait for I/O → signaling → network input →
 //! video (live fan-out + recorder) → mic (Opus: live + recorder) → playback
-//! pumps → motion → housekeeping. Every drain is bounded so no source can
+//! pumps → motion → thumbnails → housekeeping. Every drain is bounded so no source can
 //! starve the loop.
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -16,21 +16,24 @@ use str0m::media::{Frequency, MediaTime};
 use str0m::net::{Protocol, Receive};
 use str0m::Input;
 use wb_core::{
-    AudioSink, AudioSource, AutoDayNight, AutoDayNightConfig, DayNight, EncodedFrame, MotionEvents, MotionEventsConfig,
-    MotionSensor, MotionTransition, NightVision, PcmFrame, Ptz, Result, VideoSource,
+    AudioSink, AudioSource, AutoDayNight, AutoDayNightConfig, DayNight, EncodedFrame, MotionTransition, NightVision,
+    PcmFrame, Ptz, Result, VideoSource,
 };
 use wb_device_t31::PanV3;
 use wb_media::{now_ms, MediaFrame, MotionBookmark, Recorder};
 use wb_os::PollFd;
 use wb_proto::{CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, MotionSpan, NightMode, PtzState, RecordingSpan};
 
+use crate::motion::MotionCtl;
 use crate::peer::{Peer, PeerEvent};
+use crate::prefs::PrefsFile;
 use crate::playback::{Cmd, Feed, Item};
 use crate::setup::{Setup, Tone, Tones};
 use crate::signaling::{FromMedia, SharedTrust, Signaling, ToMedia};
 use wb_proto::DeviceRole;
 use wb_trust::Action;
 use crate::stun::Stun;
+use crate::thumbs::{Capture, Request as ThumbRequest, Server as ThumbServer, Taken};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -41,8 +44,14 @@ pub struct Options {
     pub stun_server: String,
     /// Recording store, if recording is enabled.
     pub rec_dir: Option<PathBuf>,
+    /// The key recordings are sealed with.
+    pub rec_key: Option<wb_media::RecordingKey>,
     /// Exit if the encoder delivers no frame for this long (`None`: never).
     pub stall_after: Option<Duration>,
+    /// Settings changed from the app (motion tracking).
+    pub prefs: PathBuf,
+    /// A recording thumbnail this often (`None`: no thumbnails).
+    pub thumbs_every: Option<Duration>,
 }
 
 /// Describe an error without trusting its string fields. A loop error once
@@ -151,10 +160,12 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut pcm_buf = vec![0i16; 16_000 / 50 * 6]; // up to 120 ms
 
     let started = Instant::now();
+    let mut prefs = PrefsFile::load(&opts.prefs);
+    crate::privacy::startup(&mut cam, &mut prefs);
     let mut night_mode = opts.night;
     let mut auto = AutoDayNight::new(AutoDayNightConfig::default(), DayNight::Day);
     if let Some(n) = cam.night() {
-        n.set_mode(if night_mode == NightMode::Night { DayNight::Night } else { DayNight::Day })?;
+        n.set_mode(if night_mode == NightMode::Night && !prefs.prefs.privacy { DayNight::Night } else { DayNight::Day })?;
     }
     let mut next_light = Instant::now() + Duration::from_secs(2);
     let mut last_video = Instant::now();
@@ -163,14 +174,25 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut heartbeat: u64 = 0;
     let mut sent_viewers = ViewerCounts::default();
 
-    let mut motion = MotionEvents::new(MotionEventsConfig::default());
-    let motion_warmup = started + Duration::from_secs(3);
-    let mut next_motion = Instant::now();
+    let mut motion = MotionCtl::new(started, prefs.prefs.tracking);
+    let mut capture = opts.thumbs_every.map(Capture::new);
+    let mut taken = Vec::new();
+    // Thumbnails for viewers, read off the card on their own thread.
+    let thumb_server = match (&opts.rec_dir, opts.thumbs_every) {
+        (Some(dir), Some(_)) => Some(ThumbServer::spawn(dir.clone(), opts.rec_key.clone())?),
+        _ => None,
+    };
+    let thumbnails = thumb_server.is_some() && cam.motion().is_some_and(|m| m.has_thumbnails());
+    // A reply waiting for its viewer's channel to drain.
+    let mut held_thumb: Option<crate::thumbs::Reply> = None;
 
     let mut setup = Setup::spawn()?;
     let mut tones = Tones::default();
     let mut next_tick = Instant::now();
     let mut rec_paused = false;
+    // Talk-back audio arriving (for the log: start / stop).
+    let mut talk_since: Option<Instant> = None;
+    let mut talk_last = Instant::now();
 
     let mut peers: Vec<Peer> = Vec::new();
     let mut events = Vec::new();
@@ -208,12 +230,25 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                     }
                     PeerEvent::KeyframeRequest => want_idr = true,
                     PeerEvent::Control(data) => {
-                        let ctx = Ctx { rec_dir: opts.rec_dir.as_deref(), viewers: ViewerCounts::of(&peers), recording: rec.is_some() };
+                        let ctx = Ctx {
+                            rec_dir: opts.rec_dir.as_deref(),
+                            rec_key: opts.rec_key.as_ref(),
+                            viewers: ViewerCounts::of(&peers),
+                            recording: rec.is_some(),
+                            thumbs: thumb_server.as_ref().filter(|_| thumbnails),
+                        };
                         let was_playing = peers[i].playback.is_some();
+                        let was_private = prefs.prefs.privacy;
                         let mut actions = Vec::new();
-                        let replies = control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &ctx, &trust, &mut actions, &data);
+                        let replies =
+                            control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &mut motion, &mut prefs, &ctx, &trust, &mut actions, &data);
                         for r in replies {
                             peers[i].send_control(&r);
+                        }
+                        if prefs.prefs.privacy != was_private {
+                            privacy_changed(prefs.prefs.privacy, &mut cam, night_mode, &mut auto, &mut motion, &mut peers);
+                            // Live viewers and the next segment start on a keyframe.
+                            want_idr |= !prefs.prefs.privacy;
                         }
                         for a in &actions {
                             if let Action::Revoked(id) = a {
@@ -230,6 +265,11 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         want_idr |= was_playing && peers[i].playback.is_none();
                     }
                     PeerEvent::TalkAudio(packet) => {
+                        if talk_since.is_none() {
+                            log::info!("talk: audio from {} started", peers[i].session);
+                            talk_since = Some(now);
+                        }
+                        talk_last = now;
                         if let (Some(dec), Some(spk)) = (talk.as_mut(), cam.speaker()) {
                             if let Ok(n) = dec.decode(Some(&packet), &mut pcm_buf) {
                                 // Never block the loop on the speaker; drop if it's full.
@@ -267,7 +307,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         if opus.is_some() {
             wait = wait.min(10);
         }
-        if tones.pending() {
+        if tones.pending() || capture.as_ref().is_some_and(|c| c.busy()) {
             wait = wait.min(20);
         }
         let waited = Instant::now();
@@ -282,6 +322,12 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         while let Ok(msg) = sig.rx.try_recv() {
             match msg {
                 ToMedia::Offer { device, session, sdp } => {
+                    // Signaling checked the sender, but a revoke may have been
+                    // handled since this offer was queued.
+                    if trust.lock().unwrap_or_else(|p| p.into_inner()).role(&device).is_none() {
+                        log::info!("media: dropping an offer from {device}: no longer paired");
+                        continue;
+                    }
                     peers.retain(|p| !(p.session == session && p.device == device));
                     // A viewer that never finished connecting can't hold a slot.
                     peers.retain(|p| p.connected || p.created.elapsed() < Duration::from_secs(20));
@@ -347,14 +393,21 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
 
-        // No recording while in setup mode: the footage would show the setup
-        // code (and any Wi-Fi password in it) held up to the lens.
-        let rec_now = rec.as_ref().filter(|_| !setup.active());
-        if setup.active() != rec_paused {
-            rec_paused = setup.active();
-            log::info!("media: recording {}", if rec_paused { "paused for setup" } else { "resumed after setup" });
+        // No recording while in setup mode (the footage would show the setup
+        // code, and any Wi-Fi password in it, held up to the lens) or privacy mode.
+        let private = prefs.prefs.privacy;
+        let pause = setup.active() || private;
+        let rec_now = rec.as_ref().filter(|_| !pause);
+        if pause != rec_paused {
+            rec_paused = pause;
+            let why = if setup.active() { "setup" } else { "privacy" };
+            log::info!("media: recording {}", if rec_paused { format!("paused for {why}") } else { "resumed".into() });
             // Segments must start on a keyframe.
-            want_idr |= !rec_paused;
+            if !rec_paused {
+                if let Some(v) = cam.video() {
+                    let _ = v.request_keyframe();
+                }
+            }
         }
 
         // 5. Video: always drain the encoder (a full stream buffer stalls it);
@@ -364,7 +417,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 let Some(frame) = or_fatal!(fatal, 'main, "video", video.next_frame(false)) else { break };
                 stats.frames += 1;
                 last_video = now;
-                let live = peers.iter().any(|p| p.wants_live());
+                let live = !private && peers.iter().any(|p| p.wants_live());
                 if !live && rec_now.is_none() {
                     continue;
                 }
@@ -393,7 +446,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         if let (Some(mic), Some(enc)) = (cam.mic(), opus.as_mut()) {
             for _ in 0..16 {
                 let Some(f) = or_fatal!(fatal, 'main, "mic", mic.read(0)) else { break };
-                let listeners = peers.iter().any(|p| p.wants_live_audio());
+                let listeners = !private && peers.iter().any(|p| p.wants_live_audio());
                 if !listeners && rec_now.is_none() {
                     continue;
                 }
@@ -467,23 +520,54 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             let _ = p.rtc.handle_input(Input::Timeout(now));
         }
 
-        // 9. Motion (IVS has no fd: sample every 100 ms).
-        if now >= next_motion {
-            next_motion = now + Duration::from_millis(100);
-            if let Some(m) = cam.motion() {
-                let t = Instant::now();
-                let sample = or_fatal!(fatal, 'main, "motion", m.poll(1));
-                if t.elapsed() > Duration::from_millis(20) {
-                    log::warn!("motion: poll(1) blocked for {:?}", t.elapsed());
+        // 9. Motion: events, boxes for live viewers, tracking (see motion.rs).
+        let tick = or_fatal!(fatal, 'main, "motion", motion.tick(now, &mut cam, setup.active(), private));
+        if let Some(tr) = tick.transition {
+            if let (MotionTransition::Started { .. }, Some(c)) = (&tr, capture.as_mut()) {
+                c.motion_started(now, now_ms());
+            }
+            on_motion(tr, &sig, &rec, &mut peers, capture.is_some());
+        }
+        if let Some(boxes) = tick.boxes {
+            let msg = ControlFrame::new(ControlMsg::MotionBoxes { boxes });
+            for p in peers.iter_mut().filter(|p| p.playback.is_none()) {
+                p.send_control(&msg);
+            }
+        }
+
+        // 10. Thumbnails: take them (never in setup mode), keep them with the
+        //     recording, hand the motion one to the alerts; send viewers theirs.
+        if let Some(c) = capture.as_mut() {
+            c.tick(now, cam.motion(), !setup.active() && !private, rec_now.is_some(), &mut taken);
+            for t in taken.drain(..) {
+                match t {
+                    Taken::Periodic(jpeg) => {
+                        if let Some(r) = rec_now {
+                            r.thumbnail(now_ms(), 0, jpeg);
+                        }
+                    }
+                    Taken::Motion { at_ms, jpeg } => {
+                        if let (Some(r), Some(j)) = (rec_now, jpeg.as_ref()) {
+                            r.thumbnail(now_ms(), wb_media::thumbs::MOTION, j.clone());
+                        }
+                        let _ = sig.tx.send(FromMedia::AlertImage { at_ms, jpeg });
+                    }
                 }
-                let permille = if now < motion_warmup { 0 } else { sample.map_or(0, |s| s.permille()) };
-                if let Some(tr) = motion.update(now - started, permille) {
-                    on_motion(tr, &sig, &rec, &mut peers);
+            }
+        }
+        if let Some(srv) = &thumb_server {
+            for _ in 0..8 {
+                let Some(r) = held_thumb.take().or_else(|| srv.rx.try_recv().ok()) else { break };
+                // A viewer that left gets nothing (and holds nothing up).
+                let Some(p) = peers.iter_mut().find(|p| p.session == r.session && p.device == r.device) else { continue };
+                if !p.send_thumb(&r.data) {
+                    held_thumb = Some(r);
+                    break;
                 }
             }
         }
 
-        // 10. Housekeeping: STUN refresh, auto day/night, stats.
+        // 11. Housekeeping: STUN refresh, auto day/night, stats.
         if now >= next_stun {
             next_stun = now + Duration::from_secs(if stun.mapped.is_some() { 60 } else { 10 });
             if stun_addr.is_none() {
@@ -493,8 +577,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 let _ = udp.send_to(&stun.request(), a);
             }
         }
-        // Setup mode holds day mode (below); auto switching resumes after.
-        if night_mode == NightMode::Auto && now >= next_light && !setup.active() {
+        // Setup and privacy mode hold day mode; auto switching resumes after.
+        if night_mode == NightMode::Auto && now >= next_light && !setup.active() && !private {
             next_light = now + Duration::from_secs(1);
             if let Some(n) = cam.night() {
                 if let Ok(level) = n.light_level() {
@@ -506,6 +590,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
         stats.maybe_report(now, &peers, rec.as_ref());
+        if let Some(t) = talk_since.filter(|_| now.duration_since(talk_last) > Duration::from_secs(1)) {
+            log::info!("talk: audio stopped after {:.1} s", talk_last.duration_since(t).as_secs_f32());
+            talk_since = None;
+        }
 
         // Setup mode: read a phone's setup code through the lens.
         let event = setup.tick(now, &mut cam, || {
@@ -515,6 +603,13 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         match event {
             Some(crate::setup::Event::Entered) => {
                 log::info!("setup: waiting for a setup code (show it to the camera)");
+                // The lens must see the code: someone pressed the camera's button.
+                if prefs.prefs.privacy {
+                    if let Err(e) = crate::privacy::set(&mut cam, &mut prefs, false) {
+                        log::warn!("privacy: saving the setting: {e}");
+                    }
+                    privacy_changed(false, &mut cam, night_mode, &mut auto, &mut motion, &mut peers);
+                }
                 // Day mode: the IR lights glare off a phone screen's glass.
                 if let Some(n) = cam.night() {
                     let _ = n.set_mode(DayNight::Day);
@@ -528,6 +623,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                     let _ = n.set_mode(if night_mode == NightMode::Night { DayNight::Night } else { DayNight::Day });
                 }
                 auto = AutoDayNight::new(AutoDayNightConfig::default(), DayNight::Day);
+            }
+            Some(crate::setup::Event::Code(_)) if !setup.active() => {
+                // Decoded from a frame queued just before setup mode ended.
+                log::info!("setup: ignoring a code read after setup mode ended");
             }
             Some(crate::setup::Event::Code(code)) => {
                 // Read it: the phone claims the camera over the hub (signaling
@@ -574,7 +673,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
 
-        // 11. Stall watchdog: the encoder has been seen to go silent with no kernel
+        // 12. Stall watchdog: the encoder has been seen to go silent with no kernel
         //     error, and libimp teardown then hangs. Keep the recording, skip the
         //     vendor teardown and exit for the supervisor to restart us. Exiting from
         //     here (not returning) keeps the instance lock until the kernel has closed
@@ -618,12 +717,16 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
 }
 
 /// Wall time of a motion transition, from the loop's monotonic offset.
-fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peers: &mut [Peer]) {
+/// `picture`: a picture for the alert will follow (FromMedia::AlertImage).
+fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peers: &mut [Peer], picture: bool) {
     let wall_now = now_ms();
     match tr {
         MotionTransition::Started { .. } => {
             log::info!("motion: started");
             let _ = sig.tx.send(FromMedia::Event(CameraEvent::MotionStarted { at_ms: wall_now }));
+            if !picture {
+                let _ = sig.tx.send(FromMedia::AlertImage { at_ms: wall_now, jpeg: None });
+            }
             for p in peers.iter_mut() {
                 p.send_control(&ControlFrame::new(ControlMsg::Motion { active: true }));
             }
@@ -639,7 +742,22 @@ fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peer
             for p in peers.iter_mut() {
                 p.send_control(&ControlFrame::new(ControlMsg::Motion { active: false }));
             }
+            // (The motion tick clears the boxes itself once the event is over.)
         }
+    }
+}
+
+/// After privacy mode turned on or off: night lights, the tracker (the motor
+/// just moved), and every viewer told.
+fn privacy_changed(on: bool, cam: &mut PanV3, night_mode: NightMode, auto: &mut AutoDayNight, motion: &mut MotionCtl, peers: &mut [Peer]) {
+    if let Some(n) = cam.night() {
+        let _ = n.set_mode(if night_mode == NightMode::Night && !on { DayNight::Night } else { DayNight::Day });
+    }
+    *auto = AutoDayNight::new(AutoDayNightConfig::default(), DayNight::Day);
+    motion.manual(Instant::now());
+    let msg = ControlFrame::new(ControlMsg::Privacy { on });
+    for p in peers.iter_mut() {
+        p.send_control(&msg);
     }
 }
 
@@ -659,8 +777,11 @@ fn drop_revoked(peers: &mut Vec<Peer>, revoked: &[String]) {
 
 struct Ctx<'a> {
     rec_dir: Option<&'a std::path::Path>,
+    rec_key: Option<&'a wb_media::RecordingKey>,
     viewers: ViewerCounts,
     recording: bool,
+    /// Serves thumbnails, when recordings have them.
+    thumbs: Option<&'a ThumbServer>,
 }
 
 /// Connected viewer streams, by what they are watching.
@@ -692,6 +813,8 @@ fn control(
     peer: &mut Peer,
     night_mode: &mut NightMode,
     auto: &mut AutoDayNight,
+    motion: &mut MotionCtl,
+    prefs: &mut PrefsFile,
     ctx: &Ctx,
     trust: &SharedTrust,
     actions: &mut Vec<Action>,
@@ -705,15 +828,33 @@ fn control(
     let id = frame.id;
     let ok = || vec![ControlFrame::ok(id)];
     let fail = |code, msg: String| vec![ControlFrame::err(id, code, msg)];
+    let private = || fail(ErrorCode::Unavailable, "privacy mode is on".into());
     match frame.msg {
+        ControlMsg::Ptz { .. } | ControlMsg::PtzStop if prefs.prefs.privacy => private(),
         ControlMsg::Ptz { pan, tilt } => match cam.ptz() {
-            Some(p) => p.move_by(pan, tilt).map_or_else(|e| fail(ErrorCode::Internal, e.to_string()), |_| ok()),
+            Some(p) => {
+                motion.manual(Instant::now());
+                p.move_by(pan, tilt).map_or_else(|e| fail(ErrorCode::Internal, e.to_string()), |_| ok())
+            }
             None => fail(ErrorCode::Unavailable, "no PTZ".into()),
         },
         ControlMsg::PtzStop => match cam.ptz() {
-            Some(p) => p.stop().map_or_else(|e| fail(ErrorCode::Internal, e.to_string()), |_| ok()),
+            Some(p) => {
+                motion.manual(Instant::now());
+                p.stop().map_or_else(|e| fail(ErrorCode::Internal, e.to_string()), |_| ok())
+            }
             None => fail(ErrorCode::Unavailable, "no PTZ".into()),
         },
+        ControlMsg::SetTracking { on } => {
+            if cam.ptz().is_none() || cam.motion().is_none() {
+                return fail(ErrorCode::Unavailable, "this camera can't track motion (no PTZ or motion detection)".into());
+            }
+            motion.set_tracking(on);
+            prefs.prefs.tracking = on;
+            prefs.save().map_or_else(|e| fail(ErrorCode::Internal, format!("saving the setting: {e}")), |_| ok())
+        }
+        ControlMsg::SetPrivacy { on } => crate::privacy::set(cam, prefs, on)
+            .map_or_else(|e| fail(ErrorCode::Internal, format!("privacy mode is {}, but saving the setting failed: {e}", if on { "on" } else { "off" })), |_| ok()),
         ControlMsg::Night { mode } => {
             let Some(n) = cam.night() else { return fail(ErrorCode::Unavailable, "no night vision".into()) };
             *night_mode = mode;
@@ -728,6 +869,10 @@ fn control(
                 NightMode::Day => DayNight::Day,
                 NightMode::Night => DayNight::Night,
             };
+            // Privacy mode keeps the lights off; the new mode applies when it ends.
+            if prefs.prefs.privacy {
+                return ok();
+            }
             n.set_mode(apply).map_or_else(|e| fail(ErrorCode::Internal, e.to_string()), |_| ok())
         }
         ControlMsg::GetState => {
@@ -749,6 +894,9 @@ fn control(
                 talkback: cam.speaker().is_some(),
                 viewers: ctx.viewers.live.saturating_add(ctx.viewers.playback),
                 playback_viewers: ctx.viewers.playback,
+                tracking: (cam.ptz().is_some() && cam.motion().is_some()).then(|| motion.tracking()),
+                thumbnails: ctx.thumbs.is_some(),
+                privacy: prefs.prefs.privacy,
             };
             vec![ControlFrame::reply_to(id, ControlMsg::State { state })]
         }
@@ -772,7 +920,7 @@ fn control(
             }
             // Opening and seeking read the SD card: done on the feed's thread. The
             // ack goes out when it reports Opened (or the error), see the pump.
-            match Feed::start(dir.to_path_buf(), start_ms, speed, id) {
+            match Feed::start(dir.to_path_buf(), ctx.rec_key.cloned(), start_ms, speed, id) {
                 Ok(feed) => {
                     log::info!("peer {}: playback from {start_ms} at {speed}x", peer.session);
                     peer.playback = Some(feed); // replaces (ends) any previous playback
@@ -793,6 +941,17 @@ fn control(
         }
         ControlMsg::Live => {
             peer.playback = None;
+            ok()
+        }
+        ControlMsg::Thumbs { req, times_ms, tolerance_ms } => {
+            let Some(srv) = ctx.thumbs else { return fail(ErrorCode::Unavailable, "recordings have no thumbnails".into()) };
+            if peer.thumbs.is_none() {
+                return fail(ErrorCode::BadRequest, "no thumbs data channel".into());
+            }
+            if times_ms.len() > wb_proto::MAX_THUMBS {
+                return fail(ErrorCode::BadRequest, format!("at most {} times", wb_proto::MAX_THUMBS));
+            }
+            srv.request(ThumbRequest { device: peer.device.clone(), session: peer.session.clone(), req, times_ms, tolerance_ms });
             ok()
         }
         ControlMsg::ListDevices => {

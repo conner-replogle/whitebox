@@ -28,6 +28,22 @@ path = "src/bin/hwtest.rs"
 name = "mediabench"
 path = "src/bin/mediabench.rs"
 
+[[bin]]
+name = "motionmap"
+path = "src/bin/motionmap.rs"
+
+[[bin]]
+name = "ptzcal"
+path = "src/bin/ptzcal.rs"
+
+[[bin]]
+name = "thumbtest"
+path = "src/bin/thumbtest.rs"
+
+[[bin]]
+name = "bootseq"
+path = "src/bin/bootseq.rs"
+
 [dependencies]
 wb-core = { path = "../wb-core" }
 wb-device-t31 = { path = "../wb-device-t31" }

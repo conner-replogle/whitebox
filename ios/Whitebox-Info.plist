@@ -13,6 +13,8 @@
 			</array>
 		</dict>
 	</array>
+	<key>WBKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)sh.whitebox.shared</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

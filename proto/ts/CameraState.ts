@@ -14,4 +14,16 @@ viewers: number,
 /**
  * Of `viewers`, how many are watching a recording rather than live.
  */
-playback_viewers: number, };
+playback_viewers: number, 
+/**
+ * Motion tracking on or off; absent if the camera can't track.
+ */
+tracking?: boolean | null, 
+/**
+ * Recordings have thumbnails ([`ControlMsg::Thumbs`]).
+ */
+thumbnails: boolean, 
+/**
+ * Privacy mode is on ([`ControlMsg::SetPrivacy`]).
+ */
+privacy: boolean, };

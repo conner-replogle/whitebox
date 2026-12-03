@@ -3,9 +3,28 @@ import Observation
 import SwiftUI
 import WhiteboxKit
 
+/// Push registration, and starting the home geofence early: a geofence event
+/// can launch the app in the background, with no scene.
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        Alerts.shared.start()
+        return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        Alerts.shared.didRegister(token: deviceToken)
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        Alerts.shared.didFailToRegister(error)
+    }
+}
+
 @main
 struct WhiteboxApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
+    @State private var alerts = Alerts.shared
     @State private var photos = PhotoStore()
     @State private var lock = AppLock()
     @Environment(\.scenePhase) private var phase
@@ -16,6 +35,7 @@ struct WhiteboxApp: App {
                 .environment(model)
                 .environment(photos)
                 .environment(lock)
+                .environment(alerts)
                 .preferredColorScheme(.dark)
                 .tint(.accentColor)
                 .onOpenURL { model.open(url: $0) }
@@ -23,6 +43,7 @@ struct WhiteboxApp: App {
         .onChange(of: phase, initial: true) { _, p in
             model.setActive(p == .active)
             lock.scene(p)
+            if p == .active { alerts.becameActive() }
         }
     }
 }

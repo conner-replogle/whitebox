@@ -16,7 +16,7 @@ mod video;
 use wb_core::{Result, VideoCodec};
 
 pub use audio::{AudioSettings, PanV3Mic, PanV3PcmFrame, PanV3Speaker};
-pub use motion::{MotionSettings, PanV3Motion};
+pub use motion::{MotionSettings, PanV3Motion, THUMB_QUALITY};
 pub use night::PanV3Night;
 pub use owners::{audio_owners, hardware_owners};
 pub use ptz::PanV3Ptz;

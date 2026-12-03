@@ -6,11 +6,12 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::container::{read_index, Reader};
+use crate::container::{read_index, Reader, RecordingKey};
 use crate::store::{index_path, list_segments, Segment};
 use crate::MediaFrame;
 
 pub struct Player {
+    key: Option<RecordingKey>,
     segs: Vec<Segment>,
     idx: usize,
     reader: Reader,
@@ -40,14 +41,16 @@ fn seek(reader: &mut Reader, seg: &Segment, first_pts: u64, offset_us: u64) -> i
 
 impl Player {
     /// Start at wall time `start_ms`. `Ok(None)` if nothing is recorded at or after it.
-    pub fn open(dir: &Path, start_ms: u64, speed: f32, now: Instant) -> io::Result<Option<Player>> {
+    /// `key` opens sealed segments.
+    pub fn open(dir: &Path, key: Option<RecordingKey>, start_ms: u64, speed: f32, now: Instant) -> io::Result<Option<Player>> {
         let segs = list_segments(dir);
         let Some(idx) = segs.iter().position(|s| s.end_ms > start_ms) else { return Ok(None) };
-        let mut reader = Reader::open(&segs[idx].path)?;
+        let mut reader = Reader::open_sealed(&segs[idx].path, key.as_ref())?;
         let offset_us = start_ms.saturating_sub(segs[idx].start_ms) * 1000;
         let seg_first_pts = first_pts(&mut reader)?;
         seek(&mut reader, &segs[idx], seg_first_pts, offset_us)?;
         let mut p = Player {
+            key,
             segs,
             idx,
             reader,
@@ -76,7 +79,7 @@ impl Player {
     fn advance(&mut self, now: Instant) -> bool {
         while self.idx + 1 < self.segs.len() {
             self.idx += 1;
-            if let Ok(mut r) = Reader::open(&self.segs[self.idx].path) {
+            if let Ok(mut r) = Reader::open_sealed(&self.segs[self.idx].path, self.key.as_ref()) {
                 if let Ok(p) = first_pts(&mut r) {
                     self.seg_first_pts = p;
                     self.reader = r;
@@ -227,10 +230,52 @@ mod tests {
     }
 
     #[test]
+    fn sealed_segments_need_the_key() {
+        use crate::container::RecordingKey;
+        let dir = tmpdir("sealed");
+        let key = RecordingKey::generate();
+        let path = dir.join("1000000-1003000.wbrec");
+        let h = Header { h265: false, width: 1920, height: 1080, start_wall_ms: 1_000_000 };
+        let mut w = Writer::new_sealed(File::create(&path).unwrap(), &h, Some(&key)).unwrap();
+        let written = frames(3, 0);
+        for f in &written {
+            w.write(f).unwrap();
+        }
+        crate::container::write_index(&crate::store::index_path(&dir, 1_000_000), w.keyframes()).unwrap();
+        w.finish().unwrap();
+
+        // With the key: every frame back, exactly.
+        let mut r = Reader::open_sealed(&path, Some(&key)).unwrap();
+        assert!(r.is_sealed());
+        let read: Vec<MediaFrame> = std::iter::from_fn(|| r.next_frame()).collect();
+        assert_eq!(read.len(), written.len());
+        assert!(read.iter().zip(&written).all(|(a, b)| a.data == b.data && a.pts_us == b.pts_us && a.keyframe == b.keyframe));
+        // No plaintext on the card: the frames are runs of one byte value.
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.windows(40).any(|w| w.iter().all(|&b| b == 0xAA)), "audio payload in the clear");
+        // Headers still readable without the key (indexing, salvage).
+        assert_eq!(Reader::open(&path).unwrap().keyframe_offsets().unwrap().len(), 3);
+        // Without it, or with another key: no frames.
+        assert!(Reader::open(&path).unwrap().next_frame().is_none());
+        assert!(Reader::open_sealed(&path, Some(&RecordingKey::generate())).unwrap().next_frame().is_none());
+        // A flipped bit in a frame is caught.
+        let mut tampered = bytes.clone();
+        tampered[(crate::container::HEADER_LEN + crate::container::REC_HEADER_LEN + 5) as usize] ^= 1;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(Reader::open_sealed(&path, Some(&key)).unwrap().next_frame().is_none());
+        std::fs::write(&path, &bytes).unwrap();
+        // Playback seeks through the index and decrypts.
+        let t0 = Instant::now();
+        let mut p = Player::open(&dir, Some(key), 1_001_500, 1.0, t0).unwrap().unwrap();
+        let f = p.poll(t0).expect("a frame");
+        assert!(f.keyframe && f.pts_us == 30 * 33_333 && f.data == vec![30u8; 100], "{} {}", f.keyframe, f.pts_us);
+    }
+
+    #[test]
     fn seeks_to_keyframe_at_or_before_target() {
         let dir = tmpdir("seek");
         write_segment(&dir, 1_000_000, 5, 0);
-        let mut p = Player::open(&dir, 1_002_500, 1.0, Instant::now()).unwrap().unwrap();
+        let mut p = Player::open(&dir, None, 1_002_500, 1.0, Instant::now()).unwrap().unwrap();
         let f = p.poll(Instant::now()).unwrap();
         assert!(f.keyframe && f.kind == FrameKind::Video);
         assert_eq!(f.pts_us, 2 * 30 * 33_333); // keyframe at 2.0 s, not 2.5 s
@@ -242,7 +287,7 @@ mod tests {
         let dir = tmpdir("time");
         write_segment(&dir, 1_000_000, 4, 0);
         let t0 = Instant::now();
-        let mut p = Player::open(&dir, 1_000_000, 1.0, t0).unwrap().unwrap();
+        let mut p = Player::open(&dir, None, 1_000_000, 1.0, t0).unwrap().unwrap();
         let count = |p: &mut Player, at: Instant| std::iter::from_fn(|| p.poll(at)).filter(|f| f.kind == FrameKind::Video).count();
         assert_eq!(count(&mut p, t0 + Duration::from_millis(990)), 30); // frames 0..=29
         p.pause(t0 + Duration::from_secs(1));
@@ -259,7 +304,7 @@ mod tests {
         write_segment(&dir, 1_000_000, 1, 0);
         write_segment(&dir, 1_001_000, 1, 1_000_000);
         let t0 = Instant::now();
-        let mut p = Player::open(&dir, 0, 16.0, t0).unwrap().unwrap();
+        let mut p = Player::open(&dir, None, 0, 16.0, t0).unwrap().unwrap();
         let mut video = 0;
         let mut t = t0;
         while !p.is_done() && video < 1000 {
@@ -392,6 +437,34 @@ mod tests {
     }
 
     #[test]
+    fn thumbnails_follow_their_segment() {
+        let dir = tmpdir("thumbs");
+        let key = crate::RecordingKey::generate();
+        let rec = Recorder::spawn(RecorderConfig { key: Some(key.clone()), ..RecorderConfig::new(dir.clone(), Duration::from_secs(60), u64::MAX) })
+            .unwrap();
+        // Before the first keyframe no segment is open: dropped.
+        rec.thumbnail(1, 0, b"too early".to_vec());
+        std::thread::sleep(Duration::from_millis(20));
+        let mut fs = frames(2, 0).into_iter();
+        rec.send(fs.next().unwrap());
+        rec.thumbnail(crate::now_ms(), crate::thumbs::MOTION, b"jpeg".to_vec());
+        for f in fs {
+            rec.send(f);
+        }
+        drop(rec);
+        let segs = list_segments(&dir);
+        assert_eq!(segs.len(), 1);
+        let path = crate::thumbs::thumbs_path(segs[0].path.parent().unwrap(), segs[0].start_ms);
+        let entries = crate::thumbs::list(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].flags, crate::thumbs::MOTION);
+        assert_eq!(crate::thumbs::read(&path, Some(&key), &entries[0]).unwrap(), b"jpeg");
+        // Retired with the segment.
+        assert_eq!(enforce_budget(&dir, 0), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn index_seek_matches_scan_seek() {
         let dir = tmpdir("idxseek");
         let bucket = crate::store::bucket_dir(&dir, 5_000_000);
@@ -407,7 +480,7 @@ mod tests {
         w.finish().unwrap();
         let now = Instant::now();
         for at in [5_000_000u64, 5_001_500, 5_003_999, 5_004_900] {
-            let mut p = Player::open(&dir, at, 1.0, now).unwrap().unwrap();
+            let mut p = Player::open(&dir, None, at, 1.0, now).unwrap().unwrap();
             let via_index = p.poll(now).unwrap();
             let mut r = Reader::open(&path).unwrap();
             r.seek_keyframe((at - 5_000_000) * 1000).unwrap();

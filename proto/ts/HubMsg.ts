@@ -2,6 +2,7 @@
 import type { CameraPresence } from "./CameraPresence";
 import type { ErrorCode } from "./ErrorCode";
 import type { HubDevice } from "./HubDevice";
+import type { PushEnv } from "./PushEnv";
 import type { Role } from "./Role";
 
 export type HubMsg = { "type": "hello", role: Role, 
@@ -28,4 +29,12 @@ enc: string,
 /**
  * HPKE ciphertext of `signature ‖ body` (b64u).
  */
-ct: string, } | { "type": "devices", devices: Array<HubDevice>, } | { "type": "setup_hello", hello: string, } | { "type": "unknown" };
+ct: string, } | { "type": "devices", devices: Array<HubDevice>, } | { "type": "setup_hello", hello: string, } | { "type": "guests", open: boolean, } | { "type": "push", 
+/**
+ * APNs device token (hex).
+ */
+token: string, env: PushEnv, 
+/**
+ * The camera's key id: the phone picks the key to open `payload` with.
+ */
+camera: string, payload: string, } | { "type": "push_failed", device: string, status: number, reason: string, gone: boolean, } | { "type": "presence", device: string, blob: string, } | { "type": "alert_image", image: string, blob: string, } | { "type": "unknown" };

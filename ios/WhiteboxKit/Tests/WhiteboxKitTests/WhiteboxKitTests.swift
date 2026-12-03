@@ -165,7 +165,7 @@ func party(_ k: SoftwareKeys) -> Party {
                 camera: party(cam), device: party(dev),
                 safety: Trust.safetyCode(cameraSigPub: cam.sigPub, deviceSigPub: dev.sigPub),
                 boxes: boxes,
-                hub_auth: HubAuthVector(token: try HubAuth.token(keys: dev, nowMs: t), device_id: dev.id, t: t),
+                hub_auth: HubAuthVector(token: try HubAuth.token(keys: dev, camera: "pan", purpose: .ws, nowMs: t), device_id: dev.id, t: t),
                 setup_code: SetupCode(secret: Data(repeating: 7, count: 16).base64URL,
                                       wifi: .init(ssid: "the Matrix: ☕", password: "pa:ss%w0rd!")).text,
                 setup_hello: nil
@@ -177,6 +177,43 @@ func party(_ k: SoftwareKeys) -> Party {
         let v = try JSONDecoder().decode(Vectors.self, from: Data(contentsOf: path))
         _ = try load(v.camera)
         #expect(v.boxes.count == 4)
+    }
+
+    /// The camera's push note (crates/wb-trust push.rs): open it, and seal the
+    /// same bytes with the same nonce to the same payload.
+    @Test func pushVector() throws {
+        struct V: Decodable { var key, camera, nonce, note, payload, device, presence, presence_blob, image_id, image_key, image_jpeg, image_blob: String }
+        let v = try JSONDecoder().decode(V.self, from: Data(contentsOf: fixtures.appending(path: "crypto/push.json")))
+        let key = try #require(Data(base64URL: v.key))
+        let note = try PushBox.open(key: key, camera: v.camera, payload: v.payload)
+        #expect(note.name == "Front door ☕" && note.kind == "motion" && note.atMs == 1_764_547_200_000)
+        #expect(try PushBox.seal(key: key, camera: v.camera, note: Data(v.note.utf8), nonce: Data(base64URL: v.nonce)!) == v.payload)
+        #expect(throws: TrustError.self) { try PushBox.open(key: key, camera: "another", payload: v.payload) }
+        #expect(throws: TrustError.self) { try PushBox.open(key: Data(repeating: 1, count: 32), camera: v.camera, payload: v.payload) }
+        // Presence: the camera opens what this seals (same bytes as Rust's).
+        #expect(v.presence == #"{"home":true,"ts":1764547200123}"#)
+        #expect(try PushBox.sealPresence(key: key, device: v.device, home: true, ts: 1_764_547_200_123, nonce: Data(base64URL: v.nonce)!) == v.presence_blob)
+        // The alert's picture: the note carries its id and key; it opens only for this alert.
+        let img = try #require(note.img)
+        #expect(img.id == v.image_id && img.key == v.image_key)
+        let blob = try #require(Data(base64URL: v.image_blob))
+        #expect(try AlertImage.open(img, camera: v.camera, atMs: note.atMs, blob: blob) == Data(base64URL: v.image_jpeg))
+        #expect(throws: TrustError.self) { try AlertImage.open(img, camera: v.camera, atMs: note.atMs + 1, blob: blob) }
+        #expect(throws: TrustError.self) { try AlertImage.open(img, camera: "another", atMs: note.atMs, blob: blob) }
+        #expect(throws: TrustError.self) { try AlertImage.open(img, camera: v.camera, atMs: note.atMs, blob: blob.dropLast()) }
+    }
+
+    @Test func thumbReply() throws {
+        var b = Data([1, 0, 1, 0, 7, 0, 0, 0])
+        b += withUnsafeBytes(of: UInt64(1_764_547_200_000).littleEndian) { Data($0) }
+        b += withUnsafeBytes(of: UInt64(1_764_547_201_234).littleEndian) { Data($0) }
+        b += Data([0xff, 0xd8])
+        let r = try #require(ThumbReply(b))
+        #expect(r.req == 7 && r.askedMs == 1_764_547_200_000 && r.wallMs == 1_764_547_201_234 && r.motion && r.jpeg == Data([0xff, 0xd8]))
+        var none = b.prefix(24)
+        none[1] = 1
+        #expect(try #require(ThumbReply(none)).jpeg == nil)
+        #expect(ThumbReply(b.prefix(10)) == nil)
     }
 
     @Test func safetyCodeFormat() {
@@ -196,10 +233,26 @@ func party(_ k: SoftwareKeys) -> Party {
         #expect(again.camera.id == cam.id)
     }
 
+    @Test func plainHTTPRelaysAreRefused() {
+        let cam = SoftwareKeys()
+        let link = WhiteboxLink(kind: .join, server: URL(string: "http://dash.whitebox.sh")!, hubID: "pan", name: "Cam",
+                                sigPub: cam.sigPub, kemPub: cam.kemPub, secret: Data.random(16).base64URL, invitedBy: nil)
+        #expect(WhiteboxLink(url: link.url) == nil)
+    }
+
     @Test func setupCodeIsSmall() {
         let code = SetupCode(wifi: .init(ssid: "a-typical-network", password: "correcthorsebattery"))
         #expect(code.text.hasPrefix("WB2:"))
         #expect(code.text.count <= 70)
         #expect(SetupCode(wifi: nil).text.count == 26)
+    }
+
+    @Test func wifiRuleMatchesTheCamera() {
+        #expect(SetupCode.Wifi(ssid: "home", password: "correcthorse").isValid)
+        #expect(SetupCode.Wifi(ssid: "Café ☕ 5G", password: "p@ss w\"rd").isValid)
+        for (ssid, pass) in [("x\"\nctrl_interface=/tmp", "correcthorse"), ("back\\slash", "correcthorse"), ("-oops", "correcthorse"),
+                             ("home", "-correcthorse"), ("home", "pass\nword1"), ("home", "pässwörd1"), ("home", "")] {
+            #expect(!SetupCode.Wifi(ssid: ssid, password: pass).isValid, "\(ssid) \(pass)")
+        }
     }
 }

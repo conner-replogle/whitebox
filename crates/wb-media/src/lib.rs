@@ -15,11 +15,13 @@ pub mod container;
 pub mod player;
 pub mod recorder;
 pub mod store;
+pub mod thumbs;
 
-pub use container::{Reader, Writer};
+pub use container::{Reader, RecordingKey, Writer};
 pub use player::Player;
 pub use recorder::{Recorder, RecorderConfig, RecorderStats};
 pub use store::{list_events, list_segments, MotionBookmark, Segment};
+pub use thumbs::ThumbIndex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {

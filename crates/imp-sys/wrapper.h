@@ -20,5 +20,6 @@
 #include <imp/imp_encoder.h>
 #include <imp/imp_ivs.h>
 #include <imp/imp_ivs_move.h>
+#include <imp/imp_ivs_base_move.h>
 #include <imp/imp_audio.h>
 #include <imp/imp_osd.h>

@@ -7,11 +7,13 @@
 //! (docs/security.md). This thread opens and seals them, so the P-256 work
 //! (tens of ms on the camera's core) never stalls video. It also runs the
 //! pairing and join policy (`wb_trust::Trust`, shared with the media loop for
-//! the owner commands on the control channel).
+//! the owner commands on the control channel), and decides which phones get
+//! a push alert when motion starts (notify.rs).
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -19,10 +21,56 @@ use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
 use tungstenite::Message;
-use wb_proto::{CameraEvent, ErrorCode, HubFrame, HubMsg, PendingJoin, Role, SealedMsg};
+use wb_proto::{CameraEvent, ErrorCode, HubFrame, HubMsg, PendingJoin, PushKind, PushNote, Role, SealedMsg};
 use wb_trust::{Action, Incoming, Trust};
 
+use crate::notify::Notify;
+
 pub type SharedTrust = Arc<Mutex<Trust>>;
+
+/// The largest hub frame we accept. Sealed SDP is a few KiB; anything near
+/// this is hostile (a guest's box is relayed as is), and holding several
+/// copies of a huge one would exhaust the camera's memory.
+const MAX_FRAME: usize = 256 * 1024;
+
+/// Boxes from senders that aren't paired devices (guests asking to join or
+/// claiming the camera) cost the camera an ECDH to open and more to answer.
+/// A token bucket bounds that work: a burst of `GUEST_BURST`, then one box
+/// every `GUEST_REFILL`. A real join or claim needs one or two.
+const GUEST_BURST: f64 = 6.0;
+const GUEST_REFILL: Duration = Duration::from_secs(2);
+/// The same for boxes the hub says come from paired devices. The hub stamps
+/// `from`, and a hostile hub could stamp a paired id on junk to make us open
+/// it; this bounds that too. Phones send an offer and a hangup per view, far
+/// below it.
+const PAIRED_BURST: f64 = 20.0;
+const PAIRED_REFILL: Duration = Duration::from_secs(1);
+
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+    burst: f64,
+    refill: Duration,
+}
+
+impl Bucket {
+    fn new(burst: f64, refill: Duration) -> Self {
+        Self { tokens: burst, at: Instant::now(), burst, refill }
+    }
+
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.at).as_secs_f64() / self.refill.as_secs_f64();
+        self.tokens = (self.tokens + refill).min(self.burst);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum ToMedia {
@@ -44,7 +92,21 @@ pub enum FromMedia {
     /// Results of an owner command on the control channel (`Revoked` and
     /// `JoinRequested` already handled by the media loop).
     Actions(Vec<Action>),
+    /// The picture for the alerts about the motion that started at `at_ms`
+    /// (`None`: there won't be one). Alerts wait for it, briefly.
+    AlertImage { at_ms: u64, jpeg: Option<Vec<u8>> },
 }
+
+/// Alerts held back for their picture: the media loop takes it a moment
+/// after motion starts (so whatever moved is in view).
+struct PendingAlert {
+    at_ms: u64,
+    due: Vec<(String, crate::notify::Entry)>,
+    deadline: Instant,
+}
+
+/// Alerts go out without a picture if none came by then.
+const ALERT_IMAGE_WAIT: Duration = Duration::from_secs(3);
 
 /// The media loop's end of signaling.
 pub struct Signaling {
@@ -69,7 +131,7 @@ impl Signaling {
     }
 }
 
-pub fn spawn(server: &str, token: String, capabilities: Vec<String>, trust: SharedTrust) -> std::io::Result<Signaling> {
+pub fn spawn(server: &str, token: String, capabilities: Vec<String>, trust: SharedTrust, notify: PathBuf) -> std::io::Result<Signaling> {
     let (to_media_tx, to_media_rx) = mpsc::channel();
     let (from_media_tx, from_media_rx) = mpsc::channel();
     let (wake_rx, wake_tx) = UnixStream::pair()?;
@@ -90,6 +152,11 @@ pub fn spawn(server: &str, token: String, capabilities: Vec<String>, trust: Shar
             to_media: to_media_tx,
             from_media: from_media_rx,
             wake: wake_tx,
+            guests: Bucket::new(GUEST_BURST, GUEST_REFILL),
+            paired: Bucket::new(PAIRED_BURST, PAIRED_REFILL),
+            guests_open: None,
+            notify: Notify::load(Some(notify)),
+            pending_alert: None,
         };
         s.run();
     })?;
@@ -107,6 +174,15 @@ struct Worker {
     to_media: Sender<ToMedia>,
     from_media: Receiver<FromMedia>,
     wake: UnixStream,
+    /// Budget for boxes from senders that aren't paired devices.
+    guests: Bucket,
+    /// Budget for boxes from (what the hub says are) paired devices.
+    paired: Bucket,
+    /// What the hub was last told about guests (`None`: nothing yet on this socket).
+    guests_open: Option<bool>,
+    /// Phones' push settings and presence.
+    notify: Notify,
+    pending_alert: Option<PendingAlert>,
 }
 
 type Ws = tungstenite::WebSocket<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
@@ -141,7 +217,10 @@ impl Worker {
         tcp.set_nodelay(true).ok();
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| format!("tls name: {e}"))?;
         let conn = rustls::ClientConnection::new(self.tls.clone(), name).map_err(|e| format!("tls: {e}"))?;
-        let (mut ws, resp) = tungstenite::client::client(req, rustls::StreamOwned::new(conn, tcp))
+        let config = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MAX_FRAME))
+            .max_frame_size(Some(MAX_FRAME));
+        let (mut ws, resp) = tungstenite::client::client_with_config(req, rustls::StreamOwned::new(conn, tcp), Some(config))
             .map_err(|e| format!("websocket: {e}"))?;
         log::info!("signaling: connected to {} ({})", self.url, resp.status());
         // Short read timeout: lets one thread interleave reads with outbound sends.
@@ -176,7 +255,15 @@ impl Worker {
         let mut deep_pending: Option<(u32, Instant)> = None;
         let mut last_announce = Instant::now();
         self.build = None;
+        self.guests_open = None;
         loop {
+            // Tell the hub when guests become (un)welcome, so it can turn
+            // strangers away before their boxes reach us.
+            let open = self.trust().accepting_guests(wb_media::now_ms());
+            if self.guests_open != Some(open) {
+                ws.send(Message::text(HubFrame::new(HubMsg::Guests { open }).encode())).map_err(|e| format!("send: {e}"))?;
+                self.guests_open = Some(open);
+            }
             // After reading a setup code: hello at its rendezvous until the phone claims us.
             if last_announce.elapsed() > Duration::from_secs(2) {
                 last_announce = Instant::now();
@@ -194,7 +281,20 @@ impl Worker {
                     }
                     Ok(FromMedia::Event(event)) => {
                         let ids: Vec<String> = self.trust().hub_devices().into_iter().map(|d| d.id).collect();
+                        if let CameraEvent::MotionStarted { at_ms } = event {
+                            // An earlier alert still waiting for its picture goes now.
+                            if let Some(old) = self.pending_alert.take() {
+                                self.send_alerts(&mut ws, old, None)?;
+                            }
+                            self.pending_alert = self.alerts_due(&ids, at_ms);
+                        }
                         ids.iter().map(|id| self.to_device(id, SealedMsg::Event { event: event.clone() })).collect()
+                    }
+                    Ok(FromMedia::AlertImage { at_ms, jpeg }) => {
+                        if let Some(p) = self.pending_alert.take_if(|p| p.at_ms == at_ms) {
+                            self.send_alerts(&mut ws, p, jpeg)?;
+                        }
+                        vec![]
                     }
                     Ok(FromMedia::Actions(a)) => a,
                     Err(TryRecvError::Empty) => break,
@@ -203,6 +303,10 @@ impl Worker {
                 for a in actions {
                     self.act(&mut ws, a)?;
                 }
+            }
+            if let Some(p) = self.pending_alert.take_if(|p| Instant::now() >= p.deadline) {
+                log::info!("notify: no picture in time; alerting without one");
+                self.send_alerts(&mut ws, p, None)?;
             }
             if last_rx.elapsed() > DEAD_AFTER {
                 return Err(format!("no traffic from the hub for {:?}; reconnecting", last_rx.elapsed()));
@@ -245,6 +349,75 @@ impl Worker {
         }
     }
 
+    /// Motion started: the phones that want an alert now (they wait for the picture).
+    fn alerts_due(&mut self, paired: &[String], at_ms: u64) -> Option<PendingAlert> {
+        let due = self.notify.motion(Instant::now(), |id| paired.iter().any(|p| p == id));
+        if due.is_empty() {
+            if self.notify.anyone_home(&|id: &str| paired.iter().any(|p| p == id)) {
+                log::info!("notify: someone is home; no alerts");
+            }
+            return None;
+        }
+        Some(PendingAlert { at_ms, due, deadline: Instant::now() + ALERT_IMAGE_WAIT })
+    }
+
+    fn send_alerts(&mut self, ws: &mut Ws, p: PendingAlert, jpeg: Option<Vec<u8>>) -> Result<(), String> {
+        for f in self.alert_frames(p, jpeg) {
+            ws.send(Message::text(f.encode())).map_err(|e| format!("send: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Push frames for `p`'s phones, after the sealed picture for the relay
+    /// (if there is one and any of them wants pictures).
+    fn alert_frames(&mut self, p: PendingAlert, jpeg: Option<Vec<u8>>) -> Vec<HubFrame> {
+        let (camera, name) = {
+            let t = self.trust();
+            let info = t.camera_info();
+            (info.id, info.name)
+        };
+        let mut frames = Vec::new();
+        let img = match jpeg.filter(|_| p.due.iter().any(|(_, e)| e.settings.images)) {
+            Some(jpeg) => match wb_trust::push::seal_alert_image(&camera, p.at_ms, &jpeg) {
+                Ok((r, blob)) => {
+                    frames.push(HubFrame::new(HubMsg::AlertImage { image: r.id.clone(), blob: wb_trust::b64u(&blob) }));
+                    Some(r)
+                }
+                Err(e) => {
+                    log::warn!("notify: picture ({} bytes): {e}", jpeg.len());
+                    None
+                }
+            },
+            None => None,
+        };
+        for (device, e) in p.due {
+            let img = img.clone().filter(|_| e.settings.images);
+            let with = if img.is_some() { " with a picture" } else { "" };
+            let note = PushNote { camera: camera.clone(), name: name.clone(), kind: PushKind::Motion, at_ms: p.at_ms, img };
+            match wb_trust::push::seal_note(&e.settings.key, &note) {
+                Ok(payload) => {
+                    log::info!("notify: alerting {device}{with}");
+                    frames.push(
+                        HubFrame::new(HubMsg::Push { token: e.settings.token, env: e.settings.env, camera: camera.clone(), payload }).to(device),
+                    )
+                }
+                Err(err) => log::warn!("notify: sealing for {device}: {err}"),
+            }
+        }
+        frames
+    }
+
+    /// Alert settings from a paired device.
+    fn on_notify(&mut self, device: &str, settings: wb_proto::NotifySettings) {
+        match crate::notify::check(&settings) {
+            Ok(()) => {
+                log::info!("notify: {device}: {:?}{}", settings.mode, if settings.token.is_empty() { " (no token)" } else { "" });
+                self.notify.set(device, settings);
+            }
+            Err(why) => log::warn!("notify: {device}: refusing settings: {why}"),
+        }
+    }
+
     fn trust(&self) -> std::sync::MutexGuard<'_, Trust> {
         self.trust.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -270,7 +443,9 @@ impl Worker {
                     log::warn!("signaling: no key for {to_id}; dropping {}", kind(&msg));
                     return Ok(());
                 }
-                let sealed = wb_trust::sealed::seal_msg(self.trust().identity(), &to_id, &to_kem_pub, msg, wb_media::now_ms());
+                // Seal without holding the Trust lock (the media loop takes it too).
+                let identity = self.trust().identity();
+                let sealed = wb_trust::sealed::seal_msg(&identity, &to_id, &to_kem_pub, msg, wb_media::now_ms());
                 match sealed {
                     Ok(m) => HubFrame::new(m).to(hub_id),
                     Err(e) => {
@@ -285,6 +460,8 @@ impl Worker {
                 return Ok(());
             }
             Action::Revoked(id) => {
+                let paired: Vec<String> = self.trust().hub_devices().into_iter().map(|d| d.id).collect();
+                self.notify.retain(|d| d != id && paired.iter().any(|p| p == d));
                 self.to_media(ToMedia::Revoked(id));
                 return Ok(());
             }
@@ -308,12 +485,38 @@ impl Worker {
         match frame.msg {
             HubMsg::Sealed { enc, ct } => {
                 let t = Instant::now();
-                let incoming = self.trust().receive(&from, &enc, &ct, wb_media::now_ms());
+                let (paired, accepting, identity) = {
+                    let mut t = self.trust();
+                    (t.device(&from).is_some(), t.accepting_guests(wb_media::now_ms()), t.identity())
+                };
+                // The hub stamps `from`: a paired device's socket is its key id.
+                // Anything else is a guest (or a spoof the signature check
+                // will refuse anyway): open it only if we expect one, and
+                // within the guest budget.
+                if paired {
+                    if !self.paired.take() {
+                        log::warn!("signaling: dropping a box from {from}: too many from paired devices");
+                        return vec![];
+                    }
+                } else {
+                    if !accepting {
+                        log::debug!("signaling: dropping a box from {from}: not expecting a guest");
+                        return vec![];
+                    }
+                    if !self.guests.take() {
+                        log::warn!("signaling: dropping a box from {from}: too many from guests");
+                        return vec![];
+                    }
+                }
+                // Decrypt outside the lock: it is the slow part.
+                let incoming = wb_trust::sealed::open_msg(&identity, &enc, &ct)
+                    .and_then(|(opened, body)| self.trust().receive_opened(&from, opened, body, wb_media::now_ms()));
                 log::debug!("signaling: sealed box from {from} opened in {:?}", t.elapsed());
                 match incoming {
                     Ok(Incoming::Device { device_id, msg }) => match msg {
                         SealedMsg::Offer { session, sdp } => self.to_media(ToMedia::Offer { device: device_id, session, sdp }),
                         SealedMsg::Hangup { session } => self.to_media(ToMedia::Hangup { device: device_id, session }),
+                        SealedMsg::Notify { settings } => self.on_notify(&device_id, settings),
                         other => log::debug!("signaling: ignoring {} from {device_id}", kind(&other)),
                     },
                     Ok(Incoming::Handled(actions)) => return actions,
@@ -329,6 +532,23 @@ impl Worker {
                 return vec![Action::Publish(t.hub_devices())];
             }
             HubMsg::Error { code, message, .. } => log::warn!("signaling: hub error {code:?}: {message}"),
+            HubMsg::Presence { device, blob } => {
+                // Only from paired devices; the blob itself is authenticated.
+                if self.trust().device(&device).is_none() {
+                    return vec![];
+                }
+                match self.notify.presence(&device, &blob) {
+                    Ok(Some(home)) => log::info!("notify: {device} is {}", if home { "home" } else { "away" }),
+                    Ok(None) => {}
+                    Err(e) => log::warn!("notify: presence from {device} refused: {e}"),
+                }
+            }
+            HubMsg::PushFailed { device, status, reason, gone } => {
+                log::warn!("notify: push to {device} failed: {status} {reason}");
+                if gone {
+                    self.notify.token_gone(&device);
+                }
+            }
             HubMsg::Pong | HubMsg::Ping | HubMsg::Cameras { .. } => {}
             other => log::debug!("signaling: ignoring {other:?}"),
         }

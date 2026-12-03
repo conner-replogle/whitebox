@@ -1,13 +1,14 @@
 //! The camera's device registry and its pairing / invite / join / revoke
 //! policy. No I/O except the registry file; time is an input.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use wb_proto::{CameraInfo, ControlMsg, DeviceInfo, DeviceRole, DeviceSummary, ErrorCode, HubDevice, PendingJoin, SealedMsg};
 
 use crate::keys::{point, write_private};
-use crate::sealed::open_msg;
+use crate::sealed::{open_msg, Opened};
 use crate::{b64u, ct_eq, from_b64u, key_id, safety_code, Error, Identity, Result};
 
 /// How many hellos (one every 2 s) the camera sends after reading a setup
@@ -18,6 +19,14 @@ const PENDING_TTL_MS: u64 = 10 * 60 * 1000;
 pub const MAX_INVITES: usize = 3;
 pub const MAX_PENDING: usize = 4;
 const REPLAY_WINDOW: usize = 512;
+/// A paired device's message may be at most this much older (by its own
+/// clock, `ts`) than the newest one seen from it. With the newest times kept
+/// on flash, a box recorded before a restart can't be replayed after it,
+/// when the nonce memory is empty.
+pub const REPLAY_SLACK_MS: u64 = 10 * 60 * 1000;
+/// Save the newest times when one has moved this far since the last save
+/// (spares the flash; a restart forgets at most this much).
+const HIGH_SAVE_STEP_MS: u64 = 5 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Device {
@@ -39,9 +48,15 @@ struct Stored {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SetupPending {
     secret: String,
-    #[serde(skip)]
+    /// Hellos sent. Kept on flash (every [`SETUP_SAVE_EVERY`]), so restarts,
+    /// including the one after a Wi-Fi switch, don't extend the secret's life.
+    #[serde(default)]
     sent: u32,
 }
+
+/// How often (in hellos) the setup state is saved: about every 30 s, to spare
+/// the flash. A restart can extend the setup by at most that much.
+const SETUP_SAVE_EVERY: u32 = 15;
 
 struct Invite {
     secret: [u8; 16],
@@ -78,7 +93,7 @@ pub enum Incoming {
 }
 
 pub struct Trust {
-    identity: Identity,
+    identity: Arc<Identity>,
     name: String,
     hub_id: String,
     path: Option<PathBuf>,
@@ -87,6 +102,9 @@ pub struct Trust {
     pending: Vec<Pending>,
     seen: VecDeque<String>,
     setup: Option<SetupPending>,
+    /// Newest `ts` seen from each paired device, and as last saved.
+    newest: HashMap<String, u64>,
+    newest_saved: HashMap<String, u64>,
 }
 
 impl std::fmt::Debug for Trust {
@@ -104,7 +122,7 @@ impl Trust {
             _ => Stored::default(),
         };
         Ok(Self {
-            identity,
+            identity: Arc::new(identity),
             name: name.into(),
             hub_id: String::new(),
             path: registry,
@@ -113,8 +131,11 @@ impl Trust {
             pending: Vec::new(),
             seen: VecDeque::new(),
             setup: None,
+            newest: HashMap::new(),
+            newest_saved: HashMap::new(),
         }
-        .with_setup_file())
+        .with_setup_file()
+        .with_newest_file())
     }
 
     fn setup_path(&self) -> Option<PathBuf> {
@@ -124,6 +145,42 @@ impl Trust {
     fn with_setup_file(mut self) -> Self {
         self.setup = self.setup_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
         self
+    }
+
+    fn newest_path(&self) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| p.with_file_name("replay.json"))
+    }
+
+    fn with_newest_file(mut self) -> Self {
+        let saved: HashMap<String, u64> =
+            self.newest_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        self.newest = saved.clone();
+        self.newest_saved = saved;
+        self
+    }
+
+    /// Refuse a paired device's message much older than its newest, and
+    /// remember the newest (saved now and then).
+    fn check_newest(&mut self, device: &str, ts: u64) -> Result<()> {
+        let newest = self.newest.get(device).copied().unwrap_or(0);
+        if ts.saturating_add(REPLAY_SLACK_MS) < newest {
+            return Err(Error::Replay);
+        }
+        if ts > newest {
+            self.newest.insert(device.to_string(), ts);
+            let saved = self.newest_saved.get(device).copied().unwrap_or(0);
+            if ts >= saved.saturating_add(HIGH_SAVE_STEP_MS) {
+                let ids: Vec<&str> = self.devices.iter().map(|d| d.info.id.as_str()).collect();
+                self.newest.retain(|id, _| ids.contains(&id.as_str()));
+                if let Some(path) = self.newest_path() {
+                    if let Err(e) = write_private(&path, &serde_json::to_vec(&self.newest).expect("serializes")) {
+                        log::error!("trust: saving replay state: {e}");
+                    }
+                }
+                self.newest_saved = self.newest.clone();
+            }
+        }
+        Ok(())
     }
 
     fn save_setup(&self) {
@@ -140,8 +197,18 @@ impl Trust {
         }
     }
 
-    pub fn identity(&self) -> &Identity {
-        &self.identity
+    /// The camera's keys. A shared handle, so callers can seal and open
+    /// (slow on the camera) without holding the `Trust` lock.
+    pub fn identity(&self) -> Arc<Identity> {
+        self.identity.clone()
+    }
+
+    /// Whether the camera expects a message from a device that isn't paired:
+    /// a claim (it read a setup code) or a join (an invite or a join request
+    /// is open). Otherwise guests' boxes can be dropped without opening them.
+    pub fn accepting_guests(&mut self, now_ms: u64) -> bool {
+        self.expire(now_ms);
+        self.setup.is_some() || !self.invites.is_empty() || !self.pending.is_empty()
     }
 
     /// The camera's id on the hub (from `welcome`).
@@ -187,6 +254,12 @@ impl Trust {
     /// Open, authenticate and dispatch a sealed box that `from_hub` sent.
     pub fn receive(&mut self, from_hub: &str, enc: &str, ct: &str, now_ms: u64) -> Result<Incoming> {
         let (opened, body) = open_msg(&self.identity, enc, ct)?;
+        self.receive_opened(from_hub, opened, body, now_ms)
+    }
+
+    /// [`Trust::receive`] for a box already decrypted with
+    /// [`crate::sealed::open_msg`] (outside the lock): authenticate and dispatch.
+    pub fn receive_opened(&mut self, from_hub: &str, opened: Opened, body: wb_proto::SealedBody, now_ms: u64) -> Result<Incoming> {
         let self_signed = match &body.msg {
             SealedMsg::Join { device, .. } | SealedMsg::Claim { device, .. } => Some(device.clone()),
             _ => None,
@@ -216,7 +289,10 @@ impl Trust {
         match body.msg {
             SealedMsg::Claim { secret, device } => Ok(Incoming::Handled(self.claim_by(from_hub, &secret, device, now_ms))),
             SealedMsg::Join { secret, device } => Ok(Incoming::Handled(self.join(from_hub, &secret, device, now_ms))),
-            msg => Ok(Incoming::Device { device_id: body.from, msg }),
+            msg => {
+                self.check_newest(&body.from, body.ts)?;
+                Ok(Incoming::Device { device_id: body.from, msg })
+            }
         }
     }
 
@@ -280,7 +356,11 @@ impl Trust {
             return None;
         }
         s.sent += 1;
+        let save = s.sent % SETUP_SAVE_EVERY == 0;
         let secret = s.secret.clone();
+        if save {
+            self.save_setup();
+        }
         let to = format!("rv:{}", crate::setup::rendezvous(&secret).ok()?);
         Some((to, crate::setup::seal_hello(&secret, &self.camera_info()).ok()?))
     }
@@ -456,9 +536,11 @@ impl Trust {
             return Err(Error::Denied("can't remove the only owner".into()));
         }
         self.devices.retain(|x| x.info.id != device_id);
-        let mut actions = self.save_and_publish();
-        actions.push(Action::Revoked(device_id.to_string()));
-        actions.push(Self::reply(device_id, &d.info, SealedMsg::Revoked));
+        // Tell the device before publishing: the hub closes a socket as soon
+        // as its device leaves the registry, and the phone forgets the camera
+        // only on this sealed message (never on a relay refusal).
+        let mut actions = vec![Action::Revoked(device_id.to_string()), Self::reply(device_id, &d.info, SealedMsg::Revoked)];
+        actions.extend(self.save_and_publish());
         log::info!("trust: {me} removed {} ({device_id})", d.info.name);
         Ok(actions)
     }
@@ -500,6 +582,12 @@ mod tests {
         }
         fn send(&self, cam: &Trust, msg: SealedMsg) -> (String, String) {
             let HubMsg::Sealed { enc, ct } = seal_msg(&self.id, &cam.identity.id(), cam.identity.kem_pub(), msg, 1).unwrap() else {
+                unreachable!()
+            };
+            (enc, ct)
+        }
+        fn send_at(&self, cam: &Trust, msg: SealedMsg, ts: u64) -> (String, String) {
+            let HubMsg::Sealed { enc, ct } = seal_msg(&self.id, &cam.identity.id(), cam.identity.kem_pub(), msg, ts).unwrap() else {
                 unreachable!()
             };
             (enc, ct)
@@ -552,6 +640,34 @@ mod tests {
     }
 
     #[test]
+    fn guests_are_expected_only_with_something_open() {
+        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        assert!(!cam.accepting_guests(0));
+        cam.start_setup(SECRET.into()).unwrap();
+        assert!(cam.accepting_guests(0), "a read setup code waits for its claim");
+        let (mut cam, owner) = paired_owner();
+        assert!(!cam.accepting_guests(2000), "set up, nothing open");
+        cam.create_invite(&owner.id.id(), 2000).unwrap();
+        assert!(cam.accepting_guests(2000));
+        assert!(!cam.accepting_guests(2000 + INVITE_TTL_MS), "the invite expired");
+    }
+
+    #[test]
+    fn a_removed_device_is_told_before_the_hub_drops_it() {
+        let (mut cam, owner) = paired_owner();
+        let (secret, _) = cam.create_invite(&owner.id.id(), 2000).unwrap();
+        let member = Phone::new("member");
+        let (enc, ct) = member.send(&cam, SealedMsg::Join { secret, device: member.info() });
+        let a = handled(cam.receive("g-m", &enc, &ct, 2000));
+        let SealedMsg::JoinPending { request_id, .. } = &member.inbox(&cam, &a)[0] else { panic!() };
+        cam.approve(&owner.id.id(), request_id, false, 2000).unwrap();
+        let a = cam.revoke(&owner.id.id(), &member.id.id()).unwrap();
+        let told = a.iter().position(|x| matches!(x, Action::Send { msg: SealedMsg::Revoked, .. })).unwrap();
+        let published = a.iter().position(|x| matches!(x, Action::Publish(_))).unwrap();
+        assert!(told < published, "{a:?}");
+    }
+
+    #[test]
     fn setup_makes_an_owner_and_stops_hellos() {
         let (mut cam, owner) = paired_owner();
         assert_eq!(cam.role(&owner.id.id()), Some(DeviceRole::Owner));
@@ -572,6 +688,48 @@ mod tests {
         let a = handled(cam.receive("g", &enc, &ct, 0));
         assert!(matches!(&p.inbox(&cam, &a)[..], [SealedMsg::Error { .. }]));
         assert!(!cam.has_owner());
+    }
+
+    #[test]
+    fn a_restart_does_not_extend_setup() {
+        let dir = std::env::temp_dir().join(format!("wb-trust-setup-{}", b64u(&crate::random::<6>())));
+        let registry = dir.join("devices.json");
+        let id = || Identity::load_or_create(&dir.join("identity.json")).unwrap().0;
+        let mut cam = Trust::new(id(), "Pan v3", Some(registry.clone())).unwrap();
+        cam.start_setup(SECRET.into()).unwrap();
+        for _ in 0..30 {
+            cam.setup_hello().unwrap();
+        }
+        let mut again = Trust::new(id(), "Pan v3", Some(registry)).unwrap();
+        assert!(again.setup_pending());
+        let left = std::iter::from_fn(|| again.setup_hello()).count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left as u32, SETUP_HELLOS - 30);
+    }
+
+    #[test]
+    fn old_boxes_cannot_be_replayed_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("wb-trust-replay-{}", b64u(&crate::random::<6>())));
+        let registry = dir.join("devices.json");
+        let id = || Identity::load_or_create(&dir.join("identity.json")).unwrap().0;
+        let mut cam = Trust::new(id(), "Pan v3", Some(registry.clone())).unwrap();
+        let owner = Phone::new("owner");
+        setup_by(&mut cam, &owner, 1000);
+        let offer = || SealedMsg::Offer { session: "s".into(), sdp: "v=0".into() };
+        let t0 = 1_800_000_000_000;
+        let recorded = owner.send_at(&cam, offer(), t0);
+        assert!(matches!(cam.receive(&owner.id.id(), &recorded.0, &recorded.1, 0), Ok(Incoming::Device { .. })));
+        // Later traffic moves the newest time on (and saves it).
+        let later = owner.send_at(&cam, offer(), t0 + 20 * 60 * 1000);
+        assert!(cam.receive(&owner.id.id(), &later.0, &later.1, 0).is_ok());
+        // A bit out of order is fine.
+        let late = owner.send_at(&cam, offer(), t0 + 15 * 60 * 1000);
+        assert!(cam.receive(&owner.id.id(), &late.0, &late.1, 0).is_ok());
+        // Restart: the nonce memory is gone, but the old box is still refused.
+        let mut again = Trust::new(id(), "Pan v3", Some(registry)).unwrap();
+        let r = again.receive(&owner.id.id(), &recorded.0, &recorded.1, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r.unwrap_err(), Error::Replay);
     }
 
     #[test]

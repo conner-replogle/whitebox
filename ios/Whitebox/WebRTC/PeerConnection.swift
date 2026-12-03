@@ -1,6 +1,7 @@
 // One WebRTC connection to a camera, following whitebox-rebirth's layout:
 // four m-lines in a fixed order (live video, live audio sendrecv for
-// talk-back, recorded video, recorded audio) plus the "control" data channel.
+// talk-back, recorded video, recorded audio) plus the "control" data channel,
+// and a "thumbs" one the camera sends recording thumbnails on.
 // The camera plays recordings on the second pair while live pauses for us.
 //
 // Signaling is the caller's job (sealed through the hub); this type only
@@ -15,6 +16,9 @@ enum PeerEvent: Sendable {
     case controlOpen
     case controlClosed
     case control(Data)
+    case thumbsOpen
+    /// A binary `ThumbReply` from the thumbs channel.
+    case thumb(Data)
     case candidate(useful: Bool)
     case gatheringComplete
 }
@@ -22,12 +26,15 @@ enum PeerEvent: Sendable {
 final class PeerConnection {
     static let factory: RTCPeerConnectionFactory = {
         RTCInitializeSSL()
-        return RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(), decoderFactory: RTCDefaultVideoDecoderFactory())
+        // Our own audio device: WebRTC's keeps the microphone open whenever
+        // audio plays (AudioDevice.swift).
+        return RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(), decoderFactory: RTCDefaultVideoDecoderFactory(), audioDevice: AudioDevice.shared)
     }()
 
     private let pc: RTCPeerConnection
     private let observer: Observer
     private let dc: RTCDataChannel
+    private let thumbsDC: RTCDataChannel?
     private let talkTransceiver: RTCRtpTransceiver
     private var micTrack: RTCAudioTrack?
     let liveVideo: RTCVideoTrack?
@@ -70,6 +77,10 @@ final class PeerConnection {
             throw CameraError.webrtc("could not open the control channel")
         }
         dc.delegate = observer
+        // Its own channel: a burst of pictures never queues ahead of control replies.
+        let thumbsDC = pc.dataChannel(forLabel: Wire.thumbsChannel, configuration: dcConfig)
+        thumbsDC?.delegate = observer
+        self.thumbsDC = thumbsDC
         self.pc = pc
         self.observer = observer
         self.dc = dc
@@ -134,6 +145,8 @@ final class PeerConnection {
     /// Talk-back: the microphone track is attached only while talking, so the
     /// mic (and its indicator) is off the rest of the time.
     func setTalking(_ on: Bool) {
+        // The device opens the microphone only on our say-so (AudioDevice.swift).
+        AudioDevice.shared.setTalk(on)
         if on {
             if micTrack == nil {
                 let source = Self.factory.audioSource(with: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
@@ -182,6 +195,7 @@ final class PeerConnection {
     func close() {
         setTalking(false)
         dc.close()
+        thumbsDC?.close()
         pc.close()
     }
 
@@ -212,6 +226,10 @@ final class PeerConnection {
         }
 
         nonisolated func dataChannelDidChangeState(_ dc: RTCDataChannel) {
+            if dc.label == Wire.thumbsChannel {
+                if dc.readyState == .open { emit(.thumbsOpen) }
+                return
+            }
             switch dc.readyState {
             case .open: emit(.controlOpen)
             case .closed: emit(.controlClosed)
@@ -220,7 +238,7 @@ final class PeerConnection {
         }
 
         nonisolated func dataChannel(_ dc: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-            emit(.control(buffer.data))
+            emit(dc.label == Wire.thumbsChannel ? .thumb(buffer.data) : .control(buffer.data))
         }
 
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
@@ -256,13 +274,4 @@ enum CameraError: LocalizedError {
     }
 }
 
-/// Audio for live view: play through the speaker, record only while talking.
-enum AudioSetup {
-    static func configure() {
-        let s = RTCAudioSession.sharedInstance()
-        s.lockForConfiguration()
-        defer { s.unlockForConfiguration() }
-        try? s.setCategory(.playAndRecord, with: [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers])
-        try? s.setMode(.videoChat)
-    }
-}
+

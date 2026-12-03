@@ -9,7 +9,8 @@
 //! ## Layers
 //! * **Hub frames** ([`HubFrame`]) over the WebSocket to the hub: link
 //!   (hello / welcome / ping / pong / cameras / error), the camera's device
-//!   registry ([`HubMsg::Devices`]), and [`HubMsg::Sealed`] boxes.
+//!   registry ([`HubMsg::Devices`]), [`HubMsg::Sealed`] boxes, and push
+//!   alerts the camera asks the hub to send ([`HubMsg::Push`]).
 //! * **Sealed messages** ([`SealedBody`] / [`SealedMsg`]) inside a sealed box:
 //!   encrypted to the recipient and signed by the sender (HPKE + ECDSA P-256,
 //!   see `docs/security.md` and the `wb-trust` crate). Signaling (offer /
@@ -39,6 +40,9 @@ pub const VERSION: u16 = 2;
 pub const SUBPROTOCOL: &str = "whitebox.v2";
 /// Data channel label for [`ControlFrame`]s.
 pub const CONTROL_CHANNEL: &str = "control";
+/// Data channel label for recording thumbnails (binary, camera → device;
+/// see [`ThumbReply`]). Asked for with [`ControlMsg::Thumbs`].
+pub const THUMBS_CHANNEL: &str = "thumbs";
 
 #[cfg(feature = "ts")]
 use ts_rs::TS;
@@ -123,6 +127,48 @@ pub enum HubMsg {
     /// camera's info, sealed with a key derived from the setup code's secret
     /// (see wb-trust setup.rs).
     SetupHello { hello: String },
+
+    /// Camera → hub: whether the camera is waiting for a guest (it read a
+    /// setup code, or an invite or a join request is open). While it isn't,
+    /// the hub refuses guests that aren't at a setup rendezvous and drops
+    /// guests' sealed boxes, so strangers can't make the camera open them.
+    Guests { open: bool },
+
+    /// Camera → hub: send an alert through Apple push to the paired device
+    /// `to`. `payload` is a [`PushNote`] sealed with that device's push key
+    /// (wb-trust push.rs): the hub and Apple see only that *a* push went to
+    /// this phone. The hub refuses devices not in the camera's registry.
+    Push {
+        /// APNs device token (hex).
+        token: String,
+        env: PushEnv,
+        /// The camera's key id: the phone picks the key to open `payload` with.
+        camera: String,
+        payload: String,
+    },
+    /// Hub → camera: Apple refused a push. `gone` means the token is dead
+    /// (the app was deleted, or it registered again): forget it.
+    PushFailed {
+        device: String,
+        status: u16,
+        reason: String,
+        #[serde(default)]
+        gone: bool,
+    },
+
+    /// Hub → camera: a paired device says whether it is at home (its
+    /// geofence). `blob` is sealed with a key derived from the device's push
+    /// key for this camera (wb-trust push.rs), so the hub can't read or forge
+    /// it. Phones send it over plain HTTPS (`POST /api/presence`) because a
+    /// locked phone can't use its Secure Enclave keys; the hub keeps the
+    /// latest per device and repeats it when the camera connects.
+    Presence { device: String, blob: String },
+
+    /// Camera → hub: the picture for the push alerts about to go out, sealed
+    /// with a key only those alerts carry (wb-trust push.rs). The hub keeps it
+    /// a few minutes for `GET /api/alert-image?camera=&id=`; it can't open it.
+    /// `image` is its id (16 random bytes, b64u), `blob` the sealed picture (b64u).
+    AlertImage { image: String, blob: String },
 
     /// A message type this build doesn't know (newer peer). Ignore it.
     #[serde(other)]
@@ -248,6 +294,12 @@ pub enum SealedMsg {
     /// This device was removed from the camera.
     Revoked,
 
+    // device → camera: alerts
+    /// Where and when to send this device push alerts. Sent again whenever
+    /// the phone connects; replaces the previous settings. (Whether the phone
+    /// is home arrives as [`HubMsg::Presence`]: a locked phone can't seal.)
+    Notify { settings: NotifySettings },
+
     #[serde(other)]
     Unknown,
 }
@@ -311,6 +363,103 @@ pub struct DeviceSummary {
     pub added_by: Option<String>,
 }
 
+/// A device's push alert settings, sealed to the camera.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct NotifySettings {
+    /// APNs device token (hex); empty: no pushes.
+    pub token: String,
+    pub env: PushEnv,
+    /// 32 random bytes (b64u) the phone made for this camera: the camera
+    /// seals each [`PushNote`] with it (AES-256-GCM), and only the phone's
+    /// notification extension can open it.
+    pub key: String,
+    pub mode: NotifyMode,
+    /// Include a picture in alerts (sealed; fetched from the relay by the
+    /// notification extension). Absent from older apps: on.
+    #[serde(default = "yes")]
+    pub images: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Which APNs gateway a token belongs to (development builds use the sandbox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum PushEnv {
+    Sandbox,
+    Production,
+}
+
+/// When a device wants motion alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyMode {
+    /// Never.
+    Off,
+    /// Every time.
+    Always,
+    /// Unless this device is home.
+    Away,
+    /// Unless any paired device is home.
+    #[default]
+    EveryoneAway,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a [`HubMsg::Presence`] blob says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct PresenceNote {
+    pub home: bool,
+    /// The phone's clock (ms): the camera keeps only newer reports.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub ts: u64,
+}
+
+/// What a push alert says, sealed with the device's push key; the phone's
+/// notification extension opens it and writes the alert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct PushNote {
+    /// The camera's key id.
+    pub camera: String,
+    /// The camera's name.
+    pub name: String,
+    pub kind: PushKind,
+    /// Camera clock.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub at_ms: u64,
+    /// The alert's picture, kept by the relay ([`HubMsg::AlertImage`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img: Option<AlertImageRef>,
+}
+
+/// Where an alert's picture is and the key that opens it. Only inside a
+/// sealed [`PushNote`]: a phone that isn't alerted never learns the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct AlertImageRef {
+    /// The relay's name for the blob (16 random bytes, b64u).
+    pub id: String,
+    /// 32 random bytes (b64u), made for this one picture.
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum PushKind {
+    Motion,
+    #[serde(other)]
+    Unknown,
+}
+
 // ───────────────────────────── control ─────────────────────────────
 
 /// A frame on the WebRTC `control` data channel (device ↔ camera).
@@ -370,6 +519,28 @@ pub enum ControlMsg {
     DenyJoin { request_id: String },
     /// Owner only; the last owner cannot be revoked.
     RevokeDevice { device_id: String },
+    /// Turn motion tracking (the camera turns to follow what moves) on or
+    /// off. Kept across restarts. Unavailable on a camera without PTZ.
+    SetTracking { on: bool },
+    /// Privacy mode on or off. While on, the camera sends no live video or
+    /// sound, records nothing, detects no motion (no alerts), takes no
+    /// pictures, keeps its night lights off, and turns its lens down into its
+    /// base. Recordings made before stay viewable. Kept across restarts.
+    /// Every connected viewer is told with [`ControlMsg::Privacy`].
+    SetPrivacy { on: bool },
+    /// Recording thumbnails near these wall times (ms; at most
+    /// [`MAX_THUMBS`]). Acknowledged at once; one [`ThumbReply`] per time then
+    /// follows on the `thumbs` data channel, in order. A newer request from
+    /// the same viewer cancels what is left of an older one. Times with no
+    /// thumbnail within `tolerance_ms` (at most [`MAX_THUMB_TOLERANCE_MS`])
+    /// get a reply with no picture.
+    Thumbs {
+        req: u32,
+        #[cfg_attr(feature = "ts", ts(type = "number[]"))]
+        times_ms: Vec<u64>,
+        #[cfg_attr(feature = "ts", ts(type = "number"))]
+        tolerance_ms: u64,
+    },
 
     // camera → viewer
     Ack {
@@ -395,6 +566,12 @@ pub enum ControlMsg {
     },
     PlaybackEnded,
     Motion { active: bool },
+    /// Privacy mode changed (pushed to every connected viewer).
+    Privacy { on: bool },
+    /// Where things are moving, for drawing boxes over the live picture.
+    /// Pushed a few times a second while motion is active and something
+    /// moved; an empty list clears the boxes. Largest first.
+    MotionBoxes { boxes: Vec<MotionBox> },
     /// Pushed to every viewer whenever the counts change: connected streams
     /// watching live, and watching a recording. Includes the receiver.
     Viewers { live: u8, playback: u8 },
@@ -450,6 +627,15 @@ pub struct CameraState {
     /// Of `viewers`, how many are watching a recording rather than live.
     #[serde(default)]
     pub playback_viewers: u8,
+    /// Motion tracking on or off; absent if the camera can't track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<bool>,
+    /// Recordings have thumbnails ([`ControlMsg::Thumbs`]).
+    #[serde(default)]
+    pub thumbnails: bool,
+    /// Privacy mode is on ([`ControlMsg::SetPrivacy`]).
+    #[serde(default)]
+    pub privacy: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +654,17 @@ pub struct RecordingSpan {
     pub start_ms: u64,
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub end_ms: u64,
+}
+
+/// A box around something moving, in fractions of the picture (0..=1 from
+/// the left and top edges; the whole frame, before any cropping to fit).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct MotionBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +725,63 @@ impl ControlFrame {
     }
 }
 
+// ──────────────────────────── thumbnails ────────────────────────────
+
+/// Most times in one [`ControlMsg::Thumbs`].
+pub const MAX_THUMBS: usize = 64;
+/// Largest `tolerance_ms` honoured (larger ones are clamped).
+pub const MAX_THUMB_TOLERANCE_MS: u64 = 10 * 60 * 1000;
+
+/// One binary message on the `thumbs` data channel, answering one time of a
+/// [`ControlMsg::Thumbs`]:
+/// `ver u8 (1) | status u8 (0 picture, 1 none) | flags u8 (bit0 motion) |
+/// pad u8 | req u32 | asked_ms u64 | wall_ms u64 | JPEG…`, little-endian.
+/// The channel is DTLS between the phone and the camera, like the video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbReply {
+    pub req: u32,
+    /// The time asked for.
+    pub asked_ms: u64,
+    /// When the picture was taken (0 with no picture).
+    pub wall_ms: u64,
+    /// Taken when motion started.
+    pub motion: bool,
+    /// The JPEG; `None`: nothing near that time.
+    pub jpeg: Option<Vec<u8>>,
+}
+
+impl ThumbReply {
+    pub const HEADER_LEN: usize = 24;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let jpeg = self.jpeg.as_deref().unwrap_or_default();
+        let mut b = Vec::with_capacity(Self::HEADER_LEN + jpeg.len());
+        b.push(1);
+        b.push(if self.jpeg.is_some() { 0 } else { 1 });
+        b.push(self.motion as u8);
+        b.push(0);
+        b.extend_from_slice(&self.req.to_le_bytes());
+        b.extend_from_slice(&self.asked_ms.to_le_bytes());
+        b.extend_from_slice(&self.wall_ms.to_le_bytes());
+        b.extend_from_slice(jpeg);
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::HEADER_LEN || b[0] != 1 || b[1] > 1 {
+            return None;
+        }
+        let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+        Some(Self {
+            req: u32::from_le_bytes(b[4..8].try_into().expect("4 bytes")),
+            asked_ms: u64_at(8),
+            wall_ms: u64_at(16),
+            motion: b[2] & 1 != 0,
+            jpeg: (b[1] == 0).then(|| b[Self::HEADER_LEN..].to_vec()),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,6 +811,18 @@ mod tests {
         assert_eq!(c.msg, ControlMsg::Play { start_ms: 5, speed: 1.0 });
         let c = ControlFrame::decode(br#"{"v":2,"type":"approve_join","request_id":"r"}"#).unwrap();
         assert_eq!(c.msg, ControlMsg::ApproveJoin { request_id: "r".into(), owner: false });
+    }
+
+    #[test]
+    fn thumb_reply_round_trip() {
+        let r = ThumbReply { req: 7, asked_ms: 1_764_547_200_000, wall_ms: 1_764_547_201_234, motion: true, jpeg: Some(vec![0xff, 0xd8, 1, 2]) };
+        let b = r.encode();
+        assert_eq!(b.len(), ThumbReply::HEADER_LEN + 4);
+        assert_eq!(ThumbReply::decode(&b), Some(r));
+        let none = ThumbReply { req: 1, asked_ms: 5, wall_ms: 0, motion: false, jpeg: None };
+        assert_eq!(ThumbReply::decode(&none.encode()), Some(none));
+        assert_eq!(ThumbReply::decode(&[1, 0, 0]), None);
+        assert_eq!(ThumbReply::decode(&[9; 24]), None);
     }
 
     /// Every golden fixture parses and re-serialises to the same JSON value.

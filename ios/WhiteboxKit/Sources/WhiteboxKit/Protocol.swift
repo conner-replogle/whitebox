@@ -8,6 +8,8 @@ public enum Wire {
     public static let version = 2
     public static let subprotocol = "whitebox.v2"
     public static let controlChannel = "control"
+    /// Recording thumbnails, binary, camera → phone (see `ThumbReply`).
+    public static let thumbsChannel = "thumbs"
     /// Exact keepalive text the hub answers at the edge.
     public static let pingText = #"{"v":2,"type":"ping"}"#
 
@@ -77,6 +79,12 @@ public struct CameraState: Codable, Sendable, Equatable {
     public var talkback: Bool
     public var viewers: UInt8
     public var playbackViewers: UInt8
+    /// Motion tracking on or off; nil if the camera can't track.
+    public var tracking: Bool?
+    /// Recordings have thumbnails (`ControlMsg.thumbs`).
+    public var thumbnails: Bool
+    /// Privacy mode: no live video, recording, motion or alerts.
+    public var privacy: Bool
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -87,6 +95,9 @@ public struct CameraState: Codable, Sendable, Equatable {
         talkback = try c.or("talkback", false)
         viewers = try c.or("viewers", 0)
         playbackViewers = try c.or("playback_viewers", 0)
+        tracking = try c.opt("tracking")
+        thumbnails = try c.or("thumbnails", false)
+        privacy = try c.or("privacy", false)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -98,6 +109,9 @@ public struct CameraState: Codable, Sendable, Equatable {
         try c.put("talkback", talkback)
         try c.put("viewers", viewers)
         try c.put("playback_viewers", playbackViewers)
+        try c.put("tracking", tracking)
+        try c.put("thumbnails", thumbnails)
+        try c.put("privacy", privacy)
     }
 }
 
@@ -112,6 +126,19 @@ public struct MotionSpan: Codable, Sendable, Equatable, Hashable {
     public var endMs: UInt64
     public var peakPermille: UInt32
     enum CodingKeys: String, CodingKey { case startMs = "start_ms", endMs = "end_ms", peakPermille = "peak_permille" }
+}
+
+/// A box around something moving, in fractions of the whole picture
+/// (0...1 from the left and top edges).
+public struct MotionBox: Codable, Sendable, Equatable, Hashable {
+    public var x: Double
+    public var y: Double
+    public var w: Double
+    public var h: Double
+
+    public init(x: Double, y: Double, w: Double, h: Double) {
+        self.x = x; self.y = y; self.w = w; self.h = h
+    }
 }
 
 public struct CameraPresence: Codable, Sendable, Equatable {
@@ -218,6 +245,85 @@ public enum CameraEvent: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Push alerts
+
+/// Which APNs gateway a token belongs to.
+public enum PushEnv: String, Codable, Sendable {
+    case sandbox, production
+
+    /// Debug builds are signed for development, so their tokens are sandbox ones.
+    public static var current: PushEnv {
+        #if DEBUG
+            .sandbox
+        #else
+            .production
+        #endif
+    }
+}
+
+/// When this phone wants motion alerts from a camera.
+public enum NotifyMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case off, always, away
+    case everyoneAway = "everyone_away"
+    case unknown
+
+    public var id: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        self = NotifyMode(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+public struct NotifySettings: Codable, Sendable, Equatable {
+    /// APNs device token (hex); empty for none.
+    public var token: String
+    public var env: PushEnv
+    /// This phone's push key for the camera (32 bytes, b64u).
+    public var key: String
+    public var mode: NotifyMode
+    /// Include a picture in alerts.
+    public var images: Bool
+
+    public init(token: String, env: PushEnv, key: String, mode: NotifyMode, images: Bool = true) {
+        (self.token, self.env, self.key, self.mode, self.images) = (token, env, key, mode, images)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        token = try c.get("token")
+        env = try c.get("env")
+        key = try c.get("key")
+        mode = try c.get("mode")
+        images = try c.or("images", true)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        try c.put("token", token)
+        try c.put("env", env)
+        try c.put("key", key)
+        try c.put("mode", mode)
+        try c.put("images", images)
+    }
+}
+
+/// What an alert says, sealed by the camera with this phone's push key.
+public struct PushNote: Codable, Sendable, Equatable {
+    public var camera: String
+    public var name: String
+    public var kind: String
+    public var atMs: UInt64
+    /// The alert's picture, kept (sealed) by the relay.
+    public var img: AlertImageRef?
+    enum CodingKeys: String, CodingKey { case camera, name, kind, atMs = "at_ms", img }
+}
+
+/// Where an alert's picture is and the key that opens it (only inside a sealed note).
+public struct AlertImageRef: Codable, Sendable, Equatable {
+    public var id: String
+    public var key: String
+}
+
 // MARK: - Hub
 
 public struct HubFrame: Codable, Sendable, Equatable {
@@ -270,6 +376,14 @@ public enum HubMsg: Codable, Sendable, Equatable {
     case devices([HubDevice])
     /// Setup: the camera's hello, sealed with the setup code's key.
     case setupHello(String)
+    /// Camera → hub: an alert for a device (the phone never sees this frame).
+    case push(token: String, env: PushEnv, camera: String, payload: String)
+    /// Hub → camera.
+    case pushFailed(device: String, status: UInt16, reason: String, gone: Bool)
+    /// Hub → camera: a device's presence report (`POST /api/presence`).
+    case presence(device: String, blob: String)
+    /// Camera → hub: a sealed alert picture (the phone fetches it over HTTPS).
+    case alertImage(image: String, blob: String)
     case unknown
 
     public init(from decoder: Decoder) throws {
@@ -284,6 +398,11 @@ public enum HubMsg: Codable, Sendable, Equatable {
         case "error": self = .error(session: try c.opt("session"), code: try c.get("code"), message: try c.get("message"))
         case "sealed": self = .sealed(enc: try c.get("enc"), ct: try c.get("ct"))
         case "devices": self = .devices(try c.get("devices"))
+        case "push": self = .push(token: try c.get("token"), env: try c.get("env"), camera: try c.get("camera"), payload: try c.get("payload"))
+        case "presence": self = .presence(device: try c.get("device"), blob: try c.get("blob"))
+        case "alert_image": self = .alertImage(image: try c.get("image"), blob: try c.get("blob"))
+        case "push_failed":
+            self = .pushFailed(device: try c.get("device"), status: try c.get("status"), reason: try c.get("reason"), gone: try c.or("gone", false))
         default: self = .unknown
         }
     }
@@ -303,6 +422,12 @@ public enum HubMsg: Codable, Sendable, Equatable {
         case .sealed(let enc, let ct): try c.put("type", "sealed"); try c.put("enc", enc); try c.put("ct", ct)
         case .devices(let d): try c.put("type", "devices"); try c.put("devices", d)
         case .setupHello(let h): try c.put("type", "setup_hello"); try c.put("hello", h)
+        case .push(let token, let env, let camera, let payload):
+            try c.put("type", "push"); try c.put("token", token); try c.put("env", env); try c.put("camera", camera); try c.put("payload", payload)
+        case .presence(let device, let blob): try c.put("type", "presence"); try c.put("device", device); try c.put("blob", blob)
+        case .alertImage(let image, let blob): try c.put("type", "alert_image"); try c.put("image", image); try c.put("blob", blob)
+        case .pushFailed(let device, let status, let reason, let gone):
+            try c.put("type", "push_failed"); try c.put("device", device); try c.put("status", status); try c.put("reason", reason); try c.put("gone", gone)
         case .unknown: try c.put("type", "unknown")
         }
     }
@@ -336,6 +461,8 @@ public enum SealedMsg: Codable, Sendable, Equatable {
     case joinRequest(PendingJoin)
     case event(CameraEvent)
     case revoked
+    /// Device → camera: where and when to send this phone push alerts.
+    case notify(NotifySettings)
     case unknown
 
     public init(from decoder: Decoder) throws {
@@ -353,6 +480,7 @@ public enum SealedMsg: Codable, Sendable, Equatable {
         case "join_request": self = .joinRequest(try c.get("request"))
         case "event": self = .event(try c.get("event"))
         case "revoked": self = .revoked
+        case "notify": self = .notify(try c.get("settings"))
         default: self = .unknown
         }
     }
@@ -373,6 +501,7 @@ public enum SealedMsg: Codable, Sendable, Equatable {
         case .joinRequest(let r): try c.put("type", "join_request"); try c.put("request", r)
         case .event(let e): try c.put("type", "event"); try c.put("event", e)
         case .revoked: try c.put("type", "revoked")
+        case .notify(let s): try c.put("type", "notify"); try c.put("settings", s)
         case .unknown: try c.put("type", "unknown")
         }
     }
@@ -421,6 +550,11 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     case approveJoin(requestID: String, owner: Bool)
     case denyJoin(requestID: String)
     case revokeDevice(deviceID: String)
+    case setTracking(on: Bool)
+    /// Privacy mode on or off; every viewer then gets `.privacy`.
+    case setPrivacy(on: Bool)
+    /// Thumbnails near these times; one `ThumbReply` each follows on the thumbs channel.
+    case thumbs(req: UInt32, timesMs: [UInt64], toleranceMs: UInt64)
     // camera → device
     case ack(ok: Bool, code: ErrorCode?, message: String?)
     case state(CameraState)
@@ -428,6 +562,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     case playback(positionMs: UInt64, speed: Double, paused: Bool)
     case playbackEnded
     case motion(active: Bool)
+    case privacy(on: Bool)
+    case motionBoxes([MotionBox])
     case viewers(live: UInt8, playback: UInt8)
     case devices(devices: [DeviceSummary], pending: [PendingJoin], you: String)
     case invite(secret: String, expiresMs: UInt64)
@@ -452,12 +588,17 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case "approve_join": self = .approveJoin(requestID: try c.get("request_id"), owner: try c.or("owner", false))
         case "deny_join": self = .denyJoin(requestID: try c.get("request_id"))
         case "revoke_device": self = .revokeDevice(deviceID: try c.get("device_id"))
+        case "set_tracking": self = .setTracking(on: try c.get("on"))
+        case "set_privacy": self = .setPrivacy(on: try c.get("on"))
+        case "privacy": self = .privacy(on: try c.get("on"))
+        case "thumbs": self = .thumbs(req: try c.get("req"), timesMs: try c.get("times_ms"), toleranceMs: try c.get("tolerance_ms"))
         case "ack": self = .ack(ok: try c.get("ok"), code: try c.opt("code"), message: try c.opt("message"))
         case "state": self = .state(try c.get("state"))
         case "recordings": self = .recordings(spans: try c.get("spans"), motion: try c.get("motion"), nowMs: try c.get("now_ms"))
         case "playback": self = .playback(positionMs: try c.get("position_ms"), speed: try c.get("speed"), paused: try c.get("paused"))
         case "playback_ended": self = .playbackEnded
         case "motion": self = .motion(active: try c.get("active"))
+        case "motion_boxes": self = .motionBoxes(try c.get("boxes"))
         case "viewers": self = .viewers(live: try c.get("live"), playback: try c.get("playback"))
         case "devices": self = .devices(devices: try c.get("devices"), pending: try c.get("pending"), you: try c.get("you"))
         case "invite": self = .invite(secret: try c.get("secret"), expiresMs: try c.get("expires_ms"))
@@ -484,6 +625,10 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case .approveJoin(let r, let o): try c.put("type", "approve_join"); try c.put("request_id", r); try c.put("owner", o)
         case .denyJoin(let r): try c.put("type", "deny_join"); try c.put("request_id", r)
         case .revokeDevice(let d): try c.put("type", "revoke_device"); try c.put("device_id", d)
+        case .setTracking(let on): try c.put("type", "set_tracking"); try c.put("on", on)
+        case .setPrivacy(let on): try c.put("type", "set_privacy"); try c.put("on", on)
+        case .privacy(let on): try c.put("type", "privacy"); try c.put("on", on)
+        case .thumbs(let r, let t, let tol): try c.put("type", "thumbs"); try c.put("req", r); try c.put("times_ms", t); try c.put("tolerance_ms", tol)
         case .ack(let ok, let code, let m): try c.put("type", "ack"); try c.put("ok", ok); try c.put("code", code); try c.put("message", m)
         case .state(let s): try c.put("type", "state"); try c.put("state", s)
         case .recordings(let s, let m, let now): try c.put("type", "recordings"); try c.put("spans", s); try c.put("motion", m); try c.put("now_ms", now)
@@ -491,11 +636,38 @@ public enum ControlMsg: Codable, Sendable, Equatable {
             try c.put("type", "playback"); try c.put("position_ms", p); try c.put("speed", s); try c.put("paused", paused)
         case .playbackEnded: try c.put("type", "playback_ended")
         case .motion(let a): try c.put("type", "motion"); try c.put("active", a)
+        case .motionBoxes(let b): try c.put("type", "motion_boxes"); try c.put("boxes", b)
         case .viewers(let l, let p): try c.put("type", "viewers"); try c.put("live", l); try c.put("playback", p)
         case .devices(let d, let p, let you): try c.put("type", "devices"); try c.put("devices", d); try c.put("pending", p); try c.put("you", you)
         case .invite(let s, let e): try c.put("type", "invite"); try c.put("secret", s); try c.put("expires_ms", e)
         case .joinRequest(let r): try c.put("type", "join_request"); try c.put("request", r)
         case .unknown: try c.put("type", "unknown")
         }
+    }
+}
+
+// MARK: - Thumbnails
+
+/// One binary message on the thumbs data channel (wb-proto `ThumbReply`):
+/// `ver u8 (1) | status u8 (0 picture, 1 none) | flags u8 (bit0 motion) | pad |
+/// req u32 | asked_ms u64 | wall_ms u64 | JPEG…`, little-endian.
+public struct ThumbReply: Sendable, Equatable {
+    public static let maxTimes = 64
+    public var req: UInt32
+    public var askedMs: UInt64
+    public var wallMs: UInt64
+    public var motion: Bool
+    /// nil: nothing near that time.
+    public var jpeg: Data?
+
+    public init?(_ data: Data) {
+        let b = [UInt8](data)
+        guard b.count >= 24, b[0] == 1, b[1] <= 1 else { return nil }
+        func le(_ at: Int, _ n: Int) -> UInt64 { (0..<n).reduce(0) { $0 | UInt64(b[at + $1]) << (8 * $1) } }
+        req = UInt32(le(4, 4))
+        askedMs = le(8, 8)
+        wallMs = le(16, 8)
+        motion = b[2] & 1 != 0
+        jpeg = b[1] == 0 ? Data(b[24...]) : nil
     }
 }

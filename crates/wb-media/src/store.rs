@@ -1,7 +1,8 @@
 //! The on-disk store: `<start_ms>-<end_ms>.wbrec` segments (`.part` while
 //! open), each with a `<start_ms>.wbidx` keyframe index, in one subdirectory
 //! per hour (`<start_ms / 3_600_000>/`), plus `events.jsonl` motion bookmarks
-//! at the top. Hour buckets keep every directory far below the camera's exFAT
+//! at the top, and a `<start_ms>.wbthm` of thumbnails (thumbs.rs) beside
+//! each segment. Hour buckets keep every directory far below the camera's exFAT
 //! limit of 1023 files per directory (a flat store stopped recording after
 //! ~17 h of 60 s segments). Segments at the top level (the old flat layout)
 //! are still listed, played and retired.
@@ -121,13 +122,14 @@ pub fn build_missing_indexes(dir: &Path) -> usize {
     built
 }
 
-/// Delete a segment and its index; drop its hour bucket once empty.
+/// Delete a segment, its index and its thumbnails; drop its hour bucket once empty.
 fn remove_segment(dir: &Path, s: &Segment) -> bool {
     if fs::remove_file(&s.path).is_err() {
         return false;
     }
     if let Some(parent) = s.path.parent() {
         let _ = fs::remove_file(index_path(parent, s.start_ms));
+        let _ = fs::remove_file(crate::thumbs::thumbs_path(parent, s.start_ms));
         if parent != dir {
             let _ = fs::remove_dir(parent); // fails (and is ignored) while not empty
         }

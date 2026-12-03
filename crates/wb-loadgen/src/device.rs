@@ -47,7 +47,7 @@ impl Device {
     }
 
     pub fn open_hub(&self, client: &str) -> Result<HubLink, String> {
-        let token = hubauth::make_token(&self.identity, now_ms());
+        let token = hubauth::make_token(&self.identity, &self.pinned.camera.hub_id, hubauth::PURPOSE_WS, now_ms());
         self.server()?.open(&self.pinned.camera.hub_id, Some(&token), client)
     }
 

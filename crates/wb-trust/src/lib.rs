@@ -8,6 +8,7 @@
 //! * [`hubauth`]: the device token the hub checks before relaying.
 //! * [`setup`]: the setup code a phone shows the camera's lens, and the
 //!   camera's hello sealed with a key derived from it.
+//! * [`push`]: push alert notes sealed with a phone's push key.
 //! * [`Trust`]: the camera's device registry and setup / invite / join /
 //!   revoke policy. Pure: time is an input, persistence is JSON files.
 //!
@@ -17,11 +18,12 @@
 
 pub mod hubauth;
 mod keys;
+pub mod push;
 mod registry;
 pub mod sealed;
 pub mod setup;
 
-pub use keys::{verify, Identity, PUB_LEN, SIG_LEN};
+pub use keys::{verify, write_private, Identity, PUB_LEN, SIG_LEN};
 pub use registry::{Action, Incoming, Trust, INVITE_TTL_MS, MAX_INVITES, MAX_PENDING, SETUP_HELLOS};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

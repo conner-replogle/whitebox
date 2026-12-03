@@ -40,7 +40,7 @@ public struct WhiteboxLink: Sendable, Equatable, Hashable {
         else { return nil }
         func q(_ k: String) -> String? { items.first { $0.name == k }?.value.flatMap { $0.isEmpty ? nil : $0 } }
         guard q("v") == "2",
-              let hub = q("hub"), let server = URL(string: hub), server.scheme == "https" || server.scheme == "http",
+              let hub = q("hub"), let server = URL(string: hub), server.scheme == "https", // tokens must never travel in the clear
               let cam = q("cam"),
               let sig = q("sig").flatMap(Data.init(base64URL:)), (try? Trust.checkPoint(sig)) != nil,
               let kem = q("kem").flatMap(Data.init(base64URL:)), (try? Trust.checkPoint(kem)) != nil,
@@ -121,6 +121,20 @@ public struct SetupCode: Sendable, Equatable {
         public var ssid: String
         public var password: String
         public init(ssid: String, password: String) { (self.ssid, self.password) = (ssid, password) }
+
+        /// Same rule as the camera (wb-trust `setup::wifi_ok`): it refuses
+        /// anything else. A name may not contain control characters, `"` or
+        /// `\`, nor start with `-` (thingino writes it into wpa_supplicant.conf
+        /// unescaped). A password is 8–63 printable ASCII characters, not
+        /// starting with `-`.
+        public var isValid: Bool {
+            let s = Array(ssid.unicodeScalars)
+            let ssidOK = !ssid.isEmpty && ssid.utf8.count <= 32 && s.first != "-"
+                && !s.contains { CharacterSet.controlCharacters.contains($0) || $0 == "\"" || $0 == "\\" }
+            let p = Array(password.utf8)
+            let passOK = (8...63).contains(p.count) && p.first != UInt8(ascii: "-") && p.allSatisfy { (0x20...0x7e).contains($0) }
+            return ssidOK && passOK
+        }
     }
 
     public init(secret: String = Data.random(16).base64URL, wifi: Wifi?) {

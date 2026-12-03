@@ -13,6 +13,7 @@ struct CameraScreen: View {
     @State private var showSettings = false
     @State private var flash = false
     @State private var saved = 0
+    @AppStorage(Prefs.motionTagging) private var tagging = true
 
     enum Tab: String, CaseIterable {
         case live = "Live", recordings = "Recordings"
@@ -50,6 +51,12 @@ struct CameraScreen: View {
                 }
                 .accessibilityLabel(session.pendingJoins.isEmpty ? "Devices" : "Devices, \(session.pendingJoins.count) waiting")
                 Menu {
+                    Toggle(isOn: $tagging) { Label("Motion Tagging", systemImage: "rectangle.dashed") }
+                    if let tracking = session.state?.tracking {
+                        Toggle(isOn: Binding(get: { tracking }, set: { session.setTracking($0) })) {
+                            Label("Motion Tracking", systemImage: "dot.viewfinder")
+                        }
+                    }
                     Button { showPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
                     Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                 } label: {
@@ -92,6 +99,37 @@ struct CameraScreen: View {
     }
 }
 
+/// The picture nearest the time under a finger scrubbing the filmstrip.
+struct ScrubPreview: View {
+    let session: CameraSession
+    let timeMs: Double
+    let within: Double
+    let fill: Bool
+
+    var body: some View {
+        let _ = session.thumbsVersion
+        ZStack(alignment: .bottom) {
+            Color.black
+            if let th = session.thumbs.nearest(UInt64(max(0, timeMs)), within: UInt64(within)), let img = session.thumbs.full(th) {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: fill ? .fill : .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            Text(Fmt.clock(timeMs))
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(.black.opacity(0.6), in: .capsule)
+                .padding(.bottom, 10)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Live and recorded video stay mounted and crossfade, so switching never
 /// flashes black. Swipe to pan and tilt; double-tap to fill.
 struct VideoStage: View {
@@ -103,14 +141,28 @@ struct VideoStage: View {
     var grabs = true
     @State private var fill = false
     @State private var drag: CGSize = .zero
+    @AppStorage(Prefs.motionTagging) private var tagging = true
+
+    private var privacy: Bool { session.state?.privacy == true }
 
     var body: some View {
         ZStack {
             Color.black
             VideoView(track: session.liveTrack, fill: fill, grabber: grabs && session.mode == .live ? session.grabber : nil)
                 .opacity(session.mode == .live ? 1 : 0)
+            if tagging, session.mode == .live, session.status == .live, !privacy {
+                MotionTags(boxes: session.motionBoxes, fill: fill)
+            }
+            if privacy, session.mode == .live, session.status == .live {
+                PrivacyCover(session: session)
+                    .transition(.opacity)
+            }
             VideoView(track: session.recordedTrack, fill: fill, grabber: grabs && session.mode == .playback ? session.grabber : nil)
                 .opacity(session.mode == .playback ? 1 : 0)
+            if let scrub = session.scrub {
+                ScrubPreview(session: session, timeMs: scrub.timeMs, within: scrub.within, fill: fill)
+                    .transition(.opacity)
+            }
             if session.status != .live {
                 StatusOverlay(session: session)
                     .transition(.opacity)
@@ -151,12 +203,13 @@ struct VideoStage: View {
         .contentShape(.rect)
         .animation(.easeInOut(duration: 0.25), value: session.mode)
         .animation(.easeInOut(duration: 0.2), value: session.status)
+        .animation(.easeInOut(duration: 0.3), value: privacy)
         .animation(.spring(duration: 0.3), value: session.motion)
         .onTapGesture(count: 2) { withAnimation { fill.toggle() } }
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { g in
-                    guard session.mode == .live, session.state?.ptz != nil else { return }
+                    guard session.mode == .live, session.state?.ptz != nil, !privacy else { return }
                     // Swipe the picture where you want to look: drag right pans left.
                     let pan = Int(-g.translation.width * 3)
                     let tilt = Int(g.translation.height * 2)
@@ -172,7 +225,9 @@ struct ModeBadge: View {
     var body: some View {
         Group {
             if session.status == .live {
-                if session.mode == .live {
+                if session.mode == .live, session.state?.privacy == true {
+                    Label("PRIVATE", systemImage: "eye.slash.fill")
+                } else if session.mode == .live {
                     HStack(spacing: 5) {
                         Circle().fill(.red).frame(width: 7, height: 7)
                         Text("LIVE")
@@ -256,18 +311,20 @@ struct LivePanel: View {
                     .frame(maxWidth: .infinity)
                 ControlButton(systemImage: "camera.fill", label: "Photo", action: takePhoto)
                     .frame(maxWidth: .infinity)
-                    .disabled(session.status != .live)
+                    .disabled(session.status != .live || isPrivate)
                 NightMenu(session: session)
+                    .frame(maxWidth: .infinity)
+                PrivacyButton(session: session)
                     .frame(maxWidth: .infinity)
             }
             .padding(.top, 18)
-            if session.state?.ptz != nil {
+            if session.state?.ptz != nil, !isPrivate {
                 PTZPad(session: session)
                 Text("Or swipe the picture to look around.")
                     .font(.footnote)
                     .foregroundStyle(.tertiary)
             }
-            if let s = session.stats, session.status == .live {
+            if let s = session.stats, session.status == .live, !isPrivate {
                 Text(Fmt.stats(s))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
@@ -275,6 +332,49 @@ struct LivePanel: View {
         }
         .padding(.horizontal, 24)
         .disabled(session.status != .live)
+    }
+
+    private var isPrivate: Bool { session.state?.privacy == true }
+}
+
+/// Privacy mode: the camera stops watching, listening, recording and
+/// alerting, and turns its lens down into its base.
+struct PrivacyButton: View {
+    let session: CameraSession
+
+    var body: some View {
+        let on = session.state?.privacy == true
+        ControlButton(systemImage: on ? "eye.slash.fill" : "eye.slash", label: "Privacy", active: on) {
+            session.setPrivacy(!on)
+        }
+        .disabled(session.state == nil)
+        .sensoryFeedback(.impact(weight: .medium), trigger: on)
+        .accessibilityLabel("Privacy mode")
+        .accessibilityValue(on ? "On" : "Off")
+        .accessibilityHint("The camera stops watching, listening and recording, and turns its lens away")
+    }
+}
+
+/// Over the live picture while privacy mode is on.
+struct PrivacyCover: View {
+    let session: CameraSession
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "eye.slash.fill").font(.title)
+            Text("Privacy Mode").font(.headline)
+            Text("The camera isn't watching, listening, recording or sending alerts.")
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.white.opacity(0.75))
+                .padding(.horizontal, 32)
+            Button("Turn Off") { session.setPrivacy(false) }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(.white)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black)
     }
 }
 

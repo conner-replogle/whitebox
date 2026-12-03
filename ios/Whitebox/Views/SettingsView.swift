@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WhiteboxKit
 
 struct SettingsView: View {
@@ -6,6 +7,7 @@ struct SettingsView: View {
     @Environment(AppLock.self) private var lock
     @Environment(\.dismiss) private var dismiss
     @State private var forgetting: PairedCamera?
+    @AppStorage(Prefs.motionTagging) private var tagging = true
 
     var body: some View {
         @Bindable var model = model
@@ -28,6 +30,13 @@ struct SettingsView: View {
                 } footer: {
                     Text("Ask for Face ID or your passcode when Whitebox opens.")
                 }
+                Section {
+                    Toggle("Motion Tagging", isOn: $tagging)
+                } footer: {
+                    Text("Draw a box around anything moving in the live picture. Motion tracking, which turns the camera to follow, is on each camera's live controls.")
+                }
+                AlertsSection()
+                HomeSection()
                 Section("Cameras") {
                     ForEach(model.cameras) { c in
                         LabeledContent(c.camera.name, value: c.role == .owner ? "Owner" : "Member")
@@ -54,6 +63,111 @@ struct SettingsView: View {
             } message: {
                 Text("This only removes it from this iPhone. To stop this iPhone from connecting, remove it in the camera's Devices.")
             }
+        }
+    }
+}
+
+extension NotifyMode {
+    var label: String {
+        switch self {
+        case .always: "Always"
+        case .away: "When I'm Away"
+        case .everyoneAway: "When Everyone's Away"
+        case .off, .unknown: "Off"
+        }
+    }
+
+    static let choices: [NotifyMode] = [.everyoneAway, .away, .always, .off]
+}
+
+/// Motion alerts: permission, then when each camera alerts this iPhone.
+struct AlertsSection: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Alerts.self) private var alerts
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Section {
+            switch alerts.permission {
+            case .notDetermined:
+                Button("Turn On Motion Alerts") { Task { await alerts.requestPermission() } }
+            case .denied:
+                LabeledContent("Notifications", value: "Off")
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                }
+            default:
+                ForEach(model.cameras) { c in
+                    Picker(c.camera.name, selection: Binding(get: { alerts.mode(c.id) }, set: { alerts.setMode($0, for: c.id) })) {
+                        ForEach(NotifyMode.choices) { Text($0.label).tag($0) }
+                    }
+                }
+                Toggle("Include a Picture", isOn: Binding(get: { alerts.images }, set: { alerts.images = $0 }))
+            }
+        } header: {
+            Text("Motion Alerts")
+        } footer: {
+            Text(alerts.permission == .denied
+                ? "Allow notifications for Whitebox in Settings to get motion alerts."
+                : "\"When Everyone's Away\" stays quiet while any iPhone paired with that camera is home. Alerts are end-to-end encrypted: Apple and the relay can't read them, or their pictures. Whether pictures show on the Lock Screen follows Show Previews in Settings › Notifications.")
+        }
+    }
+}
+
+/// The home location that keeps alerts quiet.
+struct HomeSection: View {
+    @Environment(Alerts.self) private var alerts
+    @Environment(\.openURL) private var openURL
+    @State private var confirmRemove = false
+
+    var body: some View {
+        Section {
+            if alerts.home == nil {
+                Button {
+                    Task { await alerts.setHomeHere() }
+                } label: {
+                    HStack {
+                        Label("Set Home to Current Location", systemImage: "house")
+                        if alerts.locating { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(alerts.locating)
+            } else {
+                LabeledContent("This iPhone", value: alerts.isHome == true ? "Home" : alerts.isHome == false ? "Away" : "Checking…")
+                if !alerts.hasAlwaysLocation {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Set location access to Always so Whitebox notices when you leave or come home.", systemImage: "location.slash")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                        .font(.footnote)
+                    }
+                }
+                Button {
+                    Task { await alerts.setHomeHere() }
+                } label: {
+                    HStack {
+                        Text("Move Home Here")
+                        if alerts.locating { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(alerts.locating)
+                Button("Remove Home", role: .destructive) { confirmRemove = true }
+            }
+            if let error = alerts.error {
+                Text(error).font(.footnote).foregroundStyle(.red)
+            }
+        } header: {
+            Text("Home")
+        } footer: {
+            Text("Within about \(Int(Alerts.homeRadius)) m of home counts as home. Your location stays on this iPhone: cameras only learn whether you're home, and the relay can't read even that.")
+        }
+        .confirmationDialog("Remove home?", isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button("Remove Home", role: .destructive) { alerts.clearHome() }
+        } message: {
+            Text("Alerts set to \"away\" will treat this iPhone as away.")
         }
     }
 }

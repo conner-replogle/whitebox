@@ -115,6 +115,24 @@ fn percent_encode(s: &str) -> String {
         .collect()
 }
 
+/// Whether Wi-Fi details from a setup code are safe to hand to thingino's
+/// `wlan configure`. Anyone who can show the lens a code while the camera is
+/// in setup mode controls them, and that script writes the name into
+/// `wpa_supplicant.conf` as `ssid="…"` unescaped: a quote, backslash or line
+/// break would let a code add its own lines to that file. A leading `-` could
+/// be taken as an option. The password is only ever hashed into a PSK, but
+/// WPA passphrases are printable ASCII anyway.
+pub fn wifi_ok(ssid: &str, password: &str) -> bool {
+    let ssid_ok = !ssid.is_empty()
+        && ssid.len() <= 32
+        && !ssid.starts_with('-')
+        && !ssid.chars().any(|c| c.is_control() || c == '"' || c == '\\');
+    let pass_ok = (8..=63).contains(&password.len())
+        && !password.starts_with('-')
+        && password.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    ssid_ok && pass_ok
+}
+
 impl SetupCode {
     pub fn parse(text: &str) -> Result<SetupCode> {
         let rest = text.trim().strip_prefix(PREFIX).ok_or(Error::Encoding("not a whitebox setup code"))?;
@@ -124,7 +142,7 @@ impl SetupCode {
         let wifi = match (parts.next(), parts.next()) {
             (Some(ssid), Some(pass)) if !ssid.is_empty() => {
                 let (ssid, password) = (percent_decode(ssid)?, percent_decode(pass)?);
-                if ssid.len() > 32 || !(password.is_empty() || (8..=63).contains(&password.len())) {
+                if !wifi_ok(&ssid, &password) {
                     return Err(Error::Encoding("Wi-Fi name or password"));
                 }
                 Some(Wifi { ssid, password })
@@ -184,5 +202,26 @@ mod tests {
         assert!(SetupCode::parse("WB2:AAAA").is_err());
         assert!(SetupCode::parse(&format!("WB2:{}:net", b64u(&[1; 16]))).is_err());
         assert!(SetupCode::parse(&format!("WB2:{}:net:short", b64u(&[1; 16]))).is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_wifi() {
+        let code = |ssid: &str, pass: &str| {
+            SetupCode { secret: b64u(&[1; 16]), wifi: Some(Wifi { ssid: ssid.into(), password: pass.into() }) }.encode()
+        };
+        assert!(SetupCode::parse(&code("home", "correcthorse")).is_ok());
+        assert!(SetupCode::parse(&code("Café ☕ 5G", "p@ss w\"rd")).is_ok());
+        for (ssid, pass) in [
+            ("x\"\nctrl_interface=/tmp", "correcthorse"),
+            ("x\nnetwork={", "correcthorse"),
+            ("back\\slash", "correcthorse"),
+            ("-oops", "correcthorse"),
+            ("home", "-correcthorse"),
+            ("home", "pass\nword1"),
+            ("home", "pässwörd1"),
+            ("home", ""),
+        ] {
+            assert!(SetupCode::parse(&code(ssid, pass)).is_err(), "{ssid:?} {pass:?}");
+        }
     }
 }

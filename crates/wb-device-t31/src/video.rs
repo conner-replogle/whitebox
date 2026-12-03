@@ -42,7 +42,7 @@ impl PanV3Video {
         // JPEG snapshots share the main group (raptor uses channel 2 for this).
         let jpeg = match v.jpeg_quality {
             Some(q) => {
-                Some(imp::Encoder::new_jpeg(&grp, 2, v.width, v.height, q).map_err(error::imp)?)
+                Some(imp::Encoder::new_jpeg(&grp, 2, v.width, v.height, v.fps, q).map_err(error::imp)?)
             }
             None => None,
         };

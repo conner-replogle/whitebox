@@ -60,11 +60,12 @@ impl Setup {
                 let t = Instant::now();
                 let found = decode(&f);
                 // Diagnostics: `touch /run/whitebox/setup-dump` keeps the last
-                // frames searched as /tmp/setup-N.pgm (what the camera sees).
+                // frames searched as /run/whitebox/setup-N.pgm (what the camera
+                // sees). They can show the code, Wi-Fi password included: root only.
                 if std::path::Path::new("/run/whitebox/setup-dump").exists() {
                     let mut pgm = format!("P5\n{} {}\n255\n", f.width, f.height).into_bytes();
                     pgm.extend_from_slice(&f.luma);
-                    let _ = std::fs::write(format!("/tmp/setup-{}.pgm", searched % 4), pgm);
+                    let _ = crate::setup::write_root_only(&format!("/run/whitebox/setup-{}.pgm", searched % 4), &pgm);
                 }
                 if searched % 100 == 0 {
                     log::info!("setup: searching for a code ({}x{} frame in {:?})", f.width, f.height, t.elapsed());
@@ -272,4 +273,12 @@ impl Tones {
             let _ = spk.write(&chunk, false);
         }
     }
+}
+
+/// Replace `path` with `data`, readable by root only.
+fn write_root_only(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(data)
 }

@@ -25,9 +25,22 @@ impl MotionSample {
     }
 }
 
+/// Where things moved in one analysed frame, finer than the zones: one
+/// activity value per cell (0 = still), row-major, covering the whole frame.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MotionMap {
+    pub cols: u16,
+    pub rows: u16,
+    pub cells: Vec<u8>,
+}
+
 pub trait MotionSensor {
     /// Wait up to `timeout_ms` for the next analysed frame (0 = don't wait).
     fn poll(&mut self, timeout_ms: u32) -> Result<Option<MotionSample>>;
+    /// The next fine-grained map, for sensors that have one (0 = don't wait).
+    fn poll_map(&mut self, _timeout_ms: u32) -> Result<Option<MotionMap>> {
+        Ok(None)
+    }
 }
 
 /// A completed motion event, in the caller's time base.

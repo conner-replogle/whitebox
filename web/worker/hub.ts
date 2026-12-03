@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { CameraPresence, HubDevice, HubFrame, HubMsg } from "../../proto/ts";
-import { verifyDeviceToken } from "./auth";
+import { type ApnsEnv, sendPush } from "./apns";
+import { fromB64u, MAX_SKEW_MS, type Purpose, verifyDeviceToken } from "./auth";
 
 // One Hub per location. Cameras, paired devices and guests attach over the
 // WebSocket Hibernation API: the object sleeps between messages, keepalive
@@ -33,20 +34,75 @@ interface Attachment {
 	frames?: number;
 	/** Guests mid-setup: the rendezvous they wait at. */
 	rv?: string;
+	/** Guests: the client's address (IPv4, or IPv6 /64), for per-client limits. */
+	ip?: string;
+	/** Devices and invite guests: the one camera they may address. */
+	camera?: string;
 }
 
-const GUEST_MAX = 4;
+// Guests need no credentials, so they are what a stranger can use to make the
+// camera work (it must open every box it gets). They are bounded here, and
+// the camera has its own budget. Setup guests (at a rendezvous) and invite
+// guests have separate slots: neither can push the other out.
+const GUEST_MAX = 8;
+const RV_GUEST_MAX = 8;
+const GUEST_MAX_PER_IP = 2;
 const GUEST_TTL_MS = 3 * 60 * 1000;
 const GUEST_MAX_FRAMES = 16;
+/** New guest sockets per minute: per client address, and in all. */
+const GUEST_CONNECTS_PER_IP = 6;
+const GUEST_CONNECTS_TOTAL = 60;
+const MINUTE_MS = 60 * 1000;
+/** Push alerts a camera may ask for per minute (it sends at most one per
+ * phone a minute itself). */
+const PUSHES_PER_MINUTE = 30;
+/** Largest frame relayed. Sealed SDP is a few KiB. */
+export const MAX_FRAME = 64 * 1024;
+
+/** Alert pictures (sealed for the alerted phones; docs/security.md, "Push
+ * alerts"): every blob is the same size, kept this long (alerts expire after
+ * 5 minutes), at most this many a minute and this many held per camera. */
+const ALERT_IMAGE_BYTES = 12 + 40 * 1024 + 16;
+const ALERT_IMAGE_TTL_MS = 10 * MINUTE_MS;
+const ALERT_IMAGES_PER_MINUTE = 10;
+const ALERT_IMAGES_HELD = 20;
+/** Picture fetches per client address per minute (the id is the only key). */
+const ALERT_IMAGE_FETCHES_PER_IP = 60;
+
+/** Presence reports per device per hour (a geofence crossing sends one per camera). */
+const PRESENCE_PER_HOUR = 30;
+const HOUR_MS = 60 * MINUTE_MS;
 
 const tagOf = (kind: Kind, id: string) => `${kind}:${id}`;
+const presenceKey = (camera: string, device: string) => `presence:${camera}:${device}`;
 const registryKey = (camera: string) => `devices:${camera}`;
+const guestsKey = (camera: string) => `guests:${camera}`;
 
-interface HubEnv {
+/** Per-client key: the IPv4 address, or the /64 of an IPv6 one. */
+export function clientKey(ip: string): string {
+	if (!ip.includes(":")) return ip;
+	return ip.split(":").slice(0, 4).join(":") + "::/64";
+}
+
+interface HubEnv extends ApnsEnv {
 	CF_VERSION: WorkerVersionMetadata;
 }
 
 export class Hub extends DurableObject<HubEnv> {
+	/** Recent guest connects (ms), per client key and in all. In memory: the
+	 * object only hibernates when idle, and then the window has passed anyway. */
+	private guestConnects = new Map<string, number[]>();
+	private allGuestConnects: number[] = [];
+	/** Whether each camera is expecting a guest (`guests` from the camera). */
+	private guestsOpen = new Map<string, boolean>();
+	/** Recent pushes (ms) per camera. */
+	private pushes = new Map<string, number[]>();
+	/** Recent presence reports (ms) per device. */
+	private presences = new Map<string, number[]>();
+	/** Recent alert pictures (ms) per camera, and fetches per client key. */
+	private alertImages = new Map<string, number[]>();
+	private alertImageFetches = new Map<string, number[]>();
+
 	constructor(ctx: DurableObjectState, env: HubEnv) {
 		super(ctx, env);
 		this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING_TEXT, PONG_TEXT));
@@ -81,11 +137,20 @@ export class Hub extends DurableObject<HubEnv> {
 		return false;
 	}
 
-	/** The device id a token proves, if its key is in `camera`'s registry. */
-	async verifyDevice(camera: string, token: string): Promise<string | null> {
+	/** The device id a token proves, if its key is in `camera`'s registry,
+	 * it is for this camera and endpoint, and its nonce is new. */
+	async verifyDevice(camera: string, token: string, purpose: Purpose): Promise<string | null> {
 		if (!camera) return null;
 		const registry = (await this.ctx.storage.get<HubDevice[]>(registryKey(camera))) ?? [];
-		return verifyDeviceToken(token, (id) => registry.find((d) => d.id === id)?.sig_pub ?? null);
+		const v = await verifyDeviceToken(token, camera, purpose, (id) => registry.find((d) => d.id === id)?.sig_pub ?? null);
+		if (!v) return null;
+		// One use per token: remember its nonce for as long as its time is valid.
+		const sql = this.ctx.storage.sql;
+		sql.exec("CREATE TABLE IF NOT EXISTS token_nonces (n TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
+		sql.exec("DELETE FROM token_nonces WHERE expires < ?", Date.now());
+		if (sql.exec("SELECT 1 FROM token_nonces WHERE n = ?", v.nonce).toArray().length > 0) return null;
+		sql.exec("INSERT INTO token_nonces (n, expires) VALUES (?, ?)", v.nonce, v.t + MAX_SKEW_MS);
+		return v.device;
 	}
 
 	async fetch(req: Request): Promise<Response> {
@@ -101,25 +166,41 @@ export class Hub extends DurableObject<HubEnv> {
 				attachment = { kind, id };
 				break;
 			case "device": {
-				const device = await this.verifyDevice(camera, req.headers.get("X-Device-Token") ?? "");
+				const device = await this.verifyDevice(camera, req.headers.get("X-Device-Token") ?? "", "ws");
 				if (!device) return new Response("unauthorized", { status: 401 });
 				id = device;
 				for (const old of this.ctx.getWebSockets(tagOf("device", id))) old.close(4000, "replaced");
-				attachment = { kind, id };
+				attachment = { kind, id, camera };
 				break;
 			}
 			case "guest": {
 				id = `g-${crypto.randomUUID()}`;
 				// A phone mid-setup waits at the rendezvous its setup code names.
 				const rv = req.headers.get("X-Rendezvous");
-				const guests = this.ctx.getWebSockets("guest");
-				// Oldest first: make room for this one.
-				for (const old of guests.slice(0, Math.max(0, guests.length - GUEST_MAX + 1))) {
+				const ip = clientKey(req.headers.get("X-Client-IP") ?? "");
+				const now = Date.now();
+				if (!this.allowGuestConnect(ip, now)) return new Response("too many requests", { status: 429 });
+				// An invite guest (joining) is only useful while the camera
+				// expects one. A setup guest connects before the camera has
+				// read its code, so it is always let in (its boxes are
+				// dropped until the camera expects a claim).
+				if (!rv && !(await this.isGuestsOpen(camera))) {
+					return new Response("the camera isn't expecting anyone to join", { status: 403 });
+				}
+				const pool = this.ctx.getWebSockets("guest").filter((ws) => !!(ws.deserializeAttachment() as Attachment).rv === !!rv);
+				// One client may hold only a few: its oldest makes room.
+				const mine = pool.filter((ws) => (ws.deserializeAttachment() as Attachment).ip === ip);
+				for (const old of mine.slice(0, Math.max(0, mine.length - GUEST_MAX_PER_IP + 1))) {
 					try {
-						old.close(4008, "too many guests");
+						old.close(4008, "too many guests from this address");
 					} catch {}
 				}
-				attachment = { kind, id, expires: Date.now() + GUEST_TTL_MS, frames: 0, ...(rv ? { rv } : {}) };
+				// Others' guests are never pushed out: when full, refuse.
+				if (pool.length - Math.max(0, mine.length - GUEST_MAX_PER_IP + 1) >= (rv ? RV_GUEST_MAX : GUEST_MAX)) {
+					return new Response("too many guests; try again shortly", { status: 503 });
+				}
+				// A setup guest doesn't know its camera's hub id until the hello.
+				attachment = { kind, id, expires: now + GUEST_TTL_MS, frames: 0, ip, ...(rv ? { rv } : { camera }) };
 				const alarm = await this.ctx.storage.getAlarm();
 				if (alarm == null || alarm > attachment.expires!) await this.ctx.storage.setAlarm(attachment.expires!);
 				break;
@@ -137,16 +218,105 @@ export class Hub extends DurableObject<HubEnv> {
 		// The build of *this object instance*: during a rollout a new Worker can
 		// still hand sockets to an old-version object, which is then evicted.
 		this.send(server, { type: "welcome", peer_id: id, server: "whitebox-cloud", build: this.env.CF_VERSION.id });
-		if (attachment.kind === "camera") this.broadcastCameras();
-		else this.send(server, { type: "cameras", cameras: this.cameraList() }, "hub");
+		if (attachment.kind === "camera") {
+			this.broadcastCameras();
+			// Each phone's latest presence, in case the camera missed it.
+			const stored = await this.ctx.storage.list<string>({ prefix: `presence:${id}:` });
+			for (const [key, blob] of stored) {
+				this.send(server, { type: "presence", device: key.slice(`presence:${id}:`.length), blob });
+			}
+		} else this.send(server, { type: "cameras", cameras: this.cameraList() }, "hub");
 
 		return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": SUBPROTOCOL } });
 	}
 
-	/** Close guests past their time. */
+	/** Count a guest connect; false if over the per-client or total rate. */
+	private allowGuestConnect(ip: string, now: number): boolean {
+		const since = now - MINUTE_MS;
+		this.allGuestConnects = this.allGuestConnects.filter((t) => t > since);
+		const mine = (this.guestConnects.get(ip) ?? []).filter((t) => t > since);
+		if (this.guestConnects.size > 1000) {
+			for (const [k, v] of this.guestConnects) if (!v.some((t) => t > since)) this.guestConnects.delete(k);
+		}
+		if (mine.length >= GUEST_CONNECTS_PER_IP || this.allGuestConnects.length >= GUEST_CONNECTS_TOTAL) {
+			this.guestConnects.set(ip, mine);
+			return false;
+		}
+		mine.push(now);
+		this.guestConnects.set(ip, mine);
+		this.allGuestConnects.push(now);
+		return true;
+	}
+
+	private async isGuestsOpen(camera: string): Promise<boolean> {
+		if (!camera) return false;
+		const known = this.guestsOpen.get(camera);
+		if (known !== undefined) return known;
+		const stored = (await this.ctx.storage.get<boolean>(guestsKey(camera))) ?? false;
+		this.guestsOpen.set(camera, stored);
+		return stored;
+	}
+
+	private imagesTable() {
+		const sql = this.ctx.storage.sql;
+		sql.exec("CREATE TABLE IF NOT EXISTS alert_images (id TEXT PRIMARY KEY, camera TEXT NOT NULL, data BLOB NOT NULL, expires INTEGER NOT NULL)");
+		return sql;
+	}
+
+	/** Earliest alert picture expiry, if any are held. */
+	private nextImageExpiry(): number {
+		const row = this.imagesTable().exec<{ e: number | null }>("SELECT MIN(expires) AS e FROM alert_images").one();
+		return row.e ?? Infinity;
+	}
+
+	/** A camera's sealed alert picture, kept until its alerts are stale. */
+	private async storeAlertImage(ws: WebSocket, camera: string, image: unknown, blob: unknown) {
+		if (typeof image !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(image) || typeof blob !== "string" || !/^[A-Za-z0-9_-]+$/.test(blob)) {
+			return this.error(ws, "bad_request", "bad alert image");
+		}
+		const data = fromB64u(blob);
+		if (data.byteLength !== ALERT_IMAGE_BYTES) return this.error(ws, "bad_request", "alert image has the wrong size");
+		const now = Date.now();
+		const recent = (this.alertImages.get(camera) ?? []).filter((t) => t > now - MINUTE_MS);
+		if (recent.length >= ALERT_IMAGES_PER_MINUTE) return this.error(ws, "bad_request", "too many alert images");
+		recent.push(now);
+		this.alertImages.set(camera, recent);
+		const sql = this.imagesTable();
+		sql.exec("DELETE FROM alert_images WHERE expires < ?", now);
+		sql.exec("INSERT OR REPLACE INTO alert_images (id, camera, data, expires) VALUES (?, ?, ?, ?)", image, camera, data.buffer, now + ALERT_IMAGE_TTL_MS);
+		sql.exec(
+			"DELETE FROM alert_images WHERE camera = ? AND id NOT IN (SELECT id FROM alert_images WHERE camera = ? ORDER BY expires DESC LIMIT ?)",
+			camera,
+			camera,
+			ALERT_IMAGES_HELD,
+		);
+		const alarm = await this.ctx.storage.getAlarm();
+		const expires = now + ALERT_IMAGE_TTL_MS;
+		if (alarm == null || alarm > expires) await this.ctx.storage.setAlarm(expires);
+	}
+
+	/** `GET /api/alert-image`: a sealed alert picture by its id (only the
+	 * alerted phones hold the key). `null` if unknown or expired; 429 when a
+	 * client asks too often. */
+	async alertImage(camera: string, image: string, ip: string): Promise<ArrayBuffer | null | 429> {
+		if (!/^[A-Za-z0-9_-]{22}$/.test(image)) return null;
+		const now = Date.now();
+		const who = clientKey(ip);
+		const recent = (this.alertImageFetches.get(who) ?? []).filter((t) => t > now - MINUTE_MS);
+		if (recent.length >= ALERT_IMAGE_FETCHES_PER_IP) return 429;
+		recent.push(now);
+		this.alertImageFetches.set(who, recent);
+		const rows = this.imagesTable()
+			.exec<{ data: ArrayBuffer }>("SELECT data FROM alert_images WHERE id = ? AND camera = ? AND expires >= ?", image, camera, now)
+			.toArray();
+		return rows[0]?.data ?? null;
+	}
+
+	/** Close guests past their time; drop stale alert pictures. */
 	async alarm() {
 		const now = Date.now();
-		let next = Infinity;
+		this.imagesTable().exec("DELETE FROM alert_images WHERE expires < ?", now);
+		let next = this.nextImageExpiry();
 		for (const ws of this.ctx.getWebSockets("guest")) {
 			const a = ws.deserializeAttachment() as Attachment;
 			if ((a.expires ?? 0) <= now) {
@@ -161,14 +331,7 @@ export class Hub extends DurableObject<HubEnv> {
 	async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
 		if (!(await this.checkGeneration())) return; // superseded: sockets are closing
 		const me = ws.deserializeAttachment() as Attachment;
-		let frame: HubFrame;
-		try {
-			frame = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
-		} catch {
-			return this.error(ws, "bad_request", "not JSON");
-		}
-		if (frame?.v !== VERSION) return this.error(ws, "unsupported_version", `hub speaks v${VERSION}`);
-
+		// Every guest frame counts, well-formed or not.
 		if (me.kind === "guest") {
 			me.frames = (me.frames ?? 0) + 1;
 			ws.serializeAttachment(me);
@@ -178,6 +341,24 @@ export class Hub extends DurableObject<HubEnv> {
 				} catch {}
 				return;
 			}
+		}
+		const size = typeof raw === "string" ? raw.length : raw.byteLength;
+		if (size > MAX_FRAME) {
+			try {
+				ws.close(1009, "frame too large");
+			} catch {}
+			return;
+		}
+		let frame: HubFrame;
+		try {
+			frame = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+		} catch {
+			return this.error(ws, "bad_request", "not JSON");
+		}
+		if (frame?.v !== VERSION) return this.error(ws, "unsupported_version", `hub speaks v${VERSION}`);
+		// Guests may say hello, ping, and send sealed boxes; nothing else.
+		if (me.kind === "guest" && !["hello", "ping", "pong", "sealed"].includes(frame.type)) {
+			return this.error(ws, "unauthorized", `guests may not send ${frame.type}`);
 		}
 
 		switch (frame.type) {
@@ -195,6 +376,11 @@ export class Hub extends DurableObject<HubEnv> {
 			case "devices":
 				if (me.kind !== "camera") return this.error(ws, "unauthorized", "only a camera publishes devices");
 				return this.setRegistry(me.id, frame.devices);
+			case "guests":
+				if (me.kind !== "camera") return this.error(ws, "unauthorized", "only a camera opens to guests");
+				this.guestsOpen.set(me.id, frame.open === true);
+				await this.ctx.storage.put(guestsKey(me.id), frame.open === true);
+				return;
 			case "setup_hello": {
 				// Camera → the phone waiting at a setup rendezvous (opaque to us).
 				if (me.kind !== "camera") return this.error(ws, "unauthorized", "only a camera says setup hello");
@@ -208,6 +394,12 @@ export class Hub extends DurableObject<HubEnv> {
 				}
 				return;
 			}
+			case "push":
+				if (me.kind !== "camera") return this.error(ws, "unauthorized", "only a camera sends push alerts");
+				return this.push(ws, me.id, frame);
+			case "alert_image":
+				if (me.kind !== "camera") return this.error(ws, "unauthorized", "only a camera sends alert images");
+				return this.storeAlertImage(ws, me.id, frame.image, frame.blob);
 			case "sealed":
 				break;
 			default:
@@ -218,6 +410,15 @@ export class Hub extends DurableObject<HubEnv> {
 		// a camera addresses one device or guest.
 		const to = frame.to;
 		if (!to) return this.error(ws, "bad_request", "missing `to`");
+		// A device (or invite guest) talks only to the camera it connected for.
+		if (me.kind !== "camera" && me.camera !== undefined && to !== me.camera) {
+			return this.error(ws, "unauthorized", "not your camera");
+		}
+		// A guest's box would make the camera do an ECDH: pass it on only
+		// while the camera expects a guest.
+		if (me.kind === "guest" && !(await this.isGuestsOpen(to))) {
+			return this.error(ws, "unauthorized", "the camera isn't expecting a guest");
+		}
 		const out = JSON.stringify({ v: VERSION, type: "sealed", to, from: me.id, enc: frame.enc, ct: frame.ct });
 		const targets =
 			me.kind === "camera"
@@ -233,6 +434,49 @@ export class Hub extends DurableObject<HubEnv> {
 		}
 	}
 
+	/** A phone's presence report (`POST /api/presence`): sealed for the camera,
+	 * so we only check it comes from one of the camera's devices, keep the
+	 * latest, and pass it on. Returns an HTTP status. */
+	async presence(camera: string, device: string, blob: string): Promise<204 | 400 | 404 | 429> {
+		if (!camera || !/^[A-Za-z0-9_-]{8,700}$/.test(blob)) return 400;
+		const registry = (await this.ctx.storage.get<HubDevice[]>(registryKey(camera))) ?? [];
+		if (!registry.some((d) => d.id === device)) return 404;
+		const now = Date.now();
+		const recent = (this.presences.get(device) ?? []).filter((t) => t > now - HOUR_MS);
+		if (recent.length >= PRESENCE_PER_HOUR) return 429;
+		recent.push(now);
+		this.presences.set(device, recent);
+		await this.ctx.storage.put(presenceKey(camera, device), blob);
+		for (const ws of this.ctx.getWebSockets(tagOf("camera", camera))) this.send(ws, { type: "presence", device, blob });
+		return 204;
+	}
+
+	/** A camera asks for a push alert to one of its paired devices. The note
+	 * is sealed for the phone; we only hand it to Apple. */
+	private async push(ws: WebSocket, camera: string, frame: Extract<HubFrame, { type: "push" }>) {
+		const device = frame.to ?? "";
+		const fail = (status: number, reason: string, gone = false) =>
+			this.send(ws, { type: "push_failed", device, status, reason, gone });
+		const registry = (await this.ctx.storage.get<HubDevice[]>(registryKey(camera))) ?? [];
+		if (!registry.some((d) => d.id === device)) return fail(0, "not one of this camera's devices");
+		if (!/^[0-9a-fA-F]{32,200}$/.test(frame.token ?? "") || (frame.env !== "sandbox" && frame.env !== "production")) {
+			return fail(0, "bad token");
+		}
+		if (typeof frame.payload !== "string" || frame.payload.length > 2048 || typeof frame.camera !== "string" || frame.camera.length > 64) {
+			return fail(0, "bad payload");
+		}
+		const now = Date.now();
+		const recent = (this.pushes.get(camera) ?? []).filter((t) => t > now - MINUTE_MS);
+		if (recent.length >= PUSHES_PER_MINUTE) return fail(429, "too many pushes");
+		recent.push(now);
+		this.pushes.set(camera, recent);
+		const r = await sendPush(this.env, { token: frame.token, env: frame.env, camera: frame.camera, payload: frame.payload });
+		if (!r.ok) {
+			console.warn(`push to ${device}: ${r.status} ${r.reason}`);
+			fail(r.status, r.reason, r.gone);
+		}
+	}
+
 	/** Store a camera's registry and drop the sockets of devices no longer in it. */
 	private async setRegistry(camera: string, devices: HubDevice[]) {
 		if (!Array.isArray(devices)) return;
@@ -241,9 +485,14 @@ export class Hub extends DurableObject<HubEnv> {
 			.map((d) => ({ id: d.id, sig_pub: d.sig_pub }));
 		await this.ctx.storage.put(registryKey(camera), clean);
 		const allowed = new Set(clean.map((d) => d.id));
+		// Forget removed devices' presence.
+		const stored = await this.ctx.storage.list({ prefix: `presence:${camera}:` });
+		const stale = [...stored.keys()].filter((k) => !allowed.has(k.slice(`presence:${camera}:`.length)));
+		if (stale.length) await this.ctx.storage.delete(stale);
 		for (const ws of this.ctx.getWebSockets("device")) {
 			const a = ws.deserializeAttachment() as Attachment;
-			if (!allowed.has(a.id)) {
+			// Only this camera's devices: another camera's registry is its own.
+			if (a.camera === camera && !allowed.has(a.id)) {
 				try {
 					ws.close(4003, "device removed");
 				} catch {}

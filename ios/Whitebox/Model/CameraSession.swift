@@ -55,6 +55,10 @@ final class CameraSession: Identifiable {
     private(set) var mode: Mode = .live
     private(set) var state: CameraState?
     private(set) var motion = false
+    /// Where things are moving in the live picture (camera-computed), for
+    /// motion tagging. Empty when nothing is.
+    private(set) var motionBoxes: [MotionBox] = []
+    private var boxesExpiry: Task<Void, Never>?
     private(set) var recordings: Recordings?
     private(set) var playback: Playback?
     private(set) var talking = false
@@ -71,6 +75,19 @@ final class CameraSession: Identifiable {
     let grabber = FrameGrabber()
     /// A notice for the user (failed command, playback ended…).
     var notice: Notice?
+    /// Recording thumbnails (in memory only).
+    @ObservationIgnored let thumbs = ThumbStore()
+    /// While a finger scrubs the recordings filmstrip: the time under it
+    /// (the video stage shows that moment's picture), and how close a picture
+    /// must be to count.
+    var scrub: (timeMs: Double, within: Double)?
+    /// Bumped when thumbnails arrive, so views showing them redraw.
+    private(set) var thumbsVersion = 0
+    private var thumbsOpen = false
+    private var thumbReq: UInt32 = 0
+    /// Times views want pictures for, not answered yet (oldest dropped after 10 s).
+    private var thumbWants: [(t: UInt64, tolerance: UInt64, at: Date)] = []
+    private var thumbFlush: Task<Void, Never>?
 
     struct Notice: Identifiable, Equatable {
         let id = UUID()
@@ -91,8 +108,10 @@ final class CameraSession: Identifiable {
     private var waiting: [UInt32: CheckedContinuation<ControlMsg, Error>] = [:]
     private var retryTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
-    private var unauthorizedCount = 0
     var onRevoked: (() -> Void)?
+    /// Push alert settings to give the camera on every hub connect.
+    var notifySettings: (() -> NotifySettings?)?
+    var onNotifySent: (() -> Void)?
 
     init(paired: PairedCamera, keys: any DeviceKeys) throws {
         self.paired = paired
@@ -104,6 +123,8 @@ final class CameraSession: Identifiable {
     var recordedTrack: RTCVideoTrack? { peer?.recVideo }
     var isOwner: Bool { paired.role == .owner }
     var controlReady = false
+    /// The camera's recordings have thumbnails and their channel is open.
+    var thumbnailsReady: Bool { controlReady && thumbsOpen && state?.thumbnails == true }
 
     // MARK: lifecycle
 
@@ -137,6 +158,8 @@ final class CameraSession: Identifiable {
     /// The camera screen appeared / disappeared.
     func setWantsStream(_ on: Bool) {
         wantsStream = on
+        // Its alerts aren't shown as banners while its live view is.
+        if on { Alerts.shared.watching = id } else if Alerts.shared.watching == id { Alerts.shared.watching = nil }
         if on {
             activate()
             if peer == nil { startStreamIfPossible() }
@@ -158,16 +181,20 @@ final class CameraSession: Identifiable {
             if status != .live, wantsStream { set(.connecting, "Connecting…") }
         case .connected:
             hubConnected = true
-            unauthorizedCount = 0
+            sendNotify()
         case .frame(let f):
             onHubFrame(f)
         case .disconnected:
             hubConnected = false
             if wantsStream, status != .live { set(.reconnecting, "Reconnecting…") }
         case .unauthorized:
+            // The relay is not trusted: a refusal from it (a wrong clock, a
+            // lost registry, a hostile hub) must never delete the pairing.
+            // Only the camera's own sealed `revoked` does that. HubClient keeps
+            // retrying; the user can still remove the camera by hand.
             hubConnected = false
-            unauthorizedCount += 1
-            if unauthorizedCount >= 2 { markRevoked() }
+            stopPeer()
+            set(.failed, "The relay refused this iPhone. Check the iPhone's date and time; if \(name) removed it, remove the camera here.")
         }
     }
 
@@ -223,6 +250,7 @@ final class CameraSession: Identifiable {
             motion = true
         case .event(.motionEnded):
             motion = false
+            setBoxes([])
             if controlReady { Task { await refreshRecordings() } }
         case .joinRequest(let r):
             addPending(r)
@@ -230,6 +258,20 @@ final class CameraSession: Identifiable {
             markRevoked()
         default:
             break
+        }
+    }
+
+    /// Give the camera this phone's alert settings (sealed). Also re-sent on
+    /// every connect, so a camera that lost them, or missed a change, catches up.
+    func sendNotify() {
+        guard hubConnected, let hub, let s = notifySettings?(), let f = try? channel.seal(.notify(s)) else { return }
+        Task {
+            do {
+                try await hub.send(f)
+                onNotifySent?()
+            } catch {
+                print("whitebox: alert settings to \(name): \(error)")
+            }
         }
     }
 
@@ -265,7 +307,6 @@ final class CameraSession: Identifiable {
             do {
                 let ice = try await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys)
                 guard generation == streamGeneration else { return }
-                AudioSetup.configure()
                 let peer = try PeerConnection(iceServers: ice) { [weak self] e in self?.onPeer(e, generation) }
                 peer.setSoundOn(soundOn)
                 self.peer = peer
@@ -318,6 +359,10 @@ final class CameraSession: Identifiable {
             failWaiting()
         case .control(let data):
             onControl(data)
+        case .thumbsOpen:
+            thumbsOpen = true
+        case .thumb(let data):
+            onThumb(data)
         }
     }
 
@@ -339,12 +384,16 @@ final class CameraSession: Identifiable {
         peer = nil
         session = nil
         controlReady = false
+        thumbsOpen = false
+        thumbWants = []
+        scrub = nil
         failWaiting()
         talking = false
         mode = .live
         playback = nil
         stats = nil
         viewers = nil
+        setBoxes([])
     }
 
     private func stopStream() {
@@ -378,13 +427,22 @@ final class CameraSession: Identifiable {
             return
         }
         switch f.msg {
-        case .motion(let a): motion = a
+        case .motion(let a):
+            motion = a
+            if !a { setBoxes([]) }
+        case .motionBoxes(let b): setBoxes(b)
         case .playback(let pos, let speed, let paused):
             if mode == .playback { playback = Playback(positionMs: Double(pos), speed: speed, paused: paused, at: Date()) }
         case .playbackEnded:
             notice = Notice(text: "Reached the end of the recording.", isError: false)
             setMode(.live)
         case .viewers(let l, let p): viewers = Viewers(live: Int(l), playback: Int(p))
+        case .privacy(let on):
+            state?.privacy = on
+            if on {
+                motion = false
+                setBoxes([])
+            }
         case .joinRequest(let r): addPending(r)
         default: break
         }
@@ -440,10 +498,89 @@ final class CameraSession: Identifiable {
         }
     }
 
+    // MARK: thumbnails
+
+    /// Ask for pictures near these times (`urgent`: ahead of earlier wants,
+    /// e.g. under a finger). Wants are batched into one request; a newer
+    /// request replaces the camera's queue for us, so it repeats what is
+    /// still unanswered.
+    func wantThumbs(_ times: [UInt64], tolerance: UInt64, urgent: Bool = false) {
+        guard thumbnailsReady else { return }
+        let now = Date()
+        thumbWants.removeAll { now.timeIntervalSince($0.at) > 10 }
+        let new = times.filter { t in !thumbs.isAnswered(t) && !thumbWants.contains { $0.t == t } }
+        guard !new.isEmpty else { return }
+        let items = new.map { (t: $0, tolerance: tolerance, at: now) }
+        thumbWants = urgent ? items + thumbWants : thumbWants + items
+        guard thumbFlush == nil else { return }
+        thumbFlush = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            self?.flushThumbs()
+        }
+    }
+
+    private func flushThumbs() {
+        thumbFlush = nil
+        guard thumbnailsReady, let peer, !thumbWants.isEmpty else { return }
+        let batch = thumbWants.prefix(ThumbReply.maxTimes)
+        thumbReq &+= 1
+        let msg = ControlMsg.thumbs(req: thumbReq, timesMs: batch.map(\.t), toleranceMs: batch.map(\.tolerance).max() ?? 0)
+        // No id: the camera's ack isn't waited for; the pictures are the answer.
+        if let data = try? JSONEncoder().encode(ControlFrame(msg)) { _ = peer.send(data) }
+    }
+
+    private func onThumb(_ data: Data) {
+        guard let r = ThumbReply(data) else { return }
+        thumbWants.removeAll { $0.t == r.askedMs }
+        Task {
+            let small = if let j = r.jpeg { await ThumbStore.decode(j) } else { UIImage?.none }
+            thumbs.add(r, small: small, nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
+            thumbsVersion &+= 1
+        }
+    }
+
     // MARK: commands
 
     func ptz(pan: Int, tilt: Int) {
         Task { await run(.ptz(pan: pan, tilt: tilt)) }
+    }
+
+    /// Privacy mode: the camera stops watching, listening, recording and
+    /// alerting, and turns its lens away. Every viewer hears of it (`.privacy`).
+    func setPrivacy(_ on: Bool) {
+        let before = state?.privacy
+        state?.privacy = on // feels instant; put back if the camera refuses
+        if on {
+            motion = false
+            setBoxes([])
+        }
+        Task {
+            if await run(.setPrivacy(on: on)) == nil, let before { state?.privacy = before }
+        }
+    }
+
+    /// Motion tracking: the camera turns to follow what moves.
+    func setTracking(_ on: Bool) {
+        let before = state?.tracking
+        state?.tracking = on // feels instant; put back if the camera refuses
+        Task {
+            if await run(.setTracking(on: on)) == nil { state?.tracking = before }
+        }
+    }
+
+    /// The camera sends an empty list when motion stops; if that is ever
+    /// missed, boxes still fade after a few seconds without an update.
+    private func setBoxes(_ b: [MotionBox]) {
+        boxesExpiry?.cancel()
+        boxesExpiry = nil
+        if b != motionBoxes { motionBoxes = b }
+        guard !b.isEmpty else { return }
+        // The camera repeats unchanged boxes every second.
+        boxesExpiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.motionBoxes = []
+        }
     }
 
     func setNight(_ mode: NightMode) {
@@ -486,23 +623,31 @@ final class CameraSession: Identifiable {
 
     private func setMode(_ m: Mode, _ p: Playback? = nil) {
         mode = m
+        if m == .playback { setBoxes([]) }
         playback = m == .playback ? p : nil
         peer?.resetStats()
     }
 
+    /// Whether the Talk button is held. Asking for the microphone is async:
+    /// a quick tap can let go before it answers, and the mic must then stay off.
+    private var wantsTalk = false
+
     func setTalking(_ on: Bool) {
-        guard on != talking, let peer else { return }
+        wantsTalk = on
+        guard let peer else { return }
         if !on {
             peer.setTalking(false)
             talking = false
             return
         }
+        guard !talking else { return }
         Task {
             guard await AVAudioApplication.requestRecordPermission() else {
+                wantsTalk = false
                 notice = Notice(text: "Allow the microphone in Settings to talk through the camera.", isError: true)
                 return
             }
-            guard self.peer === peer else { return }
+            guard self.peer === peer, wantsTalk, !talking else { return }
             peer.setTalking(true)
             talking = true
         }

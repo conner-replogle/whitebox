@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>aps-environment</key>
+	<string>development</string>
+	<!-- The app's own group first, so its other keychain items stay private to
+	     it; the shared group holds only the push keys (read by WhiteboxNotify). -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)sh.whitebox.app</string>
+		<string>$(AppIdentifierPrefix)sh.whitebox.shared</string>
+	</array>
+</dict>
+</plist>

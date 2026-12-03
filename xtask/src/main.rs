@@ -9,6 +9,9 @@
 //!   daemon [host]         build + deploy whiteboxd, stop the running one (SIGTERM, wait for exit),
 //!                         start it with /etc/whitebox/env, show the first log lines
 //!   proto                 regenerate TypeScript protocol types (proto/ts) from crates/wb-proto
+//!   harden [host]         LAN hardening (install runs it too): ONVIF off, thingino web UI on
+//!                         localhost only, SSH key login only, thingino account locked,
+//!                         anti-spoofing sysctls
 //!   stop-stock [host]     stop thingino's streamer + motors-daemon so we own the hardware
 //!                         (never rmmod motor: see docs/hardware.md)
 //!
@@ -81,6 +84,7 @@ fn main() {
                 .expect("write index.ts");
             println!("[xtask] wrote {} protocol types to proto/ts", names.len());
         }
+        "harden" => harden(rest.first().map_or(default_host.as_str(), String::as_str)),
         "stop-stock" => stop_stock(rest.first().map_or(default_host.as_str(), String::as_str)),
         _ => usage(),
     }
@@ -247,7 +251,8 @@ fn install(host: &str) {
     let keep = root.join("target/deployed");
     std::fs::create_dir_all(&keep).expect("target/deployed");
     std::fs::copy(format!("{TARGET_DIR}/whiteboxd"), keep.join("whiteboxd")).expect("keep unstripped whiteboxd");
-    upload(&bin, "/usr/bin/whiteboxd", host);
+    harden(host);
+    install_binary(&bin, "/usr/bin/whiteboxd", host);
     upload(scripts.join("whitebox-supervise").to_str().unwrap(), "/usr/sbin/whitebox-supervise", host);
     upload(scripts.join("S95whitebox").to_str().unwrap(), "/etc/init.d/S95whitebox", host);
     ssh_status(
@@ -258,11 +263,78 @@ fn install(host: &str) {
          sed -i 's#^KEY_ENTER TIMED 5 .*#KEY_ENTER TIMED 5 mkdir -p /run/whitebox; touch /run/whitebox/setup#' /etc/thingino-button.conf; \
          grep -q 'TIMED 5 .*whitebox/setup' /etc/thingino-button.conf || { echo 'thingino-button.conf: 5 s hold not changed'; exit 1; }; \
          killall thingino-button 2>/dev/null; sleep 1; /etc/init.d/S15thingino-button start >/dev/null 2>&1; sleep 1; \
-         n=$(ps | grep -v grep | grep -c 'thingino-button'); [ \"$n\" = 1 ] || { echo \"thingino-button: $n copies running\"; exit 1; }; \
+         for i in 1 2 3 4 5 6 7 8 9 10; do n=$(ps | grep -v grep | grep -c 'thingino-button'); [ \"$n\" = 1 ] && break; sleep 0.5; done; \
+         [ \"$n\" = 1 ] || { echo \"thingino-button: $n copies running\"; exit 1; }; \
          logread | grep 'thingino-button' | grep 'TIMED, time=5' | tail -1 | grep -q 'whitebox/setup' || { echo 'thingino-button did not load the setup action'; exit 1; }; \
          /etc/init.d/S95whitebox restart; rm -f /tmp/whiteboxd /tmp/whiteboxd.log; \
          for i in $(seq 1 40); do logread | grep -q 'whiteboxd.*welcome from' && break; sleep 0.5; done; \
          /etc/init.d/S95whitebox status; logread | grep whitebox | grep -v 'FPGA\\|Board\\|-----' | tail -12",
+    );
+}
+
+/// Shrink what the camera exposes on the LAN (idempotent; `install` runs it).
+/// * ONVIF discovery + events are stopped and disabled: whitebox doesn't use
+///   them and they accept thingino's factory `thingino`/`thingino` login.
+/// * thingino's web UI (and the ONVIF CGI it serves) listens on localhost only:
+///   reach it with `ssh -L 8443:127.0.0.1:443 root@<camera>`. Portal mode (the
+///   recovery hotspot, 172.16.0.1) has its own listen addresses and still works.
+/// * dropbear refuses passwords (`-s`): key login only. Before restarting it,
+///   check there is a key in authorized_keys, so this can't lock us out.
+/// * thingino's `thingino` account (ONVIF/RTSP, factory password `thingino`)
+///   is locked.
+/// * This kernel has no netfilter (no firewall possible without rebuilding
+///   it), so sysctls refuse spoofed sources, ICMP redirects and source routing.
+fn harden(host: &str) {
+    ssh_status(
+        host,
+        "set -e; \
+         for s in /etc/init.d/S96onvif_discovery /etc/init.d/S97onvif_notify; do \
+           [ -x \"$s\" ] && { $s stop >/dev/null 2>&1 || true; chmod -x \"$s\"; echo \"disabled $s\"; }; done; \
+         killall wsd_simple_server onvif_notify_server 2>/dev/null || true; \
+         d=/etc/default/uhttpd; \
+         if ! grep -q '^UHTTPD_HTTP_LISTEN=\"127.0.0.1:80\"' $d || ! grep -q '^UHTTPD_HTTPS_LISTEN=\"127.0.0.1:443\"' $d; then \
+           sed -i -e '/^UHTTPD_HTTP_LISTEN=/d' -e '/^UHTTPD_HTTPS_LISTEN=/d' $d; \
+           printf 'UHTTPD_HTTP_LISTEN=\"127.0.0.1:80\"\\nUHTTPD_HTTPS_LISTEN=\"127.0.0.1:443\"\\n' >> $d; \
+           [ -f /run/portal_mode ] || { /etc/init.d/S60uhttpd stop >/dev/null 2>&1 || true; killall uhttpd 2>/dev/null || true; sleep 1; /etc/init.d/S60uhttpd start >/dev/null 2>&1 || true; }; \
+           echo 'web UI: localhost only'; fi; \
+         if ! grep -q '^DAEMON_ARGS=\"-k -K 300 -R -s\"' /etc/init.d/S30dropbear; then \
+           grep -q '^ssh-' /root/.ssh/authorized_keys || { echo 'no key in /root/.ssh/authorized_keys: not disabling SSH passwords'; exit 1; }; \
+           sed -i 's/^DAEMON_ARGS=\"-k -K 300 -R\"$/DAEMON_ARGS=\"-k -K 300 -R -s\"/' /etc/init.d/S30dropbear; \
+           grep -q '^DAEMON_ARGS=\"-k -K 300 -R -s\"' /etc/init.d/S30dropbear || { echo 'S30dropbear: DAEMON_ARGS not as expected'; exit 1; }; \
+           kill $(cat /run/dropbear.pid) 2>/dev/null || true; sleep 1; /etc/init.d/S30dropbear start >/dev/null 2>&1; \
+           echo 'ssh: key login only'; fi; \
+         if ! grep -q '^thingino:!' /etc/shadow; then passwd -l thingino >/dev/null 2>&1; grep -q '^thingino:!' /etc/shadow && echo 'thingino account: locked'; fi; \
+         mkdir -p /etc/sysctl.d; \
+         printf '%s\\n' '# whitebox (cargo xtask harden): no netfilter in this kernel, so at least' \
+           '# refuse spoofed sources, ICMP redirects and source routing.' \
+           'net.ipv4.conf.all.rp_filter = 1' 'net.ipv4.conf.default.rp_filter = 1' \
+           'net.ipv4.conf.all.accept_redirects = 0' 'net.ipv4.conf.default.accept_redirects = 0' \
+           'net.ipv4.conf.all.send_redirects = 0' 'net.ipv4.conf.all.accept_source_route = 0' \
+           'net.ipv6.conf.all.accept_redirects = 0' 'net.ipv6.conf.default.accept_redirects = 0' \
+           'net.ipv4.icmp_echo_ignore_broadcasts = 1' > /etc/sysctl.d/90-whitebox.conf; \
+         sysctl -q -p /etc/sysctl.d/90-whitebox.conf >/dev/null 2>&1 || echo 'some sysctls not supported by this kernel'; \
+         netstat -tuln | grep -v '127.0.0.1\\|::1' | grep LISTEN || true",
+    );
+}
+
+/// Install the daemon binary without needing room for two copies on the
+/// flash (~9 MB, the binary ~6 MB): a running binary's blocks stay allocated
+/// until it exits, so writing beside it can fill the flash. Stream it to
+/// tmpfs, skip it if unchanged, else stop the daemon (freeing the old
+/// copy) and copy it in. `install` starts the daemon again afterwards.
+fn install_binary(local: &str, remote: &str, host: &str) {
+    let staged = "/tmp/whitebox-install.bin";
+    upload(local, staged, host);
+    ssh_status(
+        host,
+        &format!(
+            "set -e; if [ -f {remote} ] && [ \"$(md5sum < {staged})\" = \"$(md5sum < {remote})\" ]; then \
+               rm -f {staged}; echo '[xtask] {remote} unchanged'; exit 0; fi; \
+             [ -x /etc/init.d/S95whitebox ] && /etc/init.d/S95whitebox stop >/dev/null 2>&1 || true; \
+             rm -f {remote} {remote}.new; \
+             if cp {staged} {remote}.new && chmod 755 {remote}.new && mv {remote}.new {remote}; then rm -f {staged}; echo '[xtask] installed {remote}'; \
+             else rm -f {remote}.new; echo 'copy to flash failed: the binary is still in {staged}'; df -h /overlay; exit 1; fi"
+        ),
     );
 }
 
@@ -275,7 +347,12 @@ fn upload(local: &str, remote: &str, host: &str) {
         exit(1)
     });
     let ok = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", &format!("root@{host}"), &format!("cat > {remote}.new && chmod 755 {remote}.new && mv {remote}.new {remote}")])
+        .args([
+            "-o",
+            "BatchMode=yes",
+            &format!("root@{host}"),
+            &format!("cat > {remote}.new && chmod 755 {remote}.new && mv {remote}.new {remote} || {{ rm -f {remote}.new; exit 1; }}"),
+        ])
         .stdin(Stdio::from(f))
         .status()
         .map(|s| s.success())

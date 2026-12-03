@@ -14,8 +14,12 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
   "version_metadata": { "binding": "CF_VERSION" },
   "vars": {
-    "CAMERA_ID": "pan"
+    "CAMERA_ID": "pan",
+    // Push alerts (Apple): the team and the app's bundle id.
+    "APNS_TEAM_ID": "4VLGT28337",
+    "APNS_TOPIC": "sh.whitebox.app"
   }
   // Secrets (wrangler secret put): CAMERA_TOKEN, optionally TURN_KEY_ID +
-  // TURN_KEY_API_TOKEN (Cloudflare Realtime TURN).
+  // TURN_KEY_API_TOKEN (Cloudflare Realtime TURN), and for push alerts
+  // APNS_KEY_ID + APNS_KEY (an APNs auth key, the .p8 file's text).
 }

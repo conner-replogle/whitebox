@@ -4,9 +4,11 @@
 //
 // * Camera: one bearer token per camera deployment.
 // * Paired device: `Authorization: Whitebox <token>`, token =
-//   b64u({"d":<device id>,"t":<unix ms>}) "." b64u(ECDSA P-256 r‖s over
-//   "whitebox.v2 hub-auth\0" + the first part), checked against the device's
-//   signing key in the camera's registry (see wb-trust's hubauth.rs).
+//   b64u({"d":<device id>,"t":<unix ms>,"c":<camera hub id>,"p":"ws"|"ice","n":<nonce>})
+//   "." b64u(ECDSA P-256 r‖s over "whitebox.v2 hub-auth\0" + the first part),
+//   checked against the device's signing key in the camera's registry (see
+//   wb-trust's hubauth.rs). A token is for one camera and one endpoint, and
+//   the hub refuses its nonce a second time, so a captured token is useless.
 
 const enc = new TextEncoder();
 const MAX_SKEW_MS = 5 * 60 * 1000;
@@ -32,7 +34,7 @@ export function deviceToken(req: Request): string | null {
 	return h.startsWith("Whitebox ") ? h.slice(9).trim() : null;
 }
 
-function fromB64u(s: string): Uint8Array<ArrayBuffer> {
+export function fromB64u(s: string): Uint8Array<ArrayBuffer> {
 	const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4);
 	const bin = atob(b64);
 	const out = new Uint8Array(bin.length);
@@ -40,14 +42,32 @@ function fromB64u(s: string): Uint8Array<ArrayBuffer> {
 	return out;
 }
 
-/** Verify a device token; `keyOf` gives a registered device's signing key (b64u X9.63). */
-export async function verifyDeviceToken(token: string, keyOf: (id: string) => string | null): Promise<string | null> {
+export type Purpose = "ws" | "ice";
+export interface VerifiedToken {
+	device: string;
+	nonce: string;
+	/** Token time (ms): the nonce must be remembered until `t + MAX_SKEW_MS`. */
+	t: number;
+}
+export { MAX_SKEW_MS };
+
+/** Verify a device token for `camera`'s `purpose` endpoint; `keyOf` gives a
+ * registered device's signing key (b64u X9.63). The caller must still refuse
+ * a nonce it has seen. */
+export async function verifyDeviceToken(
+	token: string,
+	camera: string,
+	purpose: Purpose,
+	keyOf: (id: string) => string | null,
+): Promise<VerifiedToken | null> {
 	try {
 		const [payload, sig] = token.split(".");
 		if (!payload || !sig) return null;
-		const p = JSON.parse(new TextDecoder().decode(fromB64u(payload))) as { d?: unknown; t?: unknown };
+		const p = JSON.parse(new TextDecoder().decode(fromB64u(payload))) as { d?: unknown; t?: unknown; c?: unknown; p?: unknown; n?: unknown };
 		if (typeof p.d !== "string" || typeof p.t !== "number") return null;
 		if (Math.abs(Date.now() - p.t) > MAX_SKEW_MS) return null;
+		if (p.c !== camera || p.p !== purpose) return null;
+		if (typeof p.n !== "string" || !/^[A-Za-z0-9_-]{16,32}$/.test(p.n)) return null;
 		const pub = keyOf(p.d);
 		if (!pub) return null;
 		const key = await crypto.subtle.importKey("raw", fromB64u(pub), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
@@ -57,7 +77,7 @@ export async function verifyDeviceToken(token: string, keyOf: (id: string) => st
 			fromB64u(sig),
 			enc.encode(`whitebox.v2 hub-auth\0${payload}`),
 		);
-		return ok ? p.d : null;
+		return ok ? { device: p.d, nonce: p.n, t: p.t } : null;
 	} catch {
 		return null;
 	}

@@ -42,6 +42,6 @@ pub use encoder::{Codec, Encoder, EncoderGroup, Pack, Profile, RateControl, Stre
 pub use error::{Error, Result};
 pub use framesource::{FrameSource, FrameSourceConfig};
 pub use isp::{AntiFlicker, Exposure, Flip, Isp, RunningMode};
-pub use ivs::{IvsGroup, MotionConfig, MotionDetector, MotionResult, MAX_ZONES};
+pub use ivs::{BlockMap, BlockMotionConfig, BlockMotionDetector, IvsGroup, MotionConfig, MotionDetector, MotionResult, BLOCK, MAX_ZONES};
 pub use sensor::Sensor;
 pub use system::{timestamp_us, version, System, SystemConfig};

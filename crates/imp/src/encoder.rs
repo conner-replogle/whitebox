@@ -228,11 +228,15 @@ impl Encoder {
     /// A JPEG channel in an existing group (shares the group's source, e.g.
     /// alongside H.264). Quality 1..=98. Create it before the source is
     /// enabled; call [`start`](Self::start) only while you want snapshots.
+    /// `fps` is the source's rate: libimp paces a JPEG channel to it, so a
+    /// lower one delays a snapshot (at 1, every grab after the first waited
+    /// about a second).
     pub fn new_jpeg(
         group: &EncoderGroup,
         chn: i32,
         width: u32,
         height: u32,
+        fps: u32,
         quality: u8,
     ) -> Result<Encoder> {
         let mut attr = sys::IMPEncoderChnAttr::default();
@@ -245,7 +249,7 @@ impl Encoder {
                     sys::IMP_ENC_RC_MODE_FIXQP,
                     width as u16,
                     height as u16,
-                    1,
+                    fps.max(1),
                     1,
                     0,
                     0,

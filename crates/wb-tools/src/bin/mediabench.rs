@@ -260,7 +260,7 @@ fn playback(dir: &Path, store_dir: &Path) {
             let at = base + rnd % (4 * 60_000 - 1_000);
             let _ = fs::write("/proc/sys/vm/drop_caches", "1");
             let t = Instant::now();
-            if matches!(Player::open(&sub, at, 1.0, Instant::now()), Ok(Some(_))) {
+            if matches!(Player::open(&sub, None, at, 1.0, Instant::now()), Ok(Some(_))) {
                 v.push(ms(t.elapsed()));
             }
         }

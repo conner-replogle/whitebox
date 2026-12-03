@@ -28,6 +28,8 @@ pub struct Peer {
     pub rec_video: Option<(Mid, Pt)>,
     pub rec_audio: Option<(Mid, Pt)>,
     pub control: Option<ChannelId>,
+    /// Recording thumbnails go out here (binary; see thumbs.rs).
+    pub thumbs: Option<ChannelId>,
     pub connected: bool,
     pub created: Instant,
     /// Set while this viewer reviews a recording (its playback thread).
@@ -78,6 +80,7 @@ impl Peer {
             rec_video: None,
             rec_audio: None,
             control: None,
+            thumbs: None,
             connected: false,
             created: now,
             playback: None,
@@ -135,6 +138,7 @@ impl Peer {
             }
             Event::KeyframeRequest(_) => out.push(PeerEvent::KeyframeRequest),
             Event::ChannelOpen(id, label) if label == wb_proto::CONTROL_CHANNEL => self.control = Some(id),
+            Event::ChannelOpen(id, label) if label == wb_proto::THUMBS_CHANNEL => self.thumbs = Some(id),
             Event::ChannelData(d) if Some(d.id) == self.control => out.push(PeerEvent::Control(d.data)),
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) | Event::Closed => {
                 log::info!("peer {}: disconnected", self.session);
@@ -189,6 +193,19 @@ impl Peer {
                 self.write(self.rec_audio, now, ts, &f.data);
             }
         }
+    }
+
+    /// Send one thumbnail reply. `false`: not now (the channel is backed up,
+    /// keep it and try again); a viewer without the channel drops it.
+    pub fn send_thumb(&mut self, data: &[u8]) -> bool {
+        /// Queued on the channel before we wait (a few pictures): the control
+        /// channel and media share the association.
+        const MAX_BUFFERED: usize = 128 * 1024;
+        let Some(mut ch) = self.thumbs.and_then(|id| self.rtc.channel(id)) else { return true };
+        if ch.buffered_amount() > MAX_BUFFERED {
+            return false;
+        }
+        !matches!(ch.write(true, data), Ok(false))
     }
 
     pub fn send_control(&mut self, frame: &wb_proto::ControlFrame) {
