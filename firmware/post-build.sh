@@ -113,6 +113,24 @@ else
 	echo "whitebox post-build: no SSH key baked in"
 fi
 
+# Time: whiteboxd waits for it (TLS, the relay's sign-in, recording names).
+# thingino's default names one server by IP; any outage there left the
+# camera with its build-date clock. Several, the relay's own provider
+# first. S49ntpd copies this to /tmp/ntp.conf (/etc/ntp.conf) at boot.
+ntp="$TARGET/etc/default/ntp.conf"
+[ -f "$ntp" ] || die "$ntp missing (upstream changed how S49ntpd finds its servers?)"
+old_server=$(grep -m1 '^server ' "$ntp" | awk '{print $2}')
+{
+	echo "server time.cloudflare.com iburst"
+	echo "server 0.pool.ntp.org iburst"
+	echo "server 1.pool.ntp.org iburst"
+	[ -n "$old_server" ] && echo "server $old_server iburst"
+} >"$ntp"
+grep -q '^server time.cloudflare.com' "$ntp" || die "$ntp: servers not written"
+# thingino replaces that list with the DHCP lease's NTP server (often a single
+# one, and unauthenticated like the rest of NTP): keep ours.
+rm -f "$TARGET/usr/share/udhcpc/default.script.d/ntp"
+
 # No netfilter in this kernel: at least refuse spoofed sources, ICMP
 # redirects and source routing.
 install -d "$TARGET/etc/sysctl.d"
