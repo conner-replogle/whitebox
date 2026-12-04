@@ -17,7 +17,8 @@
 //!   firmware              build the whitebox firmware image: thingino (checkout in
 //!                         $THINGINO_DIR, default ../thingino-firmware, at THINGINO_REV) with
 //!                         whiteboxd baked into the rootfs, ready for setup (see firmware/README.md).
-//!                         WHITEBOX_SSH_KEY=<pubkey file> makes a dev image you can SSH into.
+//!                         SSH is on; the image takes WHITEBOX_SSH_KEY=<pubkey file> (default
+//!                         ~/.ssh/id_ed25519.pub, if there; WHITEBOX_SSH_KEY=none for no key).
 //!
 //! Default host: $WB_HOST or 192.168.0.162.
 use std::path::{Path, PathBuf};
@@ -93,13 +94,17 @@ fn main() {
         }
         "harden" => harden(rest.first().map_or(default_host.as_str(), String::as_str)),
         "stop-stock" => stop_stock(rest.first().map_or(default_host.as_str(), String::as_str)),
+        "bench" => bench(
+            rest.first().map_or(default_host.as_str(), String::as_str),
+            rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(70),
+        ),
         "firmware" => firmware(),
         _ => usage(),
     }
 }
 
 fn usage() -> ! {
-    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|stop-stock|proto|firmware] ...  (see xtask/src/main.rs)");
+    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|bench|stop-stock|proto|firmware] ...  (see xtask/src/main.rs)");
     exit(2)
 }
 
@@ -279,6 +284,44 @@ fn firmware() {
         let _ = std::fs::remove_file(out.join("images").join(f));
     }
 
+    // The setup hotspot needs BusyBox httpd with CGI (local.fragment). BusyBox
+    // doesn't reconfigure when that option changes, so a build dir without it
+    // is removed and BusyBox rebuilt.
+    if let Ok(dirs) = std::fs::read_dir(out.join("build")) {
+        for d in dirs.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("busybox-")) {
+            let cfg = std::fs::read_to_string(d.path().join(".config")).unwrap_or_default();
+            if !cfg.lines().any(|l| l == "CONFIG_FEATURE_HTTPD_CGI=y") {
+                println!("[xtask] rebuilding busybox with httpd (setup hotspot)");
+                let _ = std::fs::remove_dir_all(d.path());
+            }
+        }
+    }
+    // The SD clock cap (local.mk) is a kernel config fixup, applied only when
+    // the kernel is configured: a kernel built with another value is
+    // reconfigured and rebuilt.
+    if let Ok(dirs) = std::fs::read_dir(out.join("build")) {
+        for d in dirs.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("linux-") && e.path().join(".config").exists()) {
+            let cfg = std::fs::read_to_string(d.path().join(".config")).unwrap_or_default();
+            if !cfg.lines().any(|l| l == "CONFIG_MMC0_MAX_FREQ=24000000") {
+                println!("[xtask] reconfiguring the kernel (SD clock cap)");
+                for st in [".stamp_dotconfig", ".stamp_kconfig_fixup_done", ".stamp_configured", ".stamp_built", ".stamp_target_installed", ".stamp_images_installed", ".stamp_staging_installed", ".stamp_installed"] {
+                    let _ = std::fs::remove_file(d.path().join(st));
+                }
+            }
+        }
+    }
+    // thingino-webui installs the portal-aware S90httpd only when it is built
+    // with BusyBox httpd on; without it, BusyBox's own S90httpd (long options,
+    // refused by thingino's checks) is left in the image.
+    let webui_httpd = out.join("per-package/thingino-webui/target/etc/init.d/S90httpd");
+    if out.join("build/thingino-webui").exists()
+        && !std::fs::read_to_string(&webui_httpd).is_ok_and(|s| s.contains("httpd-portal.conf"))
+    {
+        println!("[xtask] rebuilding thingino-webui (portal httpd script)");
+        let _ = std::fs::remove_dir_all(out.join("build/thingino-webui"));
+        let _ = std::fs::remove_dir_all(out.join("per-package/thingino-webui"));
+    }
+
     let user = root.join("firmware/thingino");
     let mut make = Command::new("make");
     make.current_dir(&thingino)
@@ -286,7 +329,20 @@ fn firmware() {
         .env("CAMERA", THINGINO_CAMERA)
         .env("WORKFLOW", "1")
         .env("THINGINO_USER_DIR", &user)
-        .env("WHITEBOX_ROOT", &root);
+        .env("WHITEBOX_ROOT", &root)
+        .env("WHITEBOX_THINGINO", &thingino);
+    // SSH key for the image: WHITEBOX_SSH_KEY, else ~/.ssh/id_ed25519.pub;
+    // "none" for no key.
+    let key = match std::env::var("WHITEBOX_SSH_KEY") {
+        Ok(k) if k == "none" || k.is_empty() => None,
+        Ok(k) => Some(PathBuf::from(k)),
+        Err(_) => std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".ssh/id_ed25519.pub")).filter(|p| p.exists()),
+    };
+    match &key {
+        Some(k) => println!("[xtask] SSH key for the image: {}", k.display()),
+        None => println!("[xtask] no SSH key in the image (root has no password: SSH only after the hotspot or developer mode sets one)"),
+    }
+    make.env("WHITEBOX_SSH_KEY", key.map(|k| k.into_os_string()).unwrap_or_default());
     if !make.status().is_ok_and(|s| s.success()) {
         eprintln!("[xtask] thingino build failed");
         exit(1);
@@ -453,7 +509,8 @@ fn harden(host: &str) {
            'net.ipv4.conf.all.accept_redirects = 0' 'net.ipv4.conf.default.accept_redirects = 0' \
            'net.ipv4.conf.all.send_redirects = 0' 'net.ipv4.conf.all.accept_source_route = 0' \
            'net.ipv6.conf.all.accept_redirects = 0' 'net.ipv6.conf.default.accept_redirects = 0' \
-           'net.ipv4.icmp_echo_ignore_broadcasts = 1' > /etc/sysctl.d/90-whitebox.conf; \
+           'net.ipv4.icmp_echo_ignore_broadcasts = 1' \
+           'net.core.wmem_max = 1048576' 'net.core.rmem_max = 524288' > /etc/sysctl.d/90-whitebox.conf; \
          sysctl -q -p /etc/sysctl.d/90-whitebox.conf >/dev/null 2>&1 || echo 'some sysctls not supported by this kernel'; \
          netstat -tuln | grep -v '127.0.0.1\\|::1' | grep LISTEN || true",
     );
@@ -513,6 +570,62 @@ fn stop_stock(host: &str) {
          kill $(pidof motors-daemon) 2>/dev/null; sleep 1; \
          pidof rvd motors-daemon && echo 'still running' || echo 'stock streamer + motors-daemon stopped'",
     );
+}
+
+/// Definitive camera benchmark: runs `perfbench` micro/loopback suite on the
+/// camera, then captures `secs` (default 70 s, spanning ≥1 segment rotation)
+/// of live `whiteboxd` steady-state telemetry, saving the report to target/bench/.
+fn bench(host: &str, secs: u64) {
+    build(&["perfbench".to_string()]);
+    deploy("perfbench", host);
+    let script = format!(
+        "set -e; \
+         /tmp/perfbench; \
+         echo ''; \
+         echo '=== LIVE WHITEBOXD STEADY-STATE ({secs}s, spanning segment rotation) ==='; \
+         PID=$(pidof whiteboxd || true); \
+         if [ -z \"$PID\" ]; then echo 'whiteboxd not running'; exit 0; fi; \
+         ls -lh /usr/bin/whiteboxd; \
+         df -h /overlay | tail -1; \
+         grep -E 'VmSize|VmRSS|Threads' /proc/$PID/status; \
+         snap() {{ \
+           for t in /proc/$PID/task/*; do \
+             tid=$(basename $t); name=$(cat $t/comm 2>/dev/null); \
+             awk -v tid=$tid -v name=\"$name\" '{{print tid, name, $14+$15, $14, $15, $19}}' $t/stat 2>/dev/null; \
+           done; \
+         }}; \
+         CS1=$(awk '/voluntary_ctxt_switches/{{v=$2}} /nonvoluntary_ctxt_switches/{{n=$2}} END{{print v, n}}' /proc/$PID/status); \
+         S1=$(snap); sleep {secs}; S2=$(snap); \
+         CS2=$(awk '/voluntary_ctxt_switches/{{v=$2}} /nonvoluntary_ctxt_switches/{{n=$2}} END{{print v, n}}' /proc/$PID/status); \
+         echo \"Context switches ({secs}s): start=($CS1) end=($CS2)\"; \
+         echo \"$S1\" > /tmp/wb_s1; echo \"$S2\" > /tmp/wb_s2; \
+         awk -v secs={secs} 'NR==FNR{{a[$1]=$3; u[$1]=$4; s[$1]=$5; b[$1]=$2; n[$1]=$6; next}} {{d=$3-a[$1]; du=$4-u[$1]; ds=$5-s[$1]; if(d>0) printf \"  %6s %-18s nice=%3d delta=%5d (u=%4d s=%4d) ~%5.1f%%\\n\", $1, b[$1], n[$1], d, du, ds, d/secs}}' /tmp/wb_s1 /tmp/wb_s2 | sort -t= -k3 -rn; \
+         rm -f /tmp/wb_s1 /tmp/wb_s2; \
+         echo '=== STATS LOGS ==='; \
+         logread | grep 'whiteboxd::media: stats:' | tail -n 10"
+    );
+    let out = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", &format!("root@{host}"), &script])
+        .output()
+        .unwrap_or_else(|e| {
+            eprintln!("[xtask] ssh bench failed: {e}");
+            exit(1);
+        });
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    print!("{text}");
+    let dir = workspace_root().join("target/bench");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("cam-bench-{ts}.txt"));
+    if std::fs::write(&path, &text).is_ok() {
+        println!("\n[xtask] saved {}", path.display());
+    }
+    if !out.status.success() {
+        exit(1);
+    }
 }
 
 fn ssh_status(host: &str, script: &str) {

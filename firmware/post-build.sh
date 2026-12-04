@@ -6,7 +6,7 @@
 # set up from a phone: no Wi-Fi, no owner, no identity. It is what
 # `cargo xtask install` + `harden` do to a running camera, done once at build
 # time. Every edit to a thingino file is checked, so a change upstream fails
-# the build instead of shipping a camera that boots into thingino's portal.
+# the build instead of shipping a camera with a stray service.
 set -eu
 
 TARGET="$1"
@@ -36,31 +36,81 @@ sed -i 's#^KEY_ENTER TIMED 5 .*#KEY_ENTER TIMED 5 mkdir -p /run/whitebox; touch 
 grep -q '^KEY_ENTER TIMED 5 .*whitebox/setup' "$conf" || die "$conf: 5 s hold not changed"
 grep -q '^KEY_ENTER TIMED 20 firstboot' "$conf" || die "$conf: 20 s factory reset missing"
 
-# No Wi-Fi configured: stay off the air. thingino would open its setup
-# hotspot (a web portal, another way in); whitebox takes the network from the
-# setup code a phone shows the lens, then runs `wlan configure` and reboots.
+# No Wi-Fi configured: thingino opens its setup hotspot (THINGINO-xxxx, open,
+# 10 minutes after each boot) beside whitebox's setup code. Either brings the
+# network. The hotspot's page can also set root's password and an SSH key:
+# anyone in range of an unconfigured camera can, until it has Wi-Fi.
+# (Earlier builds patched the hotspot out; the target dir persists across
+# builds, so take that patch back out if it is there.)
 wifi="$TARGET/etc/init.d/S38wpa_supplicant"
-grep -q 'whitebox: no Wi-Fi yet' "$wifi" ||
-	sed -i '/^\techo "Starting in \$mode mode"$/i\
-\tif [ "$mode" = "portal" ]; then\
-\t\techo "whitebox: no Wi-Fi yet; the setup code shown to the lens brings it"\
-\t\texit 0\
-\tfi' "$wifi"
-grep -q 'whitebox: no Wi-Fi yet' "$wifi" || die "$wifi: portal not disabled (upstream script changed?)"
+sed -i '/^\tif \[ "\$mode" = "portal" \]; then$/{N;/whitebox: no Wi-Fi yet/{N;N;d}}' "$wifi"
+! grep -q 'whitebox: no Wi-Fi yet' "$wifi" || die "$wifi: still has the hotspot disabled"
+grep -q '^prepare_portal()' "$wifi" || die "$wifi: no prepare_portal (upstream script changed?)"
 
-# SSH: root has no password (`*`: nothing matches; not `!`, which dropbear
-# treats as locked for keys too). The owner turns on developer mode in the
-# app (behind Face ID) to set one; whiteboxd stops dropbear while it is off
-# (devmode.rs). A dev image bakes in a key with WHITEBOX_SSH_KEY (a public
-# key file) and keeps SSH on.
+# The hotspot's pages and httpd's init script. Earlier builds deleted them and
+# their packages won't reinstall into the persistent target dir, so copy them
+# from the thingino tree. httpd starts only in portal mode: off the hotspot,
+# nothing serves HTTP.
+TH="${WHITEBOX_THINGINO:?set by cargo xtask firmware}"
+for f in dnsd-portal.conf httpd-portal.conf udhcpd-portal.conf; do
+	install -D -m 0644 "$TH/package/wifi/files/$f" "$TARGET/etc/$f"
+done
+for f in favicon.ico index.html portal.min.js portal.min.css logo.svg; do
+	install -D -m 0644 "$TH/package/wifi/files/$f" "$TARGET/var/www-portal/$f"
+done
+install -D -m 0755 "$TH/package/wifi/files/portal.cgi" "$TARGET/var/www-portal/x/portal.cgi"
+install -D -m 0755 "$TH/package/wifi/files/api.cgi" "$TARGET/var/www-portal/x/api.cgi"
+httpd="$TARGET/etc/init.d/S90httpd"
+install -D -m 0755 "$TH/package/thingino-webui/files/S90httpd" "$httpd"
+sed -i '/^start() {$/a\
+\t[ -f "$PORTAL_MODE_FLAG" ] || return 0 # whitebox: only on the setup hotspot' "$httpd"
+grep -q 'whitebox: only on the setup hotspot' "$httpd" || die "$httpd: not limited to the hotspot"
+grep -q 'httpd-portal.conf' "$httpd" || die "$httpd: no portal config (upstream script changed?)"
+[ -x "$TARGET/usr/sbin/httpd" ] || [ -L "$TARGET/usr/sbin/httpd" ] || die "no busybox httpd (busybox needs a rebuild: cargo xtask firmware does it)"
+
+# The buildroot target dir persists across builds, so a wpa_supplicant.conf
+# from an earlier build can linger. Remove it so the shipped image truly has
+# no Wi-Fi (it waits for the QR code); a debug build re-creates it below.
+rm -f "$TARGET/etc/wpa_supplicant.conf"
+
+# Private/debug build only: bake in Wi-Fi so the camera joins without the app
+# (the shipped image has none and waits for the QR code). Set
+# WHITEBOX_WIFI_SSID and WHITEBOX_WIFI_PSK. The PSK is a secret: never set it
+# on a release image, and it is never stored in this repo.
+if [ -n "${WHITEBOX_WIFI_SSID:-}" ]; then
+	[ -n "${WHITEBOX_WIFI_PSK:-}" ] || die "WHITEBOX_WIFI_SSID set without WHITEBOX_WIFI_PSK"
+	{
+		echo "ctrl_interface=/var/run/wpa_supplicant"
+		echo "ap_scan=1"
+		echo "network={"
+		echo "  ssid=\"$WHITEBOX_WIFI_SSID\""
+		echo "  psk=\"$WHITEBOX_WIFI_PSK\""
+		echo "  key_mgmt=WPA-PSK"
+		echo "}"
+	} > "$TARGET/etc/wpa_supplicant.conf"
+	chmod 0600 "$TARGET/etc/wpa_supplicant.conf"
+	echo "whitebox post-build: TEST image, Wi-Fi '$WHITEBOX_WIFI_SSID' baked in"
+fi
+
+# SSH: on by default (WB_SSH=1 in whitebox.env; devmode.rs leaves dropbear
+# and root's password alone). Root has no password (`*`: nothing matches; not
+# `!`, which dropbear treats as locked for keys too): get in with the key
+# `cargo xtask firmware` bakes in (WHITEBOX_SSH_KEY, default your
+# ~/.ssh/id_ed25519.pub), a password set on the setup hotspot's page, or
+# developer mode in the app (behind Face ID).
 sed -i 's/^root:[^:]*:/root:*:/' "$TARGET/etc/shadow"
 grep -q '^root:\*:' "$TARGET/etc/shadow" || die "/etc/shadow: root still has a password"
 grep -q '^DAEMON_ARGS="-k -K 300 -R"$' "$TARGET/etc/init.d/S30dropbear" ||
 	die "S30dropbear: DAEMON_ARGS not as expected (passwords must be allowed for developer mode)"
+# The target dir persists across builds: a key from an earlier build must
+# not linger in one built without.
+rm -f "$TARGET/root/.ssh/authorized_keys"
 if [ -n "${WHITEBOX_SSH_KEY:-}" ]; then
 	install -d -m 0700 "$TARGET/root/.ssh"
 	install -m 0600 "$WHITEBOX_SSH_KEY" "$TARGET/root/.ssh/authorized_keys"
-	echo "whitebox post-build: dev image, SSH key from $WHITEBOX_SSH_KEY"
+	echo "whitebox post-build: SSH key from $WHITEBOX_SSH_KEY"
+else
+	echo "whitebox post-build: no SSH key baked in"
 fi
 
 # No netfilter in this kernel: at least refuse spoofed sources, ICMP
@@ -71,20 +121,33 @@ install -m 0644 "$FW/90-whitebox.conf" "$TARGET/etc/sysctl.d/90-whitebox.conf"
 # thingino hard-selects its web UI and ONVIF (local.fragment): remove what
 # they install. With no web server neither could be reached, but ONVIF's
 # discovery and event daemons would listen, and it is all flash we need.
-rm -rf "$TARGET/var/www" "$TARGET/var/www-portal"
+rm -rf "$TARGET/var/www"
 rm -f "$TARGET/etc/init.d/S48webui-config" "$TARGET/etc/init.d/S91mqttsub" \
-	"$TARGET/etc/init.d/S90httpd" "$TARGET/etc/init.d/S97onvif_notify" \
+	"$TARGET/etc/init.d/S50httpd-ssl" "$TARGET/usr/sbin/httpd-ssl" \
+	"$TARGET/etc/httpd.conf" "$TARGET/etc/init.d/S97onvif_notify" \
 	"$TARGET/usr/sbin/mqtt-sub-dispatcher" "$TARGET/usr/sbin/onvif_notify_server" \
 	"$TARGET/usr/sbin/wsd_simple_server" "$TARGET/usr/sbin/telegram-cam-register" \
-	"$TARGET/usr/sbin/telegram-cam-agent" "$TARGET/usr/bin/gpio-diag"
+	"$TARGET/usr/sbin/telegram-cam-agent"
 rm -rf "$TARGET/usr/libexec/thingino-webui"
+
+# gpio-diag must stay: mmc_gpio (run by S36wireless) muxes the Wi-Fi chip's
+# SDIO pins (PB08-PB14) with it, and S05gpio and S09mmc use it too. Without
+# it MMC1 probes unmuxed pins and the Wi-Fi chip never appears ("mmc1: host
+# doesn't support card's voltages"). Earlier builds deleted it, and the
+# target dir persists across builds: put it back from its package.
+if [ ! -x "$TARGET/usr/bin/gpio-diag" ] && [ -n "${BASE_DIR:-}" ]; then
+	install -D -m 0755 "$BASE_DIR/per-package/ingenic-diag-tools/target/usr/bin/gpio-diag" "$TARGET/usr/bin/gpio-diag" ||
+		die "gpio-diag missing and not restorable"
+fi
+[ -x "$TARGET/usr/bin/gpio-diag" ] || die "/usr/bin/gpio-diag missing: the Wi-Fi chip's pins would not be set up"
+grep -q 'gpio-diag' "$TARGET/sbin/mmc_gpio" || die "/sbin/mmc_gpio no longer uses gpio-diag (upstream changed?): re-check this"
 
 # Nothing may be left to listen on the LAN or fight whiteboxd for the ISP.
 for s in S31raptor S32raptor-motion S31prudynt S96onvif_discovery S97onvif_notify \
-	S60uhttpd S90httpd S91mqttsub S93ha S95agent; do
+	S60uhttpd S50httpd-ssl S91mqttsub S93ha S95agent; do
 	[ ! -e "$TARGET/etc/init.d/$s" ] || die "/etc/init.d/$s is still in the image"
 done
-for b in raptor rvd uhttpd wsd_simple_server onvif_notify_server mosquitto wg; do
+for b in raptor rvd uhttpd httpd-ssl wsd_simple_server onvif_notify_server mosquitto wg; do
 	for d in usr/bin usr/sbin bin sbin; do
 		[ ! -e "$TARGET/$d/$b" ] || die "/$d/$b is still in the image"
 	done

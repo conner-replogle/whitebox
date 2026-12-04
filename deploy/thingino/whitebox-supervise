@@ -22,7 +22,11 @@ STOP_GRACE=15
 CLOCK_WAIT=180
 
 log() { logger -t whitebox-supervise "$*"; }
-uptime_s() { cut -d. -f1 /proc/uptime; }
+# Pure shell builtin read (avoids fork/exec of `cut` every loop tick on single-core MIPS).
+uptime_s() {
+	IFS=. read -r _up _ < /proc/uptime
+	echo "$_up"
+}
 
 # Wait (bounded) for a process to exit; returns 1 if it is still there.
 wait_gone() {
@@ -100,13 +104,14 @@ while [ ! -f "$RUN/stop" ]; do
 	beat_at=$started
 
 	while [ -d "/proc/$pid" ]; do
-		sleep 2
+		sleep 5
 		if [ -f "$RUN/stop" ]; then
 			stop_child "$pid"
 			break
 		fi
-		beat=$(cat "$HEARTBEAT" 2>/dev/null)
-		now=$(uptime_s)
+		beat=""
+		[ -r "$HEARTBEAT" ] && read -r beat < "$HEARTBEAT"
+		IFS=. read -r now _ < /proc/uptime
 		if [ "$beat" != "$last_beat" ]; then
 			last_beat=$beat
 			beat_at=$now

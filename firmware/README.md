@@ -2,11 +2,13 @@
 
 thingino for the Pan v3 with whiteboxd baked into the rootfs as the camera's
 only service, ready to be set up from the iPhone app: no Wi-Fi, no owner, no
-identity, no root password.
+identity, no root password. SSH is on (for now: `WB_SSH=1` in `whitebox.env`),
+with your key baked in.
 
 ```sh
-cargo xtask firmware                                  # release image
-WHITEBOX_SSH_KEY=~/.ssh/id_ed25519.pub cargo xtask firmware   # dev image: SSH with this key
+cargo xtask firmware                                  # SSH with ~/.ssh/id_ed25519.pub baked in
+WHITEBOX_SSH_KEY=other.pub cargo xtask firmware       # another key
+WHITEBOX_SSH_KEY=none cargo xtask firmware            # no key
 ```
 
 Needs a thingino checkout in `$THINGINO_DIR` (default `../thingino-firmware`)
@@ -26,7 +28,9 @@ Output: `<thingino>/output/master/wyze_campan3_t31x_gc2053_atbm6031-3.10.14-ucli
   48 MHz breaks this slot).
 * `post-build.sh`: installs whiteboxd, its supervisor and boot script, the
   default env, the button actions (5 s: setup mode; 20 s: factory reset),
-  turns off thingino's Wi-Fi portal (the setup code brings Wi-Fi), clears
+  keeps thingino's Wi-Fi setup hotspot (THINGINO-xxxx, open, 10 minutes
+  after boot while there is no Wi-Fi; its httpd runs only then) beside the
+  setup code, clears
   root's password (developer mode sets one: docs/security.md) and deletes
   what thingino's hard-selected web UI and ONVIF install. Every edit is
   checked; an upstream change fails the build.

@@ -6,8 +6,12 @@
 //!   it never shows in a process list) and dropbear is (re)started.
 //! * Off: root's password field becomes `*` (no password can match) and
 //!   dropbear stops, unless a key is installed (a dev image or `cargo xtask
-//!   install`). Not `passwd -l`: dropbear refuses *every* method, keys
-//!   included, for an account whose hash starts with `!`.
+//!   install`) or `WB_SSH` is on. Not `passwd -l`: dropbear refuses *every*
+//!   method, keys included, for an account whose hash starts with `!`.
+//!
+//! `WB_SSH` (default on, for now): SSH stays up whatever developer mode says,
+//! and at startup root's password is left alone, so one set some other way
+//! (the setup hotspot's page) keeps working.
 //!
 //! Hashing takes ~90 ms on the T31 (measured), so changes run on their own
 //! thread, never on the media loop.
@@ -40,7 +44,7 @@ pub fn apply(on: bool, password: Option<String>, done: impl FnOnce(Result<(), St
         let r = match (on, password) {
             (true, Some(pw)) => set_password(&pw).and_then(|()| ssh(true)),
             (true, None) => Err("developer mode needs a password".into()),
-            (false, _) => clear_password().and_then(|()| ssh(has_keys())),
+            (false, _) => clear_password().and_then(|()| ssh(has_keys() || ssh_always())),
         };
         match &r {
             Ok(()) => log::info!("dev mode: {}", if on { "on (SSH with a password)" } else { "off" }),
@@ -59,6 +63,10 @@ pub fn startup(on: bool) {
     if on {
         return;
     }
+    if ssh_always() {
+        log::info!("dev mode: off, but SSH stays on (WB_SSH)");
+        return;
+    }
     let _ = std::thread::Builder::new().name("dev-mode".into()).spawn(|| {
         if let Err(e) = clear_password() {
             log::error!("dev mode: {e}");
@@ -67,6 +75,11 @@ pub fn startup(on: bool) {
             let _ = ssh(false);
         }
     });
+}
+
+/// `WB_SSH`: keep SSH on even with developer mode off (default on).
+fn ssh_always() -> bool {
+    std::env::var("WB_SSH").map_or(true, |v| !matches!(v.trim(), "0" | "false" | "off"))
 }
 
 fn has_keys() -> bool {
