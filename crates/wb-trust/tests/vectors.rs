@@ -251,3 +251,33 @@ fn push_vector() {
     let (_, again) = push::seal_alert_image_with(&v.camera, note.at_ms, &from_b64u(&v.image_jpeg).unwrap(), id, key, nonce).unwrap();
     assert_eq!(again, blob);
 }
+
+/// A camera's hub sign-in token, for the Worker's test (web/worker/auth.test.ts).
+#[derive(Serialize, Deserialize)]
+struct CameraAuth {
+    token: String,
+    /// What the hub must name the camera: its identity id.
+    camera_id: String,
+    t: u64,
+    /// The same token with another key named in it: must fail.
+    forged: String,
+}
+
+#[test]
+fn camera_auth_vector() {
+    let path = dir().join("camera-auth.json");
+    if std::env::var("WB_WRITE_VECTORS").is_ok() || !path.exists() {
+        let cam = Identity::generate();
+        let t = 1_764_547_200_000;
+        let token = hubauth::make_camera_token(&cam, t);
+        let (payload, sig) = token.split_once('.').unwrap();
+        let mut p: serde_json::Value = serde_json::from_slice(&from_b64u(payload).unwrap()).unwrap();
+        p["k"] = b64u(Identity::generate().sig_pub()).into();
+        let forged = format!("{}.{sig}", b64u(&serde_json::to_vec(&p).unwrap()));
+        let v = CameraAuth { token, camera_id: cam.id(), t, forged };
+        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+    }
+    let v: CameraAuth = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(hubauth::verify_camera_token(&v.token, v.t).unwrap().device, v.camera_id);
+    assert!(hubauth::verify_camera_token(&v.forged, v.t).is_err());
+}

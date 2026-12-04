@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { IceResponse, IceServer, VersionResponse } from "../shared/api";
-import { deviceToken, hasBearer } from "./auth";
+import { cameraToken, deviceToken, hasBearer } from "./auth";
 import { Hub, SUBPROTOCOL } from "./hub";
 
 export { Hub };
@@ -23,7 +23,8 @@ const hub = (env: Bindings) => env.HUB.get(env.HUB.idFromName(LOCATION)) as Dura
 //
 //   GET /api/version  deployment version {build} (no auth)
 //   GET /api/ws       WebSocket, subprotocol whitebox.v2:
-//                       camera  Authorization: Bearer <CAMERA_TOKEN>
+//                       camera  Authorization: WhiteboxCamera <token signed with its identity key>
+//                               (legacy: Authorization: Bearer <CAMERA_TOKEN>, the camera named CAMERA_ID)
 //                       device  ?camera=<id>, Authorization: Whitebox <signed token>
 //                       guest   ?camera=<id>&guest=1 (asking to join with an invite), or
 //                               ?guest=1&rendezvous=<rv> (setting a camera up: waits for its hello)
@@ -51,7 +52,13 @@ const api = new Hono<AppEnv>()
     // Rebuild headers so a client can never supply X-Entity-* itself.
     const headers = new Headers({ Upgrade: "websocket", "X-Camera": camera });
     const token = deviceToken(c.req.raw);
-    if (await hasBearer(c.req.raw, c.env.CAMERA_TOKEN)) {
+    const camToken = cameraToken(c.req.raw);
+    if (camToken) {
+      // Checked by the hub (it must remember the nonce).
+      headers.set("X-Entity-Kind", "camera");
+      headers.set("X-Camera-Token", camToken);
+      headers.set("X-Client-IP", c.req.header("CF-Connecting-IP") ?? "");
+    } else if (await hasBearer(c.req.raw, c.env.CAMERA_TOKEN)) {
       headers.set("X-Entity-Kind", "camera");
       headers.set("X-Entity-Id", c.env.CAMERA_ID);
     } else if (token) {

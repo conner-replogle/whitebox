@@ -131,7 +131,7 @@ impl Signaling {
     }
 }
 
-pub fn spawn(server: &str, token: String, capabilities: Vec<String>, trust: SharedTrust, notify: PathBuf) -> std::io::Result<Signaling> {
+pub fn spawn(server: &str, token: Option<String>, capabilities: Vec<String>, trust: SharedTrust, notify: PathBuf) -> std::io::Result<Signaling> {
     let (to_media_tx, to_media_rx) = mpsc::channel();
     let (from_media_tx, from_media_rx) = mpsc::channel();
     let (wake_rx, wake_tx) = UnixStream::pair()?;
@@ -169,7 +169,8 @@ struct Worker {
     tls: Arc<rustls::ClientConfig>,
     /// `welcome.build` of the current socket (for logs).
     build: Option<String>,
-    token: String,
+    /// Legacy bearer token; `None`: a fresh identity-signed token per connect.
+    token: Option<String>,
     capabilities: Vec<String>,
     to_media: Sender<ToMedia>,
     from_media: Receiver<FromMedia>,
@@ -210,7 +211,11 @@ impl Worker {
         let host = req.uri().host().ok_or("url: no host")?.to_string();
         let port = req.uri().port_u16().unwrap_or(443);
         let h = req.headers_mut();
-        h.insert("Authorization", format!("Bearer {}", self.token).parse().map_err(|_| "bad token header")?);
+        let auth = match &self.token {
+            Some(t) => format!("Bearer {t}"),
+            None => format!("WhiteboxCamera {}", wb_trust::hubauth::make_camera_token(&self.trust().identity(), wb_media::now_ms())),
+        };
+        h.insert("Authorization", auth.parse().map_err(|_| "bad token header")?);
         h.insert("Sec-WebSocket-Protocol", wb_proto::SUBPROTOCOL.parse().expect("static header"));
 
         let tcp = TcpStream::connect((host.as_str(), port)).map_err(|e| format!("connect {host}:{port}: {e}"))?;

@@ -48,7 +48,7 @@ still has the symbols it needs, and the image suits wyze-v3-ota.
 
 ## Not done yet
 
-* A camera with no `/etc/whitebox/token` can't reach the relay, so a freshly
-  installed one can't be paired until cameras sign in with their identity key.
+* The relay must run a Worker with identity sign-in (web/) for a fresh camera
+  to reach it.
 * OTA updates that keep `/overlay` need a fixed partition layout
   (`ROOTFS_PARTITION_KB`); today the rootfs partition is sized to the build.

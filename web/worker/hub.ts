@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { CameraPresence, HubDevice, HubFrame, HubMsg } from "../../proto/ts";
 import { type ApnsEnv, sendPush } from "./apns";
-import { fromB64u, MAX_SKEW_MS, type Purpose, verifyDeviceToken } from "./auth";
+import { fromB64u, MAX_SKEW_MS, type Purpose, verifyCameraToken, verifyDeviceToken } from "./auth";
 
 // One Hub per location. Cameras, paired devices and guests attach over the
 // WebSocket Hibernation API: the object sleeps between messages, keepalive
@@ -53,6 +53,11 @@ const GUEST_MAX_FRAMES = 16;
 const GUEST_CONNECTS_PER_IP = 6;
 const GUEST_CONNECTS_TOTAL = 60;
 const MINUTE_MS = 60 * 1000;
+/** Camera sign-ins per minute, per client address and in all. A camera
+ * identity costs nothing to make, so these keep a flood of made-up cameras
+ * from crowding the hub. A real camera reconnects with backoff. */
+const CAMERA_CONNECTS_PER_IP = 10;
+const CAMERA_CONNECTS_TOTAL = 120;
 /** Push alerts a camera may ask for per minute (it sends at most one per
  * phone a minute itself). */
 const PUSHES_PER_MINUTE = 30;
@@ -93,6 +98,9 @@ export class Hub extends DurableObject<HubEnv> {
 	 * object only hibernates when idle, and then the window has passed anyway. */
 	private guestConnects = new Map<string, number[]>();
 	private allGuestConnects: number[] = [];
+	/** Recent camera sign-ins (ms), per client key and in all. */
+	private cameraConnects = new Map<string, number[]>();
+	private allCameraConnects: number[] = [];
 	/** Whether each camera is expecting a guest (`guests` from the camera). */
 	private guestsOpen = new Map<string, boolean>();
 	/** Recent pushes (ms) per camera. */
@@ -143,14 +151,26 @@ export class Hub extends DurableObject<HubEnv> {
 		if (!camera) return null;
 		const registry = (await this.ctx.storage.get<HubDevice[]>(registryKey(camera))) ?? [];
 		const v = await verifyDeviceToken(token, camera, purpose, (id) => registry.find((d) => d.id === id)?.sig_pub ?? null);
-		if (!v) return null;
-		// One use per token: remember its nonce for as long as its time is valid.
+		if (!v || !this.useNonce(v.nonce, v.t)) return null;
+		return v.device;
+	}
+
+	/** The camera a sign-in token proves (its identity id), if its nonce is new. */
+	private async verifyCamera(token: string): Promise<string | null> {
+		const v = await verifyCameraToken(token);
+		if (!v || !this.useNonce(v.nonce, v.t)) return null;
+		return v.camera;
+	}
+
+	/** One use per token: remember its nonce for as long as its time is
+	 * valid. False if it was used already. */
+	private useNonce(nonce: string, t: number): boolean {
 		const sql = this.ctx.storage.sql;
 		sql.exec("CREATE TABLE IF NOT EXISTS token_nonces (n TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
 		sql.exec("DELETE FROM token_nonces WHERE expires < ?", Date.now());
-		if (sql.exec("SELECT 1 FROM token_nonces WHERE n = ?", v.nonce).toArray().length > 0) return null;
-		sql.exec("INSERT INTO token_nonces (n, expires) VALUES (?, ?)", v.nonce, v.t + MAX_SKEW_MS);
-		return v.device;
+		if (sql.exec("SELECT 1 FROM token_nonces WHERE n = ?", nonce).toArray().length > 0) return false;
+		sql.exec("INSERT INTO token_nonces (n, expires) VALUES (?, ?)", nonce, t + MAX_SKEW_MS);
+		return true;
 	}
 
 	async fetch(req: Request): Promise<Response> {
@@ -159,12 +179,23 @@ export class Hub extends DurableObject<HubEnv> {
 		const camera = req.headers.get("X-Camera") ?? "";
 		let attachment: Attachment;
 		switch (kind) {
-			case "camera":
+			case "camera": {
+				const token = req.headers.get("X-Camera-Token");
+				if (token !== null) {
+					const ip = clientKey(req.headers.get("X-Client-IP") ?? "");
+					if (!this.allowConnect(this.cameraConnects, this.allCameraConnects, ip, CAMERA_CONNECTS_PER_IP, CAMERA_CONNECTS_TOTAL, Date.now())) {
+						return new Response("too many requests", { status: 429 });
+					}
+					const camera = await this.verifyCamera(token);
+					if (!camera) return new Response("unauthorized", { status: 401 });
+					id = camera;
+				}
 				if (!id) return new Response("bad entity", { status: 400 });
 				// A camera reconnecting replaces its previous socket.
 				for (const old of this.ctx.getWebSockets(tagOf("camera", id))) old.close(4000, "replaced");
 				attachment = { kind, id };
 				break;
+			}
 			case "device": {
 				const device = await this.verifyDevice(camera, req.headers.get("X-Device-Token") ?? "", "ws");
 				if (!device) return new Response("unauthorized", { status: 401 });
@@ -179,7 +210,9 @@ export class Hub extends DurableObject<HubEnv> {
 				const rv = req.headers.get("X-Rendezvous");
 				const ip = clientKey(req.headers.get("X-Client-IP") ?? "");
 				const now = Date.now();
-				if (!this.allowGuestConnect(ip, now)) return new Response("too many requests", { status: 429 });
+				if (!this.allowConnect(this.guestConnects, this.allGuestConnects, ip, GUEST_CONNECTS_PER_IP, GUEST_CONNECTS_TOTAL, now)) {
+					return new Response("too many requests", { status: 429 });
+				}
 				// An invite guest (joining) is only useful while the camera
 				// expects one. A setup guest connects before the camera has
 				// read its code, so it is always let in (its boxes are
@@ -230,21 +263,23 @@ export class Hub extends DurableObject<HubEnv> {
 		return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": SUBPROTOCOL } });
 	}
 
-	/** Count a guest connect; false if over the per-client or total rate. */
-	private allowGuestConnect(ip: string, now: number): boolean {
+	/** Count a connect (guest or camera sign-in); false if over the
+	 * per-client or total rate for the last minute. `all` is pruned in place. */
+	private allowConnect(byIp: Map<string, number[]>, all: number[], ip: string, perIp: number, total: number, now: number): boolean {
 		const since = now - MINUTE_MS;
-		this.allGuestConnects = this.allGuestConnects.filter((t) => t > since);
-		const mine = (this.guestConnects.get(ip) ?? []).filter((t) => t > since);
-		if (this.guestConnects.size > 1000) {
-			for (const [k, v] of this.guestConnects) if (!v.some((t) => t > since)) this.guestConnects.delete(k);
+		const recent = all.filter((t) => t > since);
+		all.splice(0, all.length, ...recent);
+		const mine = (byIp.get(ip) ?? []).filter((t) => t > since);
+		if (byIp.size > 1000) {
+			for (const [k, v] of byIp) if (!v.some((t) => t > since)) byIp.delete(k);
 		}
-		if (mine.length >= GUEST_CONNECTS_PER_IP || this.allGuestConnects.length >= GUEST_CONNECTS_TOTAL) {
-			this.guestConnects.set(ip, mine);
+		if (mine.length >= perIp || all.length >= total) {
+			byIp.set(ip, mine);
 			return false;
 		}
 		mine.push(now);
-		this.guestConnects.set(ip, mine);
-		this.allGuestConnects.push(now);
+		byIp.set(ip, mine);
+		all.push(now);
 		return true;
 	}
 

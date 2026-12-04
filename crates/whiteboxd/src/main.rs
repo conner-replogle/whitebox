@@ -41,7 +41,8 @@ struct Settings {
     name: String,
     identity: PathBuf,
     devices: PathBuf,
-    token: String,
+    /// Legacy relay credential; `None`: sign in with the camera's identity key.
+    token: Option<String>,
     fps: u32,
     bitrate_kbps: u32,
     motion: bool,
@@ -60,9 +61,16 @@ impl Settings {
         let on = |k: &str, d: bool| env(k).map_or(d, |v| !matches!(v.as_str(), "0" | "false" | "off"));
         let server = env("WB_SERVER").ok_or("WB_SERVER not set (e.g. https://whitebox-cloud.<acct>.workers.dev)")?;
         let token_file = env("WB_TOKEN_FILE").unwrap_or_else(|| "/etc/whitebox/token".into());
+        // A camera paired under the relay's legacy name keeps its bearer
+        // token; any other signs in with its identity key (hubauth.rs).
         let token = match env("WB_TOKEN") {
-            Some(t) => t,
-            None => std::fs::read_to_string(&token_file).map_err(|e| format!("{token_file}: {e}"))?.trim().to_string(),
+            Some(t) => Some(t),
+            None => match std::fs::read_to_string(&token_file) {
+                Ok(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
+                Ok(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{token_file}: {e}")),
+            },
         };
         let night = match env("WB_NIGHT").as_deref() {
             Some("day") => NightMode::Day,

@@ -132,11 +132,22 @@ PendingJoin {request_id, device: DeviceInfo, safety, requested_ms}
 WebSocket subprotocol `whitebox.v2`; frames carry `"v":2`. Three kinds of
 socket:
 
-* **camera**: `Authorization: Bearer <CAMERA_TOKEN>` (unchanged). After
-  `welcome` it publishes the device registry to the hub:
+* **camera**: `Authorization: WhiteboxCamera <token>`, signed with the
+  camera's identity key: `token = b64u(payload) + "." + b64u(sig)`,
+  `payload = {"k":"<b64u sig_pub>","t":<unix ms>,"n":"<b64u 12 random bytes>"}`,
+  `sig = ECDSA-P256-SHA256(camera sig, "whitebox.v2 camera-auth\0" ‖ b64u(payload))`.
+  The hub checks the signature against `k`, the time (±5 minutes) and that
+  the nonce is new, and names the camera `key_id(k)`: its hub id is its
+  identity id, so only the key's holder can be that camera, and there is
+  no secret to share or install. A made-up identity costs nothing, so camera
+  sign-ins are rate-limited (10 a minute per client address, 120 in all).
+  Its own context string keeps a device token from passing as a camera's.
+  Legacy: `Authorization: Bearer <CAMERA_TOKEN>` is the camera named
+  `CAMERA_ID`, for a camera paired under that name (whiteboxd uses it while
+  `/etc/whitebox/token` exists). After `welcome` the camera publishes the
+  device registry to the hub:
   `{"v":2,"type":"devices","devices":[{"id":"…","sig_pub":"…"}]}` (no `to`).
   The hub stores it and closes the sockets of devices no longer listed.
-  The camera's hub id is `CAMERA_ID`, as before.
 * **device**: `GET /api/ws?camera=<hub id>` with
   `Authorization: Whitebox <token>`, where
   `token = b64u(payload) + "." + b64u(sig)`,
