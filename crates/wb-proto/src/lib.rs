@@ -528,6 +528,16 @@ pub enum ControlMsg {
     /// base. Recordings made before stay viewable. Kept across restarts.
     /// Every connected viewer is told with [`ControlMsg::Privacy`].
     SetPrivacy { on: bool },
+    /// Owner only: developer mode. On, the camera's SSH server runs and
+    /// accepts `root` with `password` (required, [`DEV_PASSWORD_MIN`] to
+    /// [`DEV_PASSWORD_MAX`] characters, no `:` or control characters); off,
+    /// root has no password and the SSH server stops. Kept across restarts.
+    /// The app asks for Face ID before sending either. Never log this message.
+    SetDevMode {
+        on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
     /// Recording thumbnails near these wall times (ms; at most
     /// [`MAX_THUMBS`]). Acknowledged at once; one [`ThumbReply`] per time then
     /// follows on the `thumbs` data channel, in order. A newer request from
@@ -636,6 +646,13 @@ pub struct CameraState {
     /// Privacy mode is on ([`ControlMsg::SetPrivacy`]).
     #[serde(default)]
     pub privacy: bool,
+    /// Developer mode is on: SSH with a password ([`ControlMsg::SetDevMode`]).
+    #[serde(default)]
+    pub dev_mode: bool,
+    /// While developer mode is on: the camera's address on its network, for
+    /// `ssh root@<address>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_address: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +746,10 @@ impl ControlFrame {
 
 /// Most times in one [`ControlMsg::Thumbs`].
 pub const MAX_THUMBS: usize = 64;
+
+/// Length limits for the developer-mode SSH password, in characters.
+pub const DEV_PASSWORD_MIN: usize = 12;
+pub const DEV_PASSWORD_MAX: usize = 128;
 /// Largest `tolerance_ms` honoured (larger ones are clamped).
 pub const MAX_THUMB_TOLERANCE_MS: u64 = 10 * 60 * 1000;
 

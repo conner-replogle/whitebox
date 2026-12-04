@@ -1,0 +1,38 @@
+# whitebox firmware for the Wyze Cam Pan v3: thingino with whiteboxd as the
+# only camera service. Appended after the camera defconfig (last value wins).
+# Built by `cargo xtask firmware`, which sets WHITEBOX_ROOT.
+
+# whiteboxd and the scripts around it go into the rootfs (squashfs), not the
+# data partition, so an OTA that keeps /overlay still updates them.
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_THINGINO_PATH)/scripts/rootfs_script.sh $(WHITEBOX_ROOT)/firmware/post-build.sh"
+
+# No thingino streamer: whiteboxd owns the ISP, encoder, audio and motors.
+# BR2_PACKAGE_THINGINO_STREAMER_RAPTOR is not set
+BR2_PACKAGE_THINGINO_STREAMER_NONE=y
+# raptor selected these; whiteboxd links them (libimp, libalog, libopus).
+BR2_PACKAGE_INGENIC_LIB=y
+BR2_PACKAGE_INGENIC_LIB_LIBIMP=y
+BR2_PACKAGE_OPUS=y
+# BR2_PACKAGE_COMPY is not set
+# BR2_PACKAGE_FAAC is not set
+# BR2_PACKAGE_LIBIMP_DEBUG is not set
+# BR2_PACKAGE_THINGINO_FONTS is not set
+# BR2_PACKAGE_THINGINO_LOGO is not set
+# BR2_PACKAGE_LIBSCHRIFT is not set
+
+# Nothing else listens on the LAN: no web server, no MQTT/Home Assistant,
+# no agent, no VPN. whiteboxd's only way in is the relay. thingino's System
+# Packages menu hard-selects the web UI and ONVIF (and Ingenic's diag tools),
+# which a fragment cannot undo: post-build.sh deletes what they install.
+# BR2_PACKAGE_THINGINO_WEBSERVER_UHTTPD is not set
+BR2_PACKAGE_THINGINO_WEBSERVER_NONE=y
+# BR2_PACKAGE_THINGINO_UHTTPD is not set
+# BR2_PACKAGE_THINGINO_AGENT is not set
+# BR2_PACKAGE_THINGINO_SEND2 is not set
+# BR2_PACKAGE_THINGINO_HA is not set
+# BR2_PACKAGE_THINGINO_MOSQUITTO_20X is not set
+# BR2_PACKAGE_MDNSD_HTTP_SERVICE is not set
+# BR2_PACKAGE_THINGINO_VPN_WIREGUARD is not set
+BR2_PACKAGE_THINGINO_VPN_NONE=y
+# BR2_PACKAGE_WIREGUARD_LINUX_COMPAT is not set
+# BR2_PACKAGE_WIREGUARD_TOOLS is not set

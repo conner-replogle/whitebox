@@ -26,4 +26,13 @@ thumbnails: boolean,
 /**
  * Privacy mode is on ([`ControlMsg::SetPrivacy`]).
  */
-privacy: boolean, };
+privacy: boolean, 
+/**
+ * Developer mode is on: SSH with a password ([`ControlMsg::SetDevMode`]).
+ */
+dev_mode: boolean, 
+/**
+ * While developer mode is on: the camera's address on its network, for
+ * `ssh root@<address>`.
+ */
+ssh_address?: string | null, };

@@ -52,11 +52,19 @@ stop_motors_daemon() {
 
 # Recording names, motion bookmarks and TLS certificate checks all need the
 # real time. This camera boots with its clock at the firmware build date (not
-# 1970), so "is the year plausible" proves nothing: wait until the clock is past
-# the install time of the binary, which was copied with a correct clock. NTP
-# takes ~100 s after boot here; TLS cannot work before it anyway.
-clock_ok() { [ "$(date +%s)" -ge "$(stat -c %Y "$BIN")" ]; }
+# 1970), so "is the year plausible" proves nothing, and neither does the
+# binary's mtime (in a firmware image that is the build date too): wait for
+# thingino's ntpd callback, which touches /run/sync_success on its first real
+# sync. NTP takes ~100 s after boot here; TLS cannot work before it anyway.
+# With no Wi-Fi configured there is nothing to wait for: start at once so a
+# new camera is in setup mode, reading the code that brings the network.
+clock_ok() { [ -f /run/sync_success ]; }
+has_wifi() { grep -q 'ssid=' /etc/wpa_supplicant.conf 2>/dev/null; }
 wait_clock() {
+	if ! has_wifi; then
+		log "no Wi-Fi configured: starting now, for setup"
+		return
+	fi
 	i=0
 	while ! clock_ok && [ "$i" -lt "$CLOCK_WAIT" ]; do
 		sleep 1

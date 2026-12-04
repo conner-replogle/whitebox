@@ -15,6 +15,7 @@
 #[global_allocator]
 static ALLOC: wb_os::ProbeAlloc = wb_os::ProbeAlloc;
 
+mod devmode;
 mod media;
 mod motion;
 mod notify;

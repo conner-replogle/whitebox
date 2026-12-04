@@ -11,6 +11,7 @@ struct CameraScreen: View {
     @State private var showDevices = false
     @State private var showPhotos = false
     @State private var showSettings = false
+    @State private var showDevMode = false
     @State private var flash = false
     @State private var saved = 0
     @AppStorage(Prefs.motionTagging) private var tagging = true
@@ -59,6 +60,11 @@ struct CameraScreen: View {
                     }
                     Button { showPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
                     Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                    if session.isOwner {
+                        Button { showDevMode = true } label: {
+                            Label("Developer Mode", systemImage: session.state?.devMode == true ? "terminal.fill" : "terminal")
+                        }
+                    }
                 } label: {
                     Image(systemName: "ellipsis")
                 }
@@ -79,6 +85,7 @@ struct CameraScreen: View {
         .sheet(isPresented: $showDevices) { DevicesView(session: session) }
         .sheet(isPresented: $showPhotos) { PhotosView() }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showDevMode) { DeveloperModeView(session: session) }
         .noticeToast(session: session)
         .sensoryFeedback(.success, trigger: saved)
     }

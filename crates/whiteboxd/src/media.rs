@@ -162,6 +162,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let started = Instant::now();
     let mut prefs = PrefsFile::load(&opts.prefs);
     crate::privacy::startup(&mut cam, &mut prefs);
+    crate::devmode::startup(prefs.prefs.dev_mode);
+    // Results of work a control message started on another thread.
+    let (late_tx, late_rx) = std::sync::mpsc::channel::<Late>();
     let mut night_mode = opts.night;
     let mut auto = AutoDayNight::new(AutoDayNightConfig::default(), DayNight::Day);
     if let Some(n) = cam.night() {
@@ -209,6 +212,23 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         stats.note_pass(busy_since(pass_start, now, &mut poll_wait));
         pass_start = now;
 
+        // 0. Late results: save what took effect, answer whoever asked.
+        while let Ok(l) = late_rx.try_recv() {
+            match l {
+                Late::DevMode(on) => {
+                    prefs.prefs.dev_mode = on;
+                    if let Err(e) = prefs.save() {
+                        log::error!("prefs: {e}");
+                    }
+                }
+                Late::Reply { session, frame } => {
+                    if let Some(p) = peers.iter_mut().find(|p| p.session == session) {
+                        p.send_control(&frame);
+                    }
+                }
+            }
+        }
+
         // 1. Drain every viewer: transmits, events, next timeout.
         let mut next_wake = now + Duration::from_millis(500);
         let mut gone = Vec::new();
@@ -236,6 +256,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             viewers: ViewerCounts::of(&peers),
                             recording: rec.is_some(),
                             thumbs: thumb_server.as_ref().filter(|_| thumbnails),
+                            late: &late_tx,
                         };
                         let was_playing = peers[i].playback.is_some();
                         let was_private = prefs.prefs.privacy;
@@ -782,6 +803,16 @@ struct Ctx<'a> {
     recording: bool,
     /// Serves thumbnails, when recordings have them.
     thumbs: Option<&'a ThumbServer>,
+    /// For results that arrive after the handler returns.
+    late: &'a std::sync::mpsc::Sender<Late>,
+}
+
+/// Sent back to the media loop by work a control message started elsewhere.
+enum Late {
+    /// Developer mode took effect: save it.
+    DevMode(bool),
+    /// A reply for the viewer with this session (if it is still connected).
+    Reply { session: String, frame: Box<ControlFrame> },
 }
 
 /// Connected viewer streams, by what they are watching.
@@ -897,6 +928,8 @@ fn control(
                 tracking: (cam.ptz().is_some() && cam.motion().is_some()).then(|| motion.tracking()),
                 thumbnails: ctx.thumbs.is_some(),
                 privacy: prefs.prefs.privacy,
+                dev_mode: prefs.prefs.dev_mode,
+                ssh_address: prefs.prefs.dev_mode.then(|| local_ip().to_string()),
             };
             vec![ControlFrame::reply_to(id, ControlMsg::State { state })]
         }
@@ -976,6 +1009,32 @@ fn control(
         ControlMsg::RevokeDevice { device_id } => {
             let r = trust.lock().unwrap_or_else(|p| p.into_inner()).revoke(&peer.device, &device_id);
             registry_result(id, r, actions)
+        }
+        ControlMsg::SetDevMode { on, password } => {
+            let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);
+            if !owner {
+                return fail(ErrorCode::Unauthorized, "only an owner device can do that".into());
+            }
+            if on {
+                match password.as_deref().map(crate::devmode::check_password) {
+                    None => return fail(ErrorCode::BadRequest, "developer mode needs a password".into()),
+                    Some(Err(e)) => return fail(ErrorCode::BadRequest, e),
+                    Some(Ok(())) => {}
+                }
+            }
+            let (late, session) = (ctx.late.clone(), peer.session.clone());
+            crate::devmode::apply(on, password, move |r| {
+                let frame = match r {
+                    Ok(()) => {
+                        let _ = late.send(Late::DevMode(on));
+                        ControlFrame::ok(id)
+                    }
+                    Err(e) => ControlFrame::err(id, ErrorCode::Internal, e),
+                };
+                let _ = late.send(Late::Reply { session, frame: Box::new(frame) });
+            });
+            // Answered when it has taken effect (Late::Reply).
+            Vec::new()
         }
         // Camera → viewer messages or newer types: not requests we serve.
         _ => fail(ErrorCode::BadRequest, "not a request".into()),

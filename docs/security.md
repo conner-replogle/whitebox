@@ -350,7 +350,8 @@ in the app's defaults for the same reason. Removing a camera deletes its key.
 
 Requests (device → camera, owner-only marked ✱): `list_devices`,
 `create_invite`✱, `approve_join {request_id, owner}`✱, `deny_join {request_id}`✱,
-`revoke_device {device_id}`✱.
+`revoke_device {device_id}`✱, `set_dev_mode {on, password?}`✱ (see "Developer
+mode").
 Responses/pushes: `devices {devices: [DeviceSummary], pending: [PendingJoin], you}`,
 `invite {secret, expires_ms}`, `join_request {request}`.
 
@@ -367,8 +368,10 @@ sealed the offer that created the peer.
   discovery are disabled (they took thingino's factory `thingino`/`thingino`
   login), thingino's web UI listens on localhost only (use
   `ssh -L 8443:127.0.0.1:443 root@<camera>`; the recovery hotspot portal is
-  unchanged), SSH takes keys only, and thingino's `thingino` account is
-  locked. From the LAN, only SSH and the media UDP port are open. The kernel
+  unchanged), root has no password unless developer mode is on (below), and
+  thingino's `thingino` account is locked. From the LAN, only SSH and the
+  media UDP port are open. The whitebox firmware image (`firmware/`) ships
+  without the web UI, ONVIF, MQTT or a VPN at all. The kernel
   has no netfilter, so there is no firewall; sysctls refuse spoofed sources
   (`rp_filter`), ICMP redirects and source routing.
 
@@ -385,6 +388,28 @@ sealed the offer that created the peer.
   show the code and its Wi-Fi password, in `/run/whitebox`, mode 600.
 * Code: `crates/wb-trust` (keys, sealed boxes, registry, pairing and invite
   policy). It is pure and tested on the host; whiteboxd only wires it in.
+
+## Developer mode
+
+SSH into the camera as root, for working on it. Off by default.
+
+* Only an owner device can change it (`set_dev_mode`), and the app asks for
+  Face ID (or the passcode) before sending either change. The message travels
+  on the DTLS data channel, so the relay never sees the password.
+* On: the password (12 to 128 characters, no `:` or control characters) is
+  set with `chpasswd -c sha512`, given on stdin so it never appears in a
+  process list, and dropbear is restarted. `CameraState` then carries
+  `dev_mode: true` and `ssh_address`.
+* Off: root's password field becomes `*`, which no password can match, and
+  dropbear stops unless a key is installed (a dev image built with
+  `WHITEBOX_SSH_KEY`, or `cargo xtask install`). `*` rather than `passwd -l`:
+  dropbear treats a `!` hash as a locked account and refuses keys too.
+* Kept in `prefs.json`; at startup whiteboxd re-applies "off" (clears the
+  password, stops dropbear with no key) so a stale password can't outlive it.
+* Risk while on: anyone on the camera's LAN who learns the password is root,
+  with every key on the camera. dropbear has no rate limit here. Turn it off
+  when done.
+* Code: `crates/whiteboxd/src/devmode.rs`, `ios/Whitebox/Views/DeveloperModeView.swift`.
 
 ## Recordings
 

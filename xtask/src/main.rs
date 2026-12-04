@@ -10,10 +10,14 @@
 //!                         start it with /etc/whitebox/env, show the first log lines
 //!   proto                 regenerate TypeScript protocol types (proto/ts) from crates/wb-proto
 //!   harden [host]         LAN hardening (install runs it too): ONVIF off, thingino web UI on
-//!                         localhost only, SSH key login only, thingino account locked,
+//!                         localhost only, root password only in developer mode, thingino account locked,
 //!                         anti-spoofing sysctls
 //!   stop-stock [host]     stop thingino's streamer + motors-daemon so we own the hardware
 //!                         (never rmmod motor: see docs/hardware.md)
+//!   firmware              build the whitebox firmware image: thingino (checkout in
+//!                         $THINGINO_DIR, default ../thingino-firmware, at THINGINO_REV) with
+//!                         whiteboxd baked into the rootfs, ready for setup (see firmware/README.md).
+//!                         WHITEBOX_SSH_KEY=<pubkey file> makes a dev image you can SSH into.
 //!
 //! Default host: $WB_HOST or 192.168.0.162.
 use std::path::{Path, PathBuf};
@@ -23,6 +27,9 @@ const TARGET_JSON: &str = "targets/mipsel-thingino-linux-uclibc.json";
 const TARGET_DIR: &str = "target/mipsel-thingino-linux-uclibc/release";
 const TOOLCHAIN_URL: &str = "https://github.com/themactep/thingino-firmware/releases/download/toolchain-x86_64/thingino-toolchain-x86_64_xburst1_uclibc_gcc16-linux-mipsel.tar.gz";
 const TOOLCHAIN_DIR: &str = ".toolchain/mipsel-thingino-linux-uclibc_sdk-buildroot";
+/// The thingino commit the firmware is built from (and tested on).
+const THINGINO_REV: &str = "00414a19d";
+const THINGINO_CAMERA: &str = "wyze_campan3_t31x_gc2053_atbm6031";
 const HEADERS_REPO: &str = "https://github.com/gtxaspec/ingenic-headers.git";
 
 fn main() {
@@ -86,12 +93,13 @@ fn main() {
         }
         "harden" => harden(rest.first().map_or(default_host.as_str(), String::as_str)),
         "stop-stock" => stop_stock(rest.first().map_or(default_host.as_str(), String::as_str)),
+        "firmware" => firmware(),
         _ => usage(),
     }
 }
 
 fn usage() -> ! {
-    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|stop-stock|proto] ...  (see xtask/src/main.rs)");
+    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|stop-stock|proto|firmware] ...  (see xtask/src/main.rs)");
     exit(2)
 }
 
@@ -235,6 +243,125 @@ fn deploy(bin: &str, host: &str) {
     println!("[xtask] deployed /tmp/{bin} to {host}");
 }
 
+/// Build the whitebox firmware image (firmware/README.md): thingino for the
+/// Pan v3 with whiteboxd in the rootfs and nothing else listening, then check
+/// what the build can't: the SD clock override took, and the libimp in the
+/// image is the one whiteboxd was linked against.
+fn firmware() {
+    let root = workspace_root();
+    let thingino = std::env::var("THINGINO_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.parent().unwrap().join("thingino-firmware"));
+    if !thingino.join("Makefile").exists() {
+        eprintln!(
+            "[xtask] no thingino checkout in {}: git clone --recurse-submodules https://github.com/themactep/thingino-firmware.git {0} && git -C {0} checkout {THINGINO_REV} && git -C {0} submodule update",
+            thingino.display()
+        );
+        exit(1);
+    }
+    let head = Command::new("git")
+        .args(["-C", thingino.to_str().unwrap(), "rev-parse", "HEAD"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if !head.starts_with(THINGINO_REV) {
+        eprintln!("[xtask] warning: thingino is at {head}, the firmware is tested on {THINGINO_REV}");
+    }
+
+    build(&["whiteboxd".to_string()]);
+    stripped("whiteboxd");
+
+    let user = root.join("firmware/thingino");
+    let mut make = Command::new("make");
+    make.current_dir(&thingino)
+        .env("GROUP", "exp")
+        .env("CAMERA", THINGINO_CAMERA)
+        .env("WORKFLOW", "1")
+        .env("THINGINO_USER_DIR", &user)
+        .env("WHITEBOX_ROOT", &root);
+    if !make.status().is_ok_and(|s| s.success()) {
+        eprintln!("[xtask] thingino build failed");
+        exit(1);
+    }
+
+    let out = thingino.join(format!("output/master/{THINGINO_CAMERA}-3.10.14-uclibc"));
+    let kconfig = std::fs::read_to_string(out.join("build/linux-custom/.config"))
+        .or_else(|_| {
+            // The kernel build dir is named after its version.
+            std::fs::read_dir(out.join("build"))?
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with("linux-") && e.path().join(".config").exists())
+                .map(|e| std::fs::read_to_string(e.path().join(".config")))
+                .unwrap_or_else(|| Err(std::io::Error::other("no kernel build dir")))
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("[xtask] kernel .config: {e}");
+            exit(1)
+        });
+    if !kconfig.lines().any(|l| l == "CONFIG_MMC0_MAX_FREQ=24000000") {
+        eprintln!("[xtask] the kernel's MMC0 clock is not 24 MHz: the SD card will fail (firmware/thingino/*/local.mk)");
+        exit(1);
+    }
+    // libimp must be the exact blob whiteboxd was linked against (its ABI is
+    // undocumented). libalog may be thingino's newer build, as long as it
+    // still defines every symbol libimp and whiteboxd take from it.
+    let md5 = |p: &Path| {
+        Command::new("md5sum")
+            .arg(p)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().unwrap_or("").to_string())
+            .unwrap_or_default()
+    };
+    let lib = out.join("target/usr/lib");
+    let sdk = root.join(".sdk/lib");
+    let (img, want) = (md5(&lib.join("libimp.so")), md5(&sdk.join("libimp.so")));
+    if img.is_empty() || img != want {
+        eprintln!("[xtask] libimp.so in the image ({img}) is not the one whiteboxd links against ({want})");
+        exit(1);
+    }
+    let readelf = root.join(".toolchain/mipsel-thingino-linux-uclibc_sdk-buildroot/bin/mipsel-linux-readelf");
+    let syms = |f: &Path, defined: bool| -> std::collections::BTreeSet<String> {
+        let o = Command::new(&readelf).args(["--dyn-syms", "-W"]).arg(f).output().map(|o| o.stdout).unwrap_or_default();
+        String::from_utf8_lossy(&o)
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                // Num: Value Size Type Bind Vis Ndx Name
+                (c.len() >= 8 && c[4] != "LOCAL" && (c[6] == "UND") != defined).then(|| c[7].split('@').next().unwrap_or("").to_string())
+            })
+            .filter(|n| !n.is_empty())
+            .collect()
+    };
+    let mut needed = syms(&lib.join("libimp.so"), false);
+    needed.extend(syms(&root.join(TARGET_DIR).join("whiteboxd"), false));
+    let from_alog: Vec<String> = needed.intersection(&syms(&sdk.join("libalog.so"), true)).cloned().collect();
+    let have = syms(&lib.join("libalog.so"), true);
+    let missing: Vec<&String> = from_alog.iter().filter(|n| !have.contains(*n)).collect();
+    if from_alog.is_empty() || !missing.is_empty() {
+        eprintln!("[xtask] libalog.so in the image lacks {missing:?} (needed: {from_alog:?})");
+        exit(1);
+    }
+    // First install on a stock Wyze Pan v3 goes through joeblack2k/wyze-v3-ota
+    // (`flash --image <this>`): it wants exactly 16 MiB with the squashfs at
+    // 0x200000 and writes every byte (bootloader and layout included).
+    let image = out.join(format!("images/thingino-{THINGINO_CAMERA}.bin"));
+    let bytes = std::fs::read(&image).unwrap_or_else(|e| {
+        eprintln!("[xtask] {}: {e}", image.display());
+        exit(1)
+    });
+    if bytes.len() != 16 << 20 || bytes.get(0x200000..0x200004) != Some(b"hsqs".as_slice()) {
+        eprintln!("[xtask] {} is not a 16 MiB image with squashfs at 0x200000: wyze-v3-ota can't install it", image.display());
+        exit(1);
+    }
+    println!("[xtask] SD clock 24 MHz, libimp matches .sdk, libalog has {from_alog:?}");
+    println!("[xtask] stock Wyze -> whitebox: wyze-v3-ota flash --image {} (no --ssid/--psk: Wi-Fi comes from the setup code)", image.display());
+    println!("[xtask] images:");
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ls -l {}/images/*.bin; true", out.display()))
+        .status();
+}
+
 /// Install whiteboxd as the boot service. Also points the button's 5-second
 /// hold (thingino: "reset Wi-Fi and reboot") at whitebox setup mode; the
 /// 20-second hold still factory-resets the camera. thingino's init script
@@ -278,8 +405,11 @@ fn install(host: &str) {
 /// * thingino's web UI (and the ONVIF CGI it serves) listens on localhost only:
 ///   reach it with `ssh -L 8443:127.0.0.1:443 root@<camera>`. Portal mode (the
 ///   recovery hotspot, 172.16.0.1) has its own listen addresses and still works.
-/// * dropbear refuses passwords (`-s`): key login only. Before restarting it,
-///   check there is a key in authorized_keys, so this can't lock us out.
+/// * SSH: root has no password (`*`) unless developer mode is on (the owner
+///   sets one in the app; whiteboxd's devmode.rs), so dropbear accepts
+///   passwords (no `-s`) and only a set one can match. Before changing
+///   anything, check there is a key in authorized_keys, so this can't lock us
+///   out.
 /// * thingino's `thingino` account (ONVIF/RTSP, factory password `thingino`)
 ///   is locked.
 /// * This kernel has no netfilter (no firewall possible without rebuilding
@@ -297,12 +427,13 @@ fn harden(host: &str) {
            printf 'UHTTPD_HTTP_LISTEN=\"127.0.0.1:80\"\\nUHTTPD_HTTPS_LISTEN=\"127.0.0.1:443\"\\n' >> $d; \
            [ -f /run/portal_mode ] || { /etc/init.d/S60uhttpd stop >/dev/null 2>&1 || true; killall uhttpd 2>/dev/null || true; sleep 1; /etc/init.d/S60uhttpd start >/dev/null 2>&1 || true; }; \
            echo 'web UI: localhost only'; fi; \
-         if ! grep -q '^DAEMON_ARGS=\"-k -K 300 -R -s\"' /etc/init.d/S30dropbear; then \
-           grep -q '^ssh-' /root/.ssh/authorized_keys || { echo 'no key in /root/.ssh/authorized_keys: not disabling SSH passwords'; exit 1; }; \
-           sed -i 's/^DAEMON_ARGS=\"-k -K 300 -R\"$/DAEMON_ARGS=\"-k -K 300 -R -s\"/' /etc/init.d/S30dropbear; \
-           grep -q '^DAEMON_ARGS=\"-k -K 300 -R -s\"' /etc/init.d/S30dropbear || { echo 'S30dropbear: DAEMON_ARGS not as expected'; exit 1; }; \
+         grep -q '^ssh-' /root/.ssh/authorized_keys || { echo 'no key in /root/.ssh/authorized_keys: not touching SSH'; exit 1; }; \
+         if ! grep -q '\"dev_mode\":true' /etc/whitebox/prefs.json 2>/dev/null && ! grep -q '^root:\\*:' /etc/shadow; then \
+           sed -i 's/^root:[^:]*:/root:*:/' /etc/shadow; echo 'ssh: root has no password (developer mode is off)'; fi; \
+         if grep -q '^DAEMON_ARGS=\"-k -K 300 -R -s\"' /etc/init.d/S30dropbear; then \
+           sed -i 's/^DAEMON_ARGS=\"-k -K 300 -R -s\"$/DAEMON_ARGS=\"-k -K 300 -R\"/' /etc/init.d/S30dropbear; \
            kill $(cat /run/dropbear.pid) 2>/dev/null || true; sleep 1; /etc/init.d/S30dropbear start >/dev/null 2>&1; \
-           echo 'ssh: key login only'; fi; \
+           echo 'ssh: passwords allowed (only a developer-mode one can match)'; fi; \
          if ! grep -q '^thingino:!' /etc/shadow; then passwd -l thingino >/dev/null 2>&1; grep -q '^thingino:!' /etc/shadow && echo 'thingino account: locked'; fi; \
          mkdir -p /etc/sysctl.d; \
          printf '%s\\n' '# whitebox (cargo xtask harden): no netfilter in this kernel, so at least' \

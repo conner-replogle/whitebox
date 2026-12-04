@@ -85,6 +85,10 @@ public struct CameraState: Codable, Sendable, Equatable {
     public var thumbnails: Bool
     /// Privacy mode: no live video, recording, motion or alerts.
     public var privacy: Bool
+    /// Developer mode: SSH as root with the owner's password.
+    public var devMode: Bool
+    /// While developer mode is on: where to `ssh root@`.
+    public var sshAddress: String?
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -98,6 +102,8 @@ public struct CameraState: Codable, Sendable, Equatable {
         tracking = try c.opt("tracking")
         thumbnails = try c.or("thumbnails", false)
         privacy = try c.or("privacy", false)
+        devMode = try c.or("dev_mode", false)
+        sshAddress = try c.opt("ssh_address")
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -112,6 +118,8 @@ public struct CameraState: Codable, Sendable, Equatable {
         try c.put("tracking", tracking)
         try c.put("thumbnails", thumbnails)
         try c.put("privacy", privacy)
+        try c.put("dev_mode", devMode)
+        try c.put("ssh_address", sshAddress)
     }
 }
 
@@ -553,6 +561,9 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     case setTracking(on: Bool)
     /// Privacy mode on or off; every viewer then gets `.privacy`.
     case setPrivacy(on: Bool)
+    /// Owner only: developer mode (SSH as root). On needs a password
+    /// (`DevMode.passwordLength` characters, no `:`). Never log it.
+    case setDevMode(on: Bool, password: String?)
     /// Thumbnails near these times; one `ThumbReply` each follows on the thumbs channel.
     case thumbs(req: UInt32, timesMs: [UInt64], toleranceMs: UInt64)
     // camera → device
@@ -590,6 +601,7 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case "revoke_device": self = .revokeDevice(deviceID: try c.get("device_id"))
         case "set_tracking": self = .setTracking(on: try c.get("on"))
         case "set_privacy": self = .setPrivacy(on: try c.get("on"))
+        case "set_dev_mode": self = .setDevMode(on: try c.get("on"), password: try c.opt("password"))
         case "privacy": self = .privacy(on: try c.get("on"))
         case "thumbs": self = .thumbs(req: try c.get("req"), timesMs: try c.get("times_ms"), toleranceMs: try c.get("tolerance_ms"))
         case "ack": self = .ack(ok: try c.get("ok"), code: try c.opt("code"), message: try c.opt("message"))
@@ -627,6 +639,7 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case .revokeDevice(let d): try c.put("type", "revoke_device"); try c.put("device_id", d)
         case .setTracking(let on): try c.put("type", "set_tracking"); try c.put("on", on)
         case .setPrivacy(let on): try c.put("type", "set_privacy"); try c.put("on", on)
+        case .setDevMode(let on, let password): try c.put("type", "set_dev_mode"); try c.put("on", on); try c.put("password", password)
         case .privacy(let on): try c.put("type", "privacy"); try c.put("on", on)
         case .thumbs(let r, let t, let tol): try c.put("type", "thumbs"); try c.put("req", r); try c.put("times_ms", t); try c.put("tolerance_ms", tol)
         case .ack(let ok, let code, let m): try c.put("type", "ack"); try c.put("ok", ok); try c.put("code", code); try c.put("message", m)
@@ -670,4 +683,9 @@ public struct ThumbReply: Sendable, Equatable {
         motion = b[2] & 1 != 0
         jpeg = b[1] == 0 ? Data(b[24...]) : nil
     }
+}
+
+/// Developer mode (`ControlMsg.setDevMode`): limits the camera enforces.
+public enum DevMode {
+    public static let passwordLength = 12...128
 }

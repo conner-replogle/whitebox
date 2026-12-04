@@ -16,6 +16,9 @@ pub struct Prefs {
     /// Where the lens looked before privacy mode turned it away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy_return: Option<Pose>,
+    /// Developer mode: SSH as root with a password (devmode.rs).
+    #[serde(default)]
+    pub dev_mode: bool,
 }
 
 /// A pan/tilt position, in motor steps.

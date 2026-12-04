@@ -559,6 +559,14 @@ final class CameraSession: Identifiable {
         }
     }
 
+    /// Developer mode: SSH into the camera as root with `password` (owner
+    /// only; the caller asks for Face ID first). Off clears the password and
+    /// stops SSH. Throws the camera's refusal.
+    func setDevMode(_ on: Bool, password: String?) async throws {
+        _ = try await request(.setDevMode(on: on, password: on ? password : nil))
+        await refreshState()
+    }
+
     /// Motion tracking: the camera turns to follow what moves.
     func setTracking(_ on: Bool) {
         let before = state?.tracking
