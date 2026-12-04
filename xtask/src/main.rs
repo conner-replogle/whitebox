@@ -271,6 +271,14 @@ fn firmware() {
     build(&["whiteboxd".to_string()]);
     stripped("whiteboxd");
 
+    // thingino only repacks when an image file is missing, and its rootfs
+    // (where post-build.sh puts whiteboxd) only when no package changed:
+    // remove them so this build's whiteboxd and scripts always go in.
+    let out = thingino.join(format!("output/master/{THINGINO_CAMERA}-3.10.14-uclibc"));
+    for f in ["rootfs.squashfs", "data.jffs2", &format!("thingino-{THINGINO_CAMERA}.bin")] {
+        let _ = std::fs::remove_file(out.join("images").join(f));
+    }
+
     let user = root.join("firmware/thingino");
     let mut make = Command::new("make");
     make.current_dir(&thingino)
@@ -284,7 +292,6 @@ fn firmware() {
         exit(1);
     }
 
-    let out = thingino.join(format!("output/master/{THINGINO_CAMERA}-3.10.14-uclibc"));
     let kconfig = std::fs::read_to_string(out.join("build/linux-custom/.config"))
         .or_else(|_| {
             // The kernel build dir is named after its version.
@@ -312,6 +319,10 @@ fn firmware() {
             .map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().unwrap_or("").to_string())
             .unwrap_or_default()
     };
+    if md5(&out.join("target/usr/bin/whiteboxd")) != md5(&root.join(TARGET_DIR).join("whiteboxd.stripped")) {
+        eprintln!("[xtask] the image's whiteboxd is not the one just built (post-build.sh didn't run?)");
+        exit(1);
+    }
     let lib = out.join("target/usr/lib");
     let sdk = root.join(".sdk/lib");
     let (img, want) = (md5(&lib.join("libimp.so")), md5(&sdk.join("libimp.so")));
