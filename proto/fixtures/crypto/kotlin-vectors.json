@@ -1,0 +1,49 @@
+{
+    "camera": {
+        "sig_priv": "h6i8PnfguccoiXw4rFW7e6USsyp28DmJ3QB-V6__wv0",
+        "kem_priv": "crfcw5tWzN8gscNP5FssPj-VXNPExrSoTCrwUbQMuT0",
+        "sig_pub": "BM1_H6pV88qTnjl84eltUwoOyjEx_AzNebOIisM2wTYMyFkuELhXtoGgLA5lmLVFd9_L9Rn837GE4g2xfQWOG6A",
+        "kem_pub": "BGcrjdUkjpXa3eIEFmr3g8YvHpWiRpsqhtazZi6S2TjtN265OIkkH-BXHC8-0vQp8D2rvOjOvfOaW_iaauTzkOU",
+        "id": "rhs9oYRrYDfISSAh3_NXYw"
+    },
+    "device": {
+        "sig_priv": "dswcyXgcmyxXu-yFw3JI1RDc9qZ5XIM5jEoIpT7W-DY",
+        "kem_priv": "AaKHAMHuPhGyT3aqOBF9dtWsWob-2R9Ws_kAnUvbGaw",
+        "sig_pub": "BIhj9yBcQt8AXZHuWZFrkdPmqQYxkKrG6kS_XeESQ9tNBLxIs5BlI7rZDL7nlXF85XVSysvWppyYpeVgqon3rVk",
+        "kem_pub": "BGYWUFnB7Xzg6gOtsYB7QL8hnGE2BJqRnV-T9BkI5v4rhbh6r-JwhMQglLOw1FrmS-vYCWB5jFeDIyZNPAM5ICY",
+        "id": "BsNGSNUV291lxvESaLKt2A"
+    },
+    "safety": "69745392",
+    "boxes": [
+        {
+            "direction": "device_to_camera",
+            "enc": "BF25_BSx5QxuDZDhQpgDY54ir37nrqXV1_urmsAV7i1IUYu3vwvdCGuemJOYIX0Z-G54KOY6dCO2J3cKvAeSpuQ",
+            "ct": "FVz55shAoCYY5aS_rb5vByk_WE0VVUQc7DK40QfX8lAXKVE1RENH9eKTQucwB9xr6OdifMzL9B8uS2WeJWhl-4nOmS1CG0snX8VA4CSh9zD_Zcm1Iigilr3NOarqXydPXwZgppYg79wbPuq1aN2KwOU3YO_PuqtqE_sceWFIF8tptUo3pEB4sLN0-JO06W0Pa-p3cdBHLVBuABF9uWYhF_lmMGacDGmqWny4-aJ87q570yoH2Bh7SkQXG-xzBChmh3RxWvnhkSAlpYbL7yVrFKmqX41Ro1S695sNyj-Z1qOcQ79aJ6XiMt4yv6kBaN9oM_dRm8RBYy8_sIYeu4GLdEe4chW5jKkClzFxre0aQx0",
+            "body": "{\"from\":\"BsNGSNUV291lxvESaLKt2A\",\"to\":\"rhs9oYRrYDfISSAh3_NXYw\",\"ts\":1764547200000,\"n\":\"AgICAgICAgICAgICAgICAg\",\"msg\":{\"type\":\"offer\",\"session\":\"s-1\",\"sdp\":\"v=0\\r\\no=- 1 2 IN IP4 0.0.0.0\\r\\n\"}}"
+        },
+        {
+            "direction": "device_to_camera",
+            "enc": "BBsjN3qu2Bs3Hrxji4RapDWBD4QTh72sa3YaO1N_WFTkDFDUTmv9SZF_qqvUR16dmNPkbi3_1NSWFfKjvGzXR_Q",
+            "ct": "HlTj6CMBTS0E7Hs6zqo_AZaSUH4Fr3kmU4o2VmvzdsWiNq6teKoaDuBr9KKAqYHdDQUo0ay5O0XIgroQAbz1moUYnWddSW-O-daU-TsqjdBF6Zrt_ZUwoS2SVt1Pr05obMP1WLbT9TMUsYc8HNtD2L0e-ZT670K5bSFl99uhh10DEsZg2yq4piyVsqkonHSl_ilKAqHfXD5ln1k8jqcR3UTquk2OkQYoRmSa6uIzUxcmVH1juHbzSwl3Ysj_3hYTQWpYOrHI-W_XndmWtr8LhGRYdj1yydTBJjpSSx1g4Cc_sFhhr8sdJoeCGWQLCHVB3-a_3heMtYdniVPaWNJ0Toxf_1NKVk_eWKNQBuml_ss0wzBCJ1SHaB4TkiELMiwhgDc3NWu9pvVWS7UdaYngh27yOTCbGp5IdZK54ZnOxu7C3eCZHqWS-6hdda6yoxovS0gxt2PqDs4kNSCxhNDLEzMzBMNLoAXPoo7phORGxf4n-KnU-lW3l9TyCzdPR1txVA1wQGpbI54xrqcjnn5Gt6bmlcEMj96Ulkb93VKCC6saCiC1LgMVuD_3NF5dTR3zLtUj-Edhnu1IiS40AkMQ5jLNdTsLAA18eQ6NERftpvCe-aNhR4U_v0Vri0ijw96ZHOkW6TJWZSMQQCVadgHel_yRHTOStH4wB7NTPnwzEaxnVgfp1hQjvKkgKMciHsg9mQFymGdOlA",
+            "body": "{\"from\":\"BsNGSNUV291lxvESaLKt2A\",\"to\":\"rhs9oYRrYDfISSAh3_NXYw\",\"ts\":1764547200000,\"n\":\"AgICAgICAgICAgICAgICAg\",\"msg\":{\"type\":\"join\",\"secret\":\"CQkJCQkJCQkJCQkJCQkJCQ\",\"device\":{\"id\":\"BsNGSNUV291lxvESaLKt2A\",\"name\":\"Kotlin Pixel\",\"model\":\"Google Pixel 9\",\"sig_pub\":\"BIhj9yBcQt8AXZHuWZFrkdPmqQYxkKrG6kS_XeESQ9tNBLxIs5BlI7rZDL7nlXF85XVSysvWppyYpeVgqon3rVk\",\"kem_pub\":\"BGYWUFnB7Xzg6gOtsYB7QL8hnGE2BJqRnV-T9BkI5v4rhbh6r-JwhMQglLOw1FrmS-vYCWB5jFeDIyZNPAM5ICY\"}}}"
+        },
+        {
+            "direction": "camera_to_device",
+            "enc": "BE6sujngjYA4Gxv-b52G4sFCF2uUwSYegDpAUJCcAGznH2WVV2F7wppDjcebxkWGY8bqa-gY4enwOrdqextF7bY",
+            "ct": "tV6nd6M_LmtJjOPIs7YYAPcrrMT26pZhC7dtX-v8GDF-FrQZ9XI9lbUScY0BC5ZHMrrt7JNjh3CeNFMuTu5WExGtylOeZdEm1kV9PvsOVgfoI26bWlcBbuqGFdOXa47Vr8z5KPM8nu9RdRO6QvajVI261mPgX7jBUNIan9s-kkFeYHysEUug4IIjMAN0BmMjhov7lKvk2c-CC33gWp_NbYMWLfN4XRA19gmvXz0INeCjzxSOlRhos2x1IXyWo28RUAuEExSa_FMF8R8dfG6pXEORxJIxVko450WhCii5HwI5eOcehdPfFlpK82oaYgHo7wgGixAPxGbS3r-NTw_hmzW2cho",
+            "body": "{\"from\":\"rhs9oYRrYDfISSAh3_NXYw\",\"to\":\"BsNGSNUV291lxvESaLKt2A\",\"ts\":1764547200000,\"n\":\"AgICAgICAgICAgICAgICAg\",\"msg\":{\"type\":\"join_pending\",\"request_id\":\"r-1\",\"safety\":\"12345678\"}}"
+        },
+        {
+            "direction": "camera_to_device",
+            "enc": "BCcUMxce3pX9jTuoVp28OO4NM7EXFY8QSwurBkviw2EaTQrs8hh0UNUz5t5ZSU5DyEsALWeKMK9gpeRJ9btpmWQ",
+            "ct": "a_F5_Dw_n4MMSbeGzVCouWp9OTQw9Hoer2GmX5fGKJ4z_pA18s8MrM_YYcOUY92fid1Ex4ItPcKtwACm9T8JMx2ePLItc4BigK3EAVB2Xb5NRMHK36xSKzFkbeucqtnnymRfY9kbkQi6fZ0oURMDidjV_OaUZZZQaJRaSLVd_j0Ju_DRrBpJTVCo-8VB2TWwulLVV6ykTNPShQBL7d2oqURZJQhlYQqP-mgpuskaIS6dOqt2B49ajpHacfRAJgm_2sAX6TD0Ciuln3768SKM7fbcGpM9P5TD",
+            "body": "{\"from\":\"rhs9oYRrYDfISSAh3_NXYw\",\"to\":\"BsNGSNUV291lxvESaLKt2A\",\"ts\":1764547200000,\"n\":\"AgICAgICAgICAgICAgICAg\",\"msg\":{\"type\":\"revoked\"}}"
+        }
+    ],
+    "hub_auth": {
+        "token": "eyJkIjoiQnNOR1NOVVYyOTFseHZFU2FMS3QyQSIsInQiOjE3NjQ1NDcyMDAwMDAsImMiOiJwYW4iLCJwIjoid3MiLCJuIjoiT0FBdDhSM0hnTFVobFA0NSJ9.FJabLFCZvdqHkI2-VaChpJZ8SL8hnONn9rCltPhHC2KenSzxiz4sS0jWfGjEZEpe0plP61SfcjCBfaknH_yWtA",
+        "device_id": "BsNGSNUV291lxvESaLKt2A",
+        "t": 1764547200000
+    },
+    "setup_code": "WB2:BwcHBwcHBwcHBwcHBwcHBw:the Matrix%3A %E2%98%95:pa%3Ass%25w0rd%21"
+}
