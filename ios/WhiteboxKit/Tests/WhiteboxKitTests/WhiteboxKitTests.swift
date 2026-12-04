@@ -210,6 +210,10 @@ func party(_ k: SoftwareKeys) -> Party {
         b += Data([0xff, 0xd8])
         let r = try #require(ThumbReply(b))
         #expect(r.req == 7 && r.askedMs == 1_764_547_200_000 && r.wallMs == 1_764_547_201_234 && r.motion && r.jpeg == Data([0xff, 0xd8]))
+        // Sliced Data (non-zero startIndex) must parse identically without crashing.
+        let prefixed = Data([0xde, 0xad, 0xbe, 0xef]) + b
+        let sliced = try #require(ThumbReply(prefixed.dropFirst(4)))
+        #expect(sliced == r)
         var none = b.prefix(24)
         none[1] = 1
         #expect(try #require(ThumbReply(none)).jpeg == nil)

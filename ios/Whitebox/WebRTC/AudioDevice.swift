@@ -45,15 +45,9 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
     /// Talk is held (from the app). Recording needs both this and WebRTC's request.
     private var talk = false
 
-    /// Playout meter (debug): written on the render thread, read and reset by a timer.
-    private var meterFrames = 0
-    private var meterPeak: Int16 = 0
-    /// Mic meter (debug): taps, frames handed to WebRTC, its last status, conversion failures.
-    private var micTaps = 0
-    private var micFrames = 0
-    private var micStatus: OSStatus = 0
-    private var micDropped = 0
-    private var meterTimer: DispatchSourceTimer?
+    /// Watchdog timer (on `queue` only): restarts the engine if iOS stopped it
+    /// without firing a notification.
+    private var watchdogTimer: DispatchSourceTimer?
 
     /// Everything below is touched only on `queue` (and the render/tap
     /// blocks, which read what was set before their engine started).
@@ -64,8 +58,9 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
     private var playoutBlock: RTCAudioDeviceGetPlayoutDataBlock?
     private var recordBlock: RTCAudioDeviceDeliverRecordedDataBlock?
     private var converter: AVAudioConverter?
+    /// Reused conversion buffer on the mic tap (avoids 100 heap allocs/s while talking).
+    private var micOutBuffer: AVAudioPCMBuffer?
     private var observers: [NSObjectProtocol] = []
-    private var builtAt = Date.distantPast
     private var builds = 0
     /// Forced restarts in the current 10 s window: stops a rebuild loop.
     private var restarts: [Date] = []
@@ -100,7 +95,7 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
             observers = [
                 center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] n in
                     let type = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
-                    if type == .ended { self?.queue.async { self?.rebuild(force: true) } }
+                    if type == .ended, let self { self.queue.async { self.rebuild(force: true) } }
                 },
                 center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] n in
                     guard let self, let changed = n.object as? AVAudioEngine else { return }
@@ -196,9 +191,12 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
         playoutBlock = nil
         recordBlock = nil
         converter = nil
+        micOutBuffer = nil
         built = (false, false)
         let session = AVAudioSession.sharedInstance()
         guard wantPlay || wantRecord, let delegate else {
+            watchdogTimer?.cancel()
+            watchdogTimer = nil
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             return
         }
@@ -237,16 +235,11 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
         if wantPlay {
             let get = delegate.getPlayoutData
             playoutBlock = get
-            let source = AVAudioSourceNode(format: format) { [weak self] _, timestamp, frames, data in
+            // Real-time audio render callback: zero locks, zero heap allocations,
+            // zero per-sample scanning overhead.
+            let source = AVAudioSourceNode(format: format) { _, timestamp, frames, data in
                 var flags = AudioUnitRenderActionFlags()
-                let status = get(&flags, timestamp, 0, frames, data)
-                if let self, let p = UnsafeMutableAudioBufferListPointer(data).first?.mData?.assumingMemoryBound(to: Int16.self) {
-                    var peak: Int16 = 0
-                    for i in 0..<Int(frames) { peak = max(peak, p[i] == .min ? .max : abs(p[i])) }
-                    meterPeak = max(meterPeak, peak)
-                    meterFrames += Int(frames)
-                }
-                return status
+                return get(&flags, timestamp, 0, frames, data)
             }
             e.attach(source)
             e.connect(source, to: e.mainMixerNode, format: format)
@@ -256,7 +249,6 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
             try e.start()
             engine = e
             built = (wantPlay, wantRecord)
-            builtAt = Date()
             builds += 1
             let (io, inLat, outLat, rate) = (session.ioBufferDuration, session.inputLatency, session.outputLatency, session.sampleRate)
             lock.withLock {
@@ -264,50 +256,48 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
                 latencyOut = outLat + io
             }
             print("whitebox: audio engine #\(builds): \(wantRecord ? "play+record" : "play"), io \(Int(io * 1000)) ms, out latency \(Int(outLat * 1000)) ms, \(Int(rate)) Hz")
-            startMeter()
+            startWatchdog()
         } catch {
             print("whitebox: audio engine: \(error)")
         }
     }
 
-    /// Every 2 s while playing: how much audio WebRTC gave us and how loud.
-    private func startMeter() {
-        guard meterTimer == nil else { return }
+    /// Periodic check that the engine hasn't silently stopped without a notification.
+    private func startWatchdog() {
+        guard watchdogTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 2, repeating: 2)
+        t.schedule(deadline: .now() + 5, repeating: 5)
         t.setEventHandler { [weak self] in
             guard let self else { return }
             guard let engine else {
-                meterTimer?.cancel()
-                meterTimer = nil
+                watchdogTimer?.cancel()
+                watchdogTimer = nil
                 return
             }
-            // Watchdog: a stop no notification told us about.
             if !engine.isRunning {
                 print("whitebox: audio engine found stopped: rebuilding")
                 restart()
             }
-            print("whitebox: playout \(meterFrames / 2) frames/s, peak \(meterPeak) (of 32767)\(built.recording ? ", mic on" : "")")
-            meterFrames = 0
-            meterPeak = 0
-            if built.recording {
-                print("whitebox: mic \(micTaps / 2) taps/s, \(micFrames / 2) frames/s to WebRTC, status \(micStatus), dropped \(micDropped)")
-            }
-            micTaps = 0
-            micFrames = 0
-            micDropped = 0
         }
-        meterTimer = t
+        watchdogTimer = t
         t.resume()
     }
 
     /// A buffer from the microphone: convert to 48 kHz mono Int16 and hand it to WebRTC.
     private func deliver(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime) {
-        micTaps += 1
         guard let converter, let block = recordBlock else { return }
         let ratio = Self.rate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
-        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+        let out: AVAudioPCMBuffer
+        if let cached = micOutBuffer, cached.frameCapacity >= capacity {
+            cached.frameLength = 0
+            out = cached
+        } else if let fresh = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) {
+            micOutBuffer = fresh
+            out = fresh
+        } else {
+            return
+        }
         var given = false
         var error: NSError?
         converter.convert(to: out, error: &error) { _, status in
@@ -319,14 +309,9 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
             status.pointee = .haveData
             return buffer
         }
-        guard error == nil, out.frameLength > 0 else {
-            micDropped += 1
-            if micDropped == 1 { print("whitebox: mic conversion: \(error.map { "\($0)" } ?? "no frames") from \(buffer.format) (\(buffer.frameLength) frames)") }
-            return
-        }
+        guard error == nil, out.frameLength > 0 else { return }
         var flags = AudioUnitRenderActionFlags()
         var ts = time.audioTimeStamp
-        micStatus = block(&flags, &ts, 1, out.frameLength, out.audioBufferList, nil, nil)
-        micFrames += Int(out.frameLength)
+        _ = block(&flags, &ts, 1, out.frameLength, out.audioBufferList, nil, nil)
     }
 }

@@ -91,6 +91,7 @@ impl Settings {
             );
             c.min_free_bytes = num("WB_REC_FREE_MB", 512) << 20;
             c.free_bytes = Some(|p| wb_os::fs_space(p).ok().map(|s| s.avail));
+            c.on_thread_start = Some(|| wb_os::set_thread_nice(5));
             if !on("WB_REC_ON_ROOTFS", false) {
                 c.guard_dev = std::fs::metadata("/").ok().map(|m| m.dev());
             }
@@ -124,7 +125,9 @@ impl Settings {
             mic_gain: env("WB_MIC_GAIN").and_then(|v| v.parse().ok()).unwrap_or(20),
             options: Options {
                 audio: on("WB_AUDIO", true),
-                opus_complexity: num("WB_OPUS_COMPLEXITY", 3) as u8,
+                // Complexity 0 with Opus LowDelay: 2.5% CPU (0.5 ms/frame) on T31 MIPS32
+                // vs 9.0% for VoIP cx=3, with 5 ms lower algorithmic latency; override via WB_OPUS_COMPLEXITY.
+                opus_complexity: num("WB_OPUS_COMPLEXITY", 0) as u8,
                 // Every connected viewer counts, live or reviewing a recording (a viewer in
                 // playback gets no live stream). Two 1080p streams fit the camera's 2.4 GHz
                 // uplink; three were measured saturating it (send losses, 10-39% loss).

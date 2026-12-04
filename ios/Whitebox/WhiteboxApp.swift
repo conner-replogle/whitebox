@@ -41,9 +41,16 @@ struct WhiteboxApp: App {
                 .onOpenURL { model.open(url: $0) }
         }
         .onChange(of: phase, initial: true) { _, p in
-            model.setActive(p == .active)
+            // Only tear down the hub/stream when actually backgrounded: `.inactive`
+            // fires during Control Center, Notification Center, and Face ID sheets,
+            // where keeping the stream alive avoids disruptive reconnects.
+            if p == .active {
+                model.setActive(true)
+                alerts.becameActive()
+            } else if p == .background {
+                model.setActive(false)
+            }
             lock.scene(p)
-            if p == .active { alerts.becameActive() }
         }
     }
 }

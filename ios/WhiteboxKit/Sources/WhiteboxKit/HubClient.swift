@@ -33,11 +33,13 @@ public actor HubClient {
 
     private var task: URLSessionWebSocketTask?
     private var loop: Task<Void, Never>?
+    private let decoder = JSONDecoder()
     private var lastRx = Date()
     private var lastPing = Date()
     private var lastDeep = Date()
     private var deepPending: (id: UInt32, sent: Date)?
     private var nextID: UInt32 = 1
+    private var forceReconnect = false
 
     /// `camera`: empty for a phone that just set a camera up and doesn't know
     /// its id yet. `unauthorizedRetry`: how soon to retry a refused token (a
@@ -62,6 +64,14 @@ public actor HubClient {
     }
 
     public var isConnected: Bool { task?.state == .running }
+
+    /// Drop any potentially wedged socket (e.g. after a Wi-Fi ↔ Cellular
+    /// transition) and reconnect immediately without waiting for the 45 s
+    /// dead-socket timeout or exponential backoff.
+    public func reconnectNow() {
+        forceReconnect = true
+        task?.cancel(with: .goingAway, reason: nil)
+    }
 
     public func send(_ frame: HubFrame) async throws {
         guard let t = task else { throw URLError(.notConnectedToInternet) }
@@ -89,6 +99,11 @@ public actor HubClient {
                 continue
             case .closed(let reason):
                 continuation.yield(.disconnected(reason: reason))
+            }
+            if forceReconnect {
+                forceReconnect = false
+                backoff = 1
+                continue
             }
             if Date().timeIntervalSince(started) > 60 { backoff = 1 }
             try? await Task.sleep(for: .seconds(backoff))
@@ -131,7 +146,9 @@ public actor HubClient {
         t.resume()
         (lastRx, lastPing, lastDeep, deepPending) = (Date(), Date(), Date(), nil)
         let hello = HubFrame(.hello(role: { if case .device = credentials { "device" } else { "guest" } }(), client: client, capabilities: []))
-        try? await t.send(.string(try! hello.encoded()))
+        if let text = try? hello.encoded() {
+            try? await t.send(.string(text))
+        }
         let keepalive = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
@@ -146,7 +163,7 @@ public actor HubClient {
             while true {
                 let message = try await t.receive()
                 lastRx = Date()
-                guard case .string(let text) = message, let frame = try? HubFrame.decode(text) else { continue }
+                guard case .string(let text) = message, let frame = try? decoder.decode(HubFrame.self, from: Data(text.utf8)) else { continue }
                 if case .pong = frame.msg, let id = frame.id, id == deepPending?.id {
                     deepPending = nil
                     continue
@@ -181,7 +198,9 @@ public actor HubClient {
             nextID &+= 1
             deepPending = (nextID, now)
             lastDeep = now
-            try? await t.send(.string(try! HubFrame(.ping, id: nextID).encoded()))
+            if let text = try? HubFrame(.ping, id: nextID).encoded() {
+                try? await t.send(.string(text))
+            }
         }
         if now.timeIntervalSince(lastPing) > 20 {
             lastPing = now

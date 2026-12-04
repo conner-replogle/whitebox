@@ -1,9 +1,9 @@
 //! SRTP cipher implementations using RustCrypto.
 
 use aes::cipher::Array;
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
-use ctr::cipher::{KeyIvInit, StreamCipher};
+use ctr::cipher::{InnerIvInit, StreamCipher};
 
 use str0m_proto::crypto::CryptoError;
 use str0m_proto::crypto::{AeadAes128Gcm, AeadAes128GcmCipher};
@@ -14,12 +14,34 @@ use str0m_proto::crypto::{SupportedAeadAes256Gcm, SupportedAes128CmSha1_80};
 // Type alias for AES-128 in CTR mode
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 
+/// Run a closure with the concatenated AAD slices, using a stack buffer for
+/// typical RTP/RTCP headers (≤256 B) and falling back to the heap only if larger.
+fn with_aad<R>(aads: &[&[u8]], f: impl FnOnce(&[u8]) -> R) -> R {
+    if aads.len() == 1 {
+        return f(aads[0]);
+    }
+    let total: usize = aads.iter().map(|s| s.len()).sum();
+    if total <= 256 {
+        let mut stack = [0u8; 256];
+        let mut pos = 0;
+        for s in aads {
+            stack[pos..pos + s.len()].copy_from_slice(s);
+            pos += s.len();
+        }
+        f(&stack[..total])
+    } else {
+        let v = aads.concat();
+        f(&v)
+    }
+}
+
 // ============================================================================
 // AES-128-CM-SHA1-80 Cipher
 // ============================================================================
 
 struct RustCryptoAes128CmSha1_80Cipher {
-    key: [u8; 16],
+    /// Pre-expanded AES-128 key schedule (avoiding per-packet key expansion).
+    aes: aes::Aes128,
 }
 
 impl std::fmt::Debug for RustCryptoAes128CmSha1_80Cipher {
@@ -35,15 +57,8 @@ impl Aes128CmSha1_80Cipher for RustCryptoAes128CmSha1_80Cipher {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), CryptoError> {
-        // AES-128 Counter Mode (CTR)
-        let mut cipher = Aes128Ctr::new(&self.key.into(), iv.into());
-
-        // Copy input to output
-        output[..input.len()].copy_from_slice(input);
-
-        // Apply CTR mode encryption (XOR with keystream)
-        cipher.apply_keystream(&mut output[..input.len()]);
-
+        let mut cipher = Aes128Ctr::from_core(ctr::CtrCore::inner_iv_init(self.aes.clone(), iv.into()));
+        cipher.apply_keystream_b2b(input, &mut output[..input.len()]);
         Ok(())
     }
 
@@ -86,14 +101,13 @@ impl AeadAes128GcmCipher for RustCryptoAeadAes128GcmCipher {
         );
 
         let nonce = Nonce::from(*iv);
-        let payload = Payload { msg: input, aad };
-
-        let ciphertext = self
+        let (ct, rest) = output.split_at_mut(input.len());
+        ct.copy_from_slice(input);
+        let tag = self
             .cipher
-            .encrypt(&nonce, payload)
+            .encrypt_inout_detached(&nonce, aad, ct.into())
             .map_err(|e| CryptoError::Other(format!("AES-GCM encrypt failed: {:?}", e)))?;
-
-        output[..ciphertext.len()].copy_from_slice(&ciphertext);
+        rest[..AeadAes128Gcm::TAG_LEN].copy_from_slice(&tag);
         Ok(())
     }
 
@@ -110,25 +124,18 @@ impl AeadAes128GcmCipher for RustCryptoAeadAes128GcmCipher {
         assert!(input.len() >= AeadAes128Gcm::TAG_LEN);
 
         let nonce = Nonce::from(*iv);
+        let body_len = input.len() - AeadAes128Gcm::TAG_LEN;
+        let (ct, tag_slice) = input.split_at(body_len);
+        let tag: [u8; AeadAes128Gcm::TAG_LEN] = tag_slice.try_into().expect("tag len");
+        let out = &mut output[..body_len];
+        out.copy_from_slice(ct);
 
-        // Concatenate AAD slices if needed
-        let aad_vec: Vec<u8>;
-        let aad = if aads.len() == 1 {
-            aads[0]
-        } else {
-            aad_vec = aads.concat();
-            &aad_vec
-        };
-
-        let payload = Payload { msg: input, aad };
-
-        let plaintext = self
-            .cipher
-            .decrypt(&nonce, payload)
-            .map_err(|e| CryptoError::Other(format!("AES-GCM decrypt failed: {:?}", e)))?;
-
-        output[..plaintext.len()].copy_from_slice(&plaintext);
-        Ok(plaintext.len())
+        with_aad(aads, |aad| {
+            self.cipher
+                .decrypt_inout_detached(&nonce, aad, out.into(), &tag.into())
+                .map_err(|e| CryptoError::Other(format!("AES-GCM decrypt failed: {:?}", e)))
+        })?;
+        Ok(body_len)
     }
 }
 
@@ -160,14 +167,13 @@ impl AeadAes256GcmCipher for RustCryptoAeadAes256GcmCipher {
         );
 
         let nonce = Nonce::from(*iv);
-        let payload = Payload { msg: input, aad };
-
-        let ciphertext = self
+        let (ct, rest) = output.split_at_mut(input.len());
+        ct.copy_from_slice(input);
+        let tag = self
             .cipher
-            .encrypt(&nonce, payload)
+            .encrypt_inout_detached(&nonce, aad, ct.into())
             .map_err(|e| CryptoError::Other(format!("AES-GCM encrypt failed: {:?}", e)))?;
-
-        output[..ciphertext.len()].copy_from_slice(&ciphertext);
+        rest[..AeadAes256Gcm::TAG_LEN].copy_from_slice(&tag);
         Ok(())
     }
 
@@ -184,25 +190,18 @@ impl AeadAes256GcmCipher for RustCryptoAeadAes256GcmCipher {
         assert!(input.len() >= AeadAes256Gcm::TAG_LEN);
 
         let nonce = Nonce::from(*iv);
+        let body_len = input.len() - AeadAes256Gcm::TAG_LEN;
+        let (ct, tag_slice) = input.split_at(body_len);
+        let tag: [u8; AeadAes256Gcm::TAG_LEN] = tag_slice.try_into().expect("tag len");
+        let out = &mut output[..body_len];
+        out.copy_from_slice(ct);
 
-        // Concatenate AAD slices if needed
-        let aad_vec: Vec<u8>;
-        let aad = if aads.len() == 1 {
-            aads[0]
-        } else {
-            aad_vec = aads.concat();
-            &aad_vec
-        };
-
-        let payload = Payload { msg: input, aad };
-
-        let plaintext = self
-            .cipher
-            .decrypt(&nonce, payload)
-            .map_err(|e| CryptoError::Other(format!("AES-GCM decrypt failed: {:?}", e)))?;
-
-        output[..plaintext.len()].copy_from_slice(&plaintext);
-        Ok(plaintext.len())
+        with_aad(aads, |aad| {
+            self.cipher
+                .decrypt_inout_detached(&nonce, aad, out.into(), &tag.into())
+                .map_err(|e| CryptoError::Other(format!("AES-GCM decrypt failed: {:?}", e)))
+        })?;
+        Ok(body_len)
     }
 }
 
@@ -221,7 +220,9 @@ impl std::fmt::Debug for RustCryptoSupportedAes128CmSha1_80 {
 
 impl SupportedAes128CmSha1_80 for RustCryptoSupportedAes128CmSha1_80 {
     fn create_cipher(&self, key: [u8; 16], _encrypt: bool) -> Box<dyn Aes128CmSha1_80Cipher> {
-        Box::new(RustCryptoAes128CmSha1_80Cipher { key })
+        Box::new(RustCryptoAes128CmSha1_80Cipher {
+            aes: aes::Aes128::new(&key.into()),
+        })
     }
 }
 

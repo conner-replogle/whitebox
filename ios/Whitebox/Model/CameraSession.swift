@@ -88,6 +88,7 @@ final class CameraSession: Identifiable {
     /// Times views want pictures for, not answered yet (oldest dropped after 10 s).
     private var thumbWants: [(t: UInt64, tolerance: UInt64, at: Date)] = []
     private var thumbFlush: Task<Void, Never>?
+    private var thumbBumpTask: Task<Void, Never>?
 
     struct Notice: Identifiable, Equatable {
         let id = UUID()
@@ -97,6 +98,8 @@ final class CameraSession: Identifiable {
 
     private let keys: any DeviceKeys
     private let channel: CameraChannel
+    private let jsonDecoder = JSONDecoder()
+    private let jsonEncoder = JSONEncoder()
     private var hub: HubClient?
     private var hubTask: Task<Void, Never>?
     private var hubConnected = false
@@ -105,7 +108,9 @@ final class CameraSession: Identifiable {
     private var session: String?
     private var replay = ReplayCache()
     private var nextID: UInt32 = 1
-    private var waiting: [UInt32: CheckedContinuation<ControlMsg, Error>] = [:]
+    private var waiting: [UInt32: (continuation: CheckedContinuation<ControlMsg, Error>, timeout: Task<Void, Never>)] = [:]
+    private var offerTask: Task<Void, Never>?
+    private var disconnectGraceTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     var onRevoked: (() -> Void)?
@@ -130,17 +135,33 @@ final class CameraSession: Identifiable {
 
     /// Connect to the hub (app in the foreground).
     func activate() {
-        guard hub == nil, !revoked else { return }
-        let hub = HubClient(server: paired.server, camera: paired.camera.hubID, credentials: .device(keys))
-        self.hub = hub
-        hubTask = Task { [weak self] in
-            for await e in hub.events {
-                self?.onHub(e)
+        guard !revoked else { return }
+        if hub == nil {
+            let hub = HubClient(server: paired.server, camera: paired.camera.hubID, credentials: .device(keys))
+            self.hub = hub
+            hubTask = Task { [weak self] in
+                for await e in hub.events {
+                    self?.onHub(e)
+                }
             }
+            Task { await hub.start() }
+            // Warm the TURN credentials so the first offer goes out at once.
+            Task { _ = try? await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys) }
+        } else if wantsStream, peer == nil {
+            startStreamIfPossible()
         }
-        Task { await hub.start() }
-        // Warm the TURN credentials so the first offer goes out at once.
-        Task { _ = try? await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys) }
+    }
+
+    /// Network interface changed (e.g. Wi-Fi ↔ Cellular): kick any wedged hub
+    /// socket and reconnect a stalled stream immediately instead of waiting for timeouts.
+    func networkChanged() {
+        guard !revoked else { return }
+        if let hub {
+            Task { await hub.reconnectNow() }
+        }
+        if wantsStream, status != .live, peer == nil {
+            startStreamIfPossible(force: true)
+        }
     }
 
     /// Drop everything (app in the background).
@@ -302,7 +323,7 @@ final class CameraSession: Identifiable {
         let session = "s-\(Data.random(6).base64URL)"
         self.session = session
         if status != .reconnecting { set(.connecting, "Connecting…") }
-        Task { [weak self] in
+        offerTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let ice = try await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys)
@@ -331,16 +352,32 @@ final class CameraSession: Identifiable {
     private func onPeer(_ e: PeerEvent, _ generation: Int) {
         guard generation == streamGeneration, let peer else { return }
         switch e {
-        case .candidate(let useful):
-            peer.noteCandidate(useful: useful)
+        case .candidate(let srflx, let relay):
+            peer.noteCandidate(srflx: srflx, relay: relay)
         case .gatheringComplete:
             peer.noteGatheringComplete()
         case .connection(let s):
             switch s {
             case .connected:
+                disconnectGraceTask?.cancel()
+                disconnectGraceTask = nil
                 set(.live, nil)
                 startStats()
-            case .failed, .disconnected:
+            case .disconnected:
+                // ICE disconnected is often transient (brief Wi-Fi hiccup or AP
+                // roam): allow 3 s to self-recover before tearing down DTLS/video.
+                guard disconnectGraceTask == nil else { break }
+                disconnectGraceTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(3))
+                    guard !Task.isCancelled, let self, generation == self.streamGeneration else { return }
+                    self.disconnectGraceTask = nil
+                    self.set(.reconnecting, "Connection lost. Reconnecting…")
+                    self.stopPeer()
+                    self.scheduleRetry(after: 1.0)
+                }
+            case .failed:
+                disconnectGraceTask?.cancel()
+                disconnectGraceTask = nil
                 set(.reconnecting, "Connection lost. Reconnecting…")
                 stopPeer()
                 scheduleRetry(after: 1.5)
@@ -376,12 +413,22 @@ final class CameraSession: Identifiable {
     }
 
     private func stopPeer() {
+        offerTask?.cancel()
+        offerTask = nil
+        disconnectGraceTask?.cancel()
+        disconnectGraceTask = nil
         statsTask?.cancel()
+        statsTask = nil
+        thumbFlush?.cancel()
+        thumbFlush = nil
+        thumbBumpTask?.cancel()
+        thumbBumpTask = nil
         if let s = session, let hub, peer != nil, let f = try? channel.seal(.hangup(session: s)) {
             Task { try? await hub.send(f) }
         }
         peer?.close()
         peer = nil
+        grabber.clear()
         session = nil
         controlReady = false
         thumbsOpen = false
@@ -417,12 +464,13 @@ final class CameraSession: Identifiable {
     // MARK: control channel
 
     private func onControl(_ data: Data) {
-        guard let f = try? JSONDecoder().decode(ControlFrame.self, from: data), f.v == Wire.version else { return }
-        if let id = f.id, let c = waiting.removeValue(forKey: id) {
+        guard let f = try? jsonDecoder.decode(ControlFrame.self, from: data), f.v == Wire.version else { return }
+        if let id = f.id, let entry = waiting.removeValue(forKey: id) {
+            entry.timeout.cancel()
             if case .ack(false, _, let message) = f.msg {
-                c.resume(throwing: CameraError.camera(message.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? "The camera refused."))
+                entry.continuation.resume(throwing: CameraError.camera(message.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? "The camera refused."))
             } else {
-                c.resume(returning: f.msg)
+                entry.continuation.resume(returning: f.msg)
             }
             return
         }
@@ -451,24 +499,30 @@ final class CameraSession: Identifiable {
     private func failWaiting() {
         let w = waiting
         waiting = [:]
-        for c in w.values { c.resume(throwing: CameraError.notConnected) }
+        for entry in w.values {
+            entry.timeout.cancel()
+            entry.continuation.resume(throwing: CameraError.notConnected)
+        }
     }
 
     func request(_ msg: ControlMsg, timeout: Double = 6) async throws -> ControlMsg {
         guard let peer, controlReady else { throw CameraError.notConnected }
         let id = nextID
         nextID &+= 1
-        let data = try JSONEncoder().encode(ControlFrame(msg, id: id))
+        let data = try jsonEncoder.encode(ControlFrame(msg, id: id))
         return try await withCheckedThrowingContinuation { c in
-            waiting[id] = c
-            guard peer.send(data) else {
-                waiting.removeValue(forKey: id)
-                c.resume(throwing: CameraError.notConnected)
-                return
-            }
-            Task {
+            let timer = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(timeout))
-                if let c = waiting.removeValue(forKey: id) { c.resume(throwing: CameraError.timeout("\(msg)".components(separatedBy: "(").first ?? "")) }
+                guard !Task.isCancelled, let entry = self?.waiting.removeValue(forKey: id) else { return }
+                entry.continuation.resume(throwing: CameraError.timeout("\(msg)".components(separatedBy: "(").first ?? ""))
+            }
+            waiting[id] = (c, timer)
+            guard peer.send(data) else {
+                if let entry = waiting.removeValue(forKey: id) {
+                    entry.timeout.cancel()
+                    entry.continuation.resume(throwing: CameraError.notConnected)
+                }
+                return
             }
         }
     }
@@ -526,16 +580,35 @@ final class CameraSession: Identifiable {
         thumbReq &+= 1
         let msg = ControlMsg.thumbs(req: thumbReq, timesMs: batch.map(\.t), toleranceMs: batch.map(\.tolerance).max() ?? 0)
         // No id: the camera's ack isn't waited for; the pictures are the answer.
-        if let data = try? JSONEncoder().encode(ControlFrame(msg)) { _ = peer.send(data) }
+        if let data = try? jsonEncoder.encode(ControlFrame(msg)) { _ = peer.send(data) }
     }
 
     private func onThumb(_ data: Data) {
         guard let r = ThumbReply(data) else { return }
         thumbWants.removeAll { $0.t == r.askedMs }
-        Task {
+        Task { [weak self] in
             let small = if let j = r.jpeg { await ThumbStore.decode(j) } else { UIImage?.none }
+            guard let self else { return }
             thumbs.add(r, small: small, nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
+            scheduleThumbsRedraw()
+        }
+    }
+
+    /// Coalesce thumbnail bursts (up to 64 arriving in ~1 s) so SwiftUI redraws
+    /// at most every 50 ms (immediately while actively scrubbing).
+    private func scheduleThumbsRedraw() {
+        if scrub != nil {
+            thumbBumpTask?.cancel()
+            thumbBumpTask = nil
             thumbsVersion &+= 1
+            return
+        }
+        guard thumbBumpTask == nil else { return }
+        thumbBumpTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard let self, !Task.isCancelled else { return }
+            self.thumbBumpTask = nil
+            self.thumbsVersion &+= 1
         }
     }
 
@@ -661,9 +734,11 @@ final class CameraSession: Identifiable {
         }
     }
 
-    /// A still from the shown stream, decoded on this phone.
-    func snapshot() -> UIImage? {
-        grabber.snapshot()
+    /// A still from the shown stream, rendered off the main thread so taking a
+    /// photo never stutters the live video UI.
+    func snapshotAsync() async -> UIImage? {
+        let g = grabber
+        return await Task.detached(priority: .userInitiated) { g.snapshot() }.value
     }
 
     // MARK: devices
@@ -699,15 +774,21 @@ final class CameraSession: Identifiable {
     }
 }
 
-/// TURN credentials last 24 h; reuse them for 12.
+/// TURN credentials last 24 h; reuse them for 12 and coalesce concurrent
+/// fetches (e.g. launch pre-warm + immediate stream offer).
 actor ICECache {
     static let shared = ICECache()
     private var cache: [String: (servers: [ICE.Server], until: Date)] = [:]
+    private var inflight: [String: Task<[ICE.Server], Error>] = [:]
 
     func servers(server: URL, camera: String, keys: any DeviceKeys) async throws -> [ICE.Server] {
         let key = "\(server.absoluteString)|\(camera)"
         if let c = cache[key], c.until > Date() { return c.servers }
-        let s = try await ICE.servers(server: server, camera: camera, keys: keys)
+        if let existing = inflight[key] { return try await existing.value }
+        let task = Task { try await ICE.servers(server: server, camera: camera, keys: keys) }
+        inflight[key] = task
+        defer { inflight.removeValue(forKey: key) }
+        let s = try await task.value
         cache[key] = (s, Date().addingTimeInterval(12 * 3600))
         return s
     }

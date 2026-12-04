@@ -44,6 +44,10 @@ path = "src/bin/thumbtest.rs"
 name = "bootseq"
 path = "src/bin/bootseq.rs"
 
+[[bin]]
+name = "perfbench"
+path = "src/bin/perfbench.rs"
+
 [dependencies]
 wb-core = { path = "../wb-core" }
 wb-device-t31 = { path = "../wb-device-t31" }
@@ -51,6 +55,8 @@ t31-hal = { path = "../t31-hal" }
 opus = { path = "../opus" }
 wb-media = { path = "../wb-media" }
 wb-os = { path = "../wb-os" }
+str0m = { version = "0.25", default-features = false, features = ["rust-crypto"] }
+ring = "0.17"
 libc.workspace = true
 log.workspace = true
 

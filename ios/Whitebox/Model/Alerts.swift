@@ -300,8 +300,25 @@ final class Alerts: NSObject {
         let targets = targets.filter { camera == nil || $0.cameraID == camera }
         guard !targets.isEmpty else { return }
         let app = UIApplication.shared
-        var task = UIBackgroundTaskIdentifier.invalid
-        task = app.beginBackgroundTask(withName: "presence") { app.endBackgroundTask(task) }
+        final class BgTask: @unchecked Sendable {
+            private let lock = NSLock()
+            var id: UIBackgroundTaskIdentifier = .invalid
+            func end() {
+                let current = lock.withLock {
+                    let prev = id
+                    id = .invalid
+                    return prev
+                }
+                if current != .invalid {
+                    Task { @MainActor in UIApplication.shared.endBackgroundTask(current) }
+                }
+            }
+            func set(_ newID: UIBackgroundTaskIdentifier) {
+                lock.withLock { id = newID }
+            }
+        }
+        let bg = BgTask()
+        bg.set(app.beginBackgroundTask(withName: "presence") { bg.end() })
         Task {
             var allSent = true
             for t in targets {
@@ -314,7 +331,7 @@ final class Alerts: NSObject {
                 }
             }
             if allSent, camera == nil { defaults.set(Date().timeIntervalSince1970, forKey: Key.presenceSent) }
-            app.endBackgroundTask(task)
+            bg.end()
         }
     }
 

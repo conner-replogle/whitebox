@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 import UIKit
 import WhiteboxKit
@@ -15,6 +16,9 @@ final class AppModel {
     /// The camera whose screen is showing (navigation).
     var path: [String] = []
     var removedNotice: String?
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private var lastInterfaces: Set<NWInterface.InterfaceType>?
+    @ObservationIgnored private var isForeground = false
 
     var deviceName: String {
         didSet { UserDefaults.standard.set(deviceName, forKey: "deviceName") }
@@ -41,6 +45,24 @@ final class AppModel {
         }
         // One camera: open straight into its live view.
         if cameras.count == 1 { path = [cameras[0].id] }
+        startNetworkMonitor()
+    }
+
+    /// Detect Wi-Fi ↔ Cellular interface transitions so wedged hub sockets
+    /// reconnect immediately instead of waiting for a 45 s keepalive timeout.
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            let types = Set(path.availableInterfaces.map(\.type))
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let prev = self.lastInterfaces
+                self.lastInterfaces = types
+                guard self.isForeground, let prev, prev != types else { return }
+                for s in self.sessions.values { s.networkChanged() }
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "sh.whitebox.netmon", qos: .utility))
     }
 
     var hardwareBacked: Bool { IdentityStore.isHardwareBacked }
@@ -104,6 +126,7 @@ final class AppModel {
 
     // App in the foreground: keep hubs connected for presence and requests.
     func setActive(_ active: Bool) {
+        isForeground = active
         for s in sessions.values {
             if active { s.activate() } else { s.deactivate() }
         }

@@ -242,12 +242,14 @@ struct QRCode: View {
         }
     }
 
+    private static let ciContext = CIContext(options: [.cacheIntermediates: false])
+
     static func render(_ text: String, correction: String = "M") -> UIImage? {
         let f = CIFilter.qrCodeGenerator()
         f.message = Data(text.utf8)
         f.correctionLevel = correction
         guard let out = f.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
-              let cg = CIContext().createCGImage(out, from: out.extent) else { return nil }
+              let cg = Self.ciContext.createCGImage(out, from: out.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
 }

@@ -1986,6 +1986,8 @@ dependencies = [
  "libc",
  "log",
  "opus",
+ "ring",
+ "str0m",
  "t31-hal",
  "wb-core",
  "wb-device-t31",

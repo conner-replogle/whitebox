@@ -57,13 +57,16 @@ struct PhotoDetail: View {
     @Environment(PhotoStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
+    @State private var image: UIImage?
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let image = UIImage(contentsOfFile: photo.url.path) {
+                if let image {
                     Image(uiImage: image).resizable().scaledToFit()
+                } else {
+                    ProgressView().tint(.white)
                 }
             }
             .navigationTitle(photo.date.formatted(date: .abbreviated, time: .shortened))
@@ -71,13 +74,19 @@ struct PhotoDetail: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
                 ToolbarItemGroup(placement: .bottomBar) {
-                    if let image = UIImage(contentsOfFile: photo.url.path) {
+                    if let image {
                         ShareLink(item: Image(uiImage: image), preview: SharePreview(photo.camera, image: Image(uiImage: image)))
                     }
                     Spacer()
                     Button(role: .destructive) { confirmDelete = true } label: { Image(systemName: "trash") }
                         .accessibilityLabel("Delete")
                 }
+            }
+            .task(id: photo.url) {
+                let path = photo.url.path
+                image = await Task.detached(priority: .userInitiated) {
+                    UIImage(contentsOfFile: path)?.preparingForDisplay()
+                }.value
             }
             .confirmationDialog("Delete this photo?", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("Delete Photo", role: .destructive) {

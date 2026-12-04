@@ -5,7 +5,7 @@
 //! recorded video+audio pair. The first m-line of each kind is live, the
 //! second carries playback. The live audio m-line is sendrecv so the browser
 //! can talk back through the camera speaker.
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::Instant;
 
 use str0m::change::SdpOffer;
@@ -38,7 +38,6 @@ pub struct Peer {
 
 /// Things the media loop must act on.
 pub enum PeerEvent {
-    Transmit { dest: SocketAddr, data: Vec<u8> },
     KeyframeRequest,
     Control(Vec<u8>),
     /// An Opus packet the viewer sent on the live audio m-line (talk-back).
@@ -52,7 +51,17 @@ impl Peer {
     /// pool built ahead of time on a background thread (see media.rs).
     /// `cert` is shared by every viewer of the process.
     pub fn new_rtc(cert: &DtlsCert) -> Rtc {
-        Rtc::builder().set_rtp_mode(false).set_dtls_cert(cert.clone()).build(Instant::now())
+        Rtc::builder()
+            .set_rtp_mode(false)
+            .set_dtls_cert(cert.clone())
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            // Camera never receives video; trim unused RX reorder buffer and
+            // cap NACK history to ~1 s of 1080p (~256 packets) to save RAM.
+            .set_reordering_size_video(0)
+            .set_send_buffer_video(256)
+            .build(Instant::now())
     }
 
     pub fn answer(device: String, session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>, mut rtc: Rtc) -> Result<(Peer, String), String> {
@@ -88,17 +97,36 @@ impl Peer {
         Ok((peer, answer_sdp))
     }
 
-    /// Drain str0m: collect transmits and events. Returns the next wakeup.
-    pub fn poll(&mut self, out: &mut Vec<PeerEvent>) -> Option<Instant> {
+    /// Maximum UDP datagrams transmitted per viewer per loop pass.
+    /// Normal P-frames (6–10 pkts) finish in one pass; huge 200+ pkt keyframes
+    /// yield every ~8 ms so control pings, NACKs, talkback, and Wi-Fi TX queues
+    /// aren't stalled for 55–115 ms in a single burst.
+    const MAX_TX_PER_PASS: usize = 32;
+
+    /// Drain str0m: send up to `MAX_TX_PER_PASS` UDP transmits directly (zero
+    /// intermediate copies) and collect non-transmit events. Returns
+    /// `(next_wake, more_tx)` where `more_tx` means more packets remain queued.
+    pub fn poll(&mut self, udp: &UdpSocket, tx_bytes: &mut u64, tx_errors: &mut u64, out: &mut Vec<PeerEvent>) -> (Option<Instant>, bool) {
+        let mut sent = 0usize;
         loop {
+            if sent >= Self::MAX_TX_PER_PASS {
+                return (None, true);
+            }
             match self.rtc.poll_output() {
-                Ok(Output::Timeout(t)) => return Some(t),
-                Ok(Output::Transmit(t)) => out.push(PeerEvent::Transmit { dest: t.destination, data: t.contents.into() }),
+                Ok(Output::Timeout(t)) => return (Some(t), false),
+                Ok(Output::Transmit(t)) => {
+                    *tx_bytes += t.contents.len() as u64;
+                    if udp.send_to(&t.contents, t.destination).is_err() {
+                        // Full send buffer (EAGAIN/ENOBUFS): the packet is lost. Counted, never silent.
+                        *tx_errors += 1;
+                    }
+                    sent += 1;
+                }
                 Ok(Output::Event(e)) => self.on_event(e, out),
                 Err(e) => {
                     log::warn!("peer {}: rtc error: {e}", self.session);
                     out.push(PeerEvent::Gone);
-                    return None;
+                    return (None, false);
                 }
             }
         }

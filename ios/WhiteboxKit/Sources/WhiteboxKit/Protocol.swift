@@ -674,14 +674,26 @@ public struct ThumbReply: Sendable, Equatable {
     public var jpeg: Data?
 
     public init?(_ data: Data) {
-        let b = [UInt8](data)
-        guard b.count >= 24, b[0] == 1, b[1] <= 1 else { return nil }
-        func le(_ at: Int, _ n: Int) -> UInt64 { (0..<n).reduce(0) { $0 | UInt64(b[at + $1]) << (8 * $1) } }
-        req = UInt32(le(4, 4))
-        askedMs = le(8, 8)
-        wallMs = le(16, 8)
-        motion = b[2] & 1 != 0
-        jpeg = b[1] == 0 ? Data(b[24...]) : nil
+        guard data.count >= 24 else { return nil }
+        let header: (ver: UInt8, status: UInt8, flags: UInt8, req: UInt32, askedMs: UInt64, wallMs: UInt64) = data.withUnsafeBytes { raw in
+            func le64(_ off: Int) -> UInt64 {
+                var v: UInt64 = 0
+                for i in 0..<8 { v |= UInt64(raw[off + i]) << (8 * i) }
+                return v
+            }
+            func le32(_ off: Int) -> UInt32 {
+                var v: UInt32 = 0
+                for i in 0..<4 { v |= UInt32(raw[off + i]) << (8 * i) }
+                return v
+            }
+            return (raw[0], raw[1], raw[2], le32(4), le64(8), le64(16))
+        }
+        guard header.ver == 1, header.status <= 1 else { return nil }
+        req = header.req
+        askedMs = header.askedMs
+        wallMs = header.wallMs
+        motion = header.flags & 1 != 0
+        jpeg = header.status == 0 ? data.subdata(in: (data.startIndex + 24)..<data.endIndex) : nil
     }
 }
 

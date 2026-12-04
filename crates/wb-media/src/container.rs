@@ -120,7 +120,7 @@ impl<W: Write> Writer<W> {
 
     /// A segment sealed with `key` (if given).
     pub fn new_sealed(inner: W, h: &Header, key: Option<&RecordingKey>) -> io::Result<Self> {
-        let mut out = BufWriter::with_capacity(64 * 1024, inner);
+        let mut out = BufWriter::with_capacity(128 * 1024, inner);
         let mut hdr = [0u8; HEADER_LEN as usize];
         hdr[0..4].copy_from_slice(MAGIC);
         hdr[4] = 1;
@@ -162,6 +162,32 @@ impl<W: Write> Writer<W> {
         }
         self.bytes += REC_HEADER_LEN + len as u64;
         Ok(())
+    }
+
+    /// Write an owned frame, sealing `f.data` in place with zero extra copy or
+    /// scratch buffer allocation. Returns the backing buffer so callers can recycle it.
+    pub fn write_owned(&mut self, mut f: MediaFrame) -> io::Result<Vec<u8>> {
+        if f.kind == FrameKind::Video && f.keyframe {
+            self.keyframes.push((f.pts_us, self.bytes));
+        }
+        let len = f.data.len() + if self.seal.is_some() { TAG_LEN } else { 0 };
+        self.rec[0] = (f.kind == FrameKind::Audio) as u8;
+        self.rec[1] = f.keyframe as u8;
+        self.rec[2..10].copy_from_slice(&f.pts_us.to_le_bytes());
+        self.rec[10..14].copy_from_slice(&(len as u32).to_le_bytes());
+        self.out.write_all(&self.rec)?;
+        match &mut self.seal {
+            Some((cipher, _)) => {
+                let tag = cipher
+                    .encrypt_inout_detached(&nonce(self.bytes), &self.rec, f.data.as_mut_slice().into())
+                    .map_err(|_| io::Error::other("sealing a record"))?;
+                self.out.write_all(&f.data)?;
+                self.out.write_all(&tag)?;
+            }
+            None => self.out.write_all(&f.data)?,
+        }
+        self.bytes += REC_HEADER_LEN + len as u64;
+        Ok(f.data)
     }
 
     /// Keyframes written so far: (pts_us, file offset).

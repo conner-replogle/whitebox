@@ -50,7 +50,10 @@ impl Feed {
     pub fn start(dir: PathBuf, key: Option<RecordingKey>, start_ms: u64, speed: f32, ack: Option<u32>) -> std::io::Result<Feed> {
         let (cmd, cmd_rx) = mpsc::channel();
         let (out, rx) = mpsc::sync_channel(QUEUE);
-        thread::Builder::new().name("playback".into()).spawn(move || run(dir, key, start_ms, speed, cmd_rx, out))?;
+        thread::Builder::new().name("playback".into()).spawn(move || {
+            wb_os::set_thread_nice(5);
+            run(dir, key, start_ms, speed, cmd_rx, out)
+        })?;
         Ok(Feed { cmd, rx, pending_ack: Some(ack), opened: false })
     }
 

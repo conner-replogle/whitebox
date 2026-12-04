@@ -58,90 +58,142 @@ impl Default for HighlightConfig {
     }
 }
 
-/// Block maps in, boxes out.
+/// Block maps in, boxes out. Reuses scratch buffers across updates to avoid
+/// per-frame heap allocations on the media loop.
 #[derive(Debug, Clone)]
 pub struct Highlighter {
     cfg: HighlightConfig,
-    recent: Vec<Vec<bool>>,
+    /// Fixed-window ring of recent masks (flat: `window * cols * rows`), plus
+    /// how many valid slots are filled and the next slot index to overwrite.
+    recent: Vec<u8>,
+    filled: usize,
+    cursor: usize,
     cols: usize,
     rows: usize,
+    // Reusable flood-fill scratch buffers.
+    any: Vec<u8>,
+    label: Vec<u16>,
+    groups: Vec<(u16, u16, u16, u16, u32)>,
+    stack: Vec<usize>,
 }
 
 impl Highlighter {
     pub fn new(cfg: HighlightConfig) -> Self {
-        Self { cfg, recent: Vec::new(), cols: 0, rows: 0 }
+        Self {
+            cfg,
+            recent: Vec::new(),
+            filled: 0,
+            cursor: 0,
+            cols: 0,
+            rows: 0,
+            any: Vec::new(),
+            label: Vec::new(),
+            groups: Vec::new(),
+            stack: Vec::new(),
+        }
     }
 
     /// Forget earlier maps (after the camera moved, they describe another view).
     pub fn reset(&mut self) {
-        self.recent.clear();
+        self.filled = 0;
+        self.cursor = 0;
     }
 
     /// Add one analysed map; returns the boxes around what moved recently,
     /// largest first.
     pub fn update(&mut self, map: &MotionMap) -> Vec<Rect> {
         let (cols, rows) = (map.cols as usize, map.rows as usize);
-        if cols == 0 || rows == 0 || map.cells.len() < cols * rows {
+        let n = cols * rows;
+        if cols == 0 || rows == 0 || map.cells.len() < n {
             return Vec::new();
         }
+        let win = self.cfg.window.max(1);
         if (cols, rows) != (self.cols, self.rows) {
-            self.recent.clear();
+            self.filled = 0;
+            self.cursor = 0;
             (self.cols, self.rows) = (cols, rows);
+            self.recent.resize(win * n, 0);
+            self.any.resize(n, 0);
+            self.label.resize(n, u16::MAX);
         }
-        let mask: Vec<bool> = map.cells[..cols * rows].iter().map(|&v| v >= self.cfg.min_value).collect();
-        let moved = mask.iter().filter(|&&m| m).count();
-        if moved as f32 > self.cfg.max_coverage * (cols * rows) as f32 {
+        let slot_off = self.cursor * n;
+        let slot = &mut self.recent[slot_off..slot_off + n];
+        let min_v = self.cfg.min_value;
+        let mut moved = 0usize;
+        for (dst, &v) in slot.iter_mut().zip(&map.cells[..n]) {
+            let m = u8::from(v >= min_v);
+            *dst = m;
+            moved += m as usize;
+        }
+        if moved as f32 > self.cfg.max_coverage * n as f32 {
             // The whole picture changed: what came before is no reference either.
-            self.recent.clear();
+            self.filled = 0;
+            self.cursor = 0;
             return Vec::new();
         }
-        self.recent.push(mask);
-        if self.recent.len() > self.cfg.window.max(1) {
-            self.recent.remove(0);
+        self.cursor = (self.cursor + 1) % win;
+        if self.filled < win {
+            self.filled += 1;
         }
-        let mut any = vec![false; cols * rows];
-        for m in &self.recent {
-            for (a, &b) in any.iter_mut().zip(m) {
+        // OR all filled slots into `self.any`.
+        let first = &self.recent[..n];
+        self.any.copy_from_slice(first);
+        for s in 1..self.filled {
+            let src = &self.recent[s * n..(s + 1) * n];
+            for (a, &b) in self.any.iter_mut().zip(src) {
                 *a |= b;
             }
         }
-        boxes(&any, cols, rows, &self.cfg)
+        boxes_into(&self.any, cols, rows, &self.cfg, &mut self.label, &mut self.groups, &mut self.stack)
     }
 }
 
 /// Group moved cells that lie within `join` cells of each other; one box per
 /// group of at least `min_cells`.
-fn boxes(mask: &[bool], cols: usize, rows: usize, cfg: &HighlightConfig) -> Vec<Rect> {
-    let mut label = vec![usize::MAX; cols * rows];
-    let mut groups: Vec<(usize, usize, usize, usize, usize)> = Vec::new(); // x0, y0, x1, y1, cells
-    let mut stack = Vec::new();
+fn boxes_into(
+    mask: &[u8],
+    cols: usize,
+    rows: usize,
+    cfg: &HighlightConfig,
+    label: &mut [u16],
+    groups: &mut Vec<(u16, u16, u16, u16, u32)>,
+    stack: &mut Vec<usize>,
+) -> Vec<Rect> {
+    label.fill(u16::MAX);
+    groups.clear();
+    stack.clear();
     let j = cfg.join as isize;
     for start in 0..cols * rows {
-        if !mask[start] || label[start] != usize::MAX {
+        if mask[start] == 0 || label[start] != u16::MAX {
             continue;
         }
         let g = groups.len();
-        let (sx, sy) = (start % cols, start / cols);
+        if g >= u16::MAX as usize {
+            break;
+        }
+        let g_id = g as u16;
+        let (sx, sy) = ((start % cols) as u16, (start / cols) as u16);
         groups.push((sx, sy, sx, sy, 0));
-        label[start] = g;
+        label[start] = g_id;
         stack.push(start);
         while let Some(i) = stack.pop() {
             let (x, y) = (i % cols, i / cols);
             let b = &mut groups[g];
-            b.0 = b.0.min(x);
-            b.1 = b.1.min(y);
-            b.2 = b.2.max(x);
-            b.3 = b.3.max(y);
+            b.0 = b.0.min(x as u16);
+            b.1 = b.1.min(y as u16);
+            b.2 = b.2.max(x as u16);
+            b.3 = b.3.max(y as u16);
             b.4 += 1;
-            for dy in -j..=j {
-                for dx in -j..=j {
-                    let (nx, ny) = (x as isize + dx, y as isize + dy);
-                    if nx < 0 || ny < 0 || nx >= cols as isize || ny >= rows as isize {
-                        continue;
-                    }
-                    let n = ny as usize * cols + nx as usize;
-                    if mask[n] && label[n] == usize::MAX {
-                        label[n] = g;
+            let y_lo = (y as isize - j).max(0) as usize;
+            let y_hi = (y as isize + j).min(rows as isize - 1) as usize;
+            let x_lo = (x as isize - j).max(0) as usize;
+            let x_hi = (x as isize + j).min(cols as isize - 1) as usize;
+            for ny in y_lo..=y_hi {
+                let row_off = ny * cols;
+                for nx in x_lo..=x_hi {
+                    let n = row_off + nx;
+                    if mask[n] != 0 && label[n] == u16::MAX {
+                        label[n] = g_id;
                         stack.push(n);
                     }
                 }
@@ -150,9 +202,9 @@ fn boxes(mask: &[bool], cols: usize, rows: usize, cfg: &HighlightConfig) -> Vec<
     }
     let (fc, fr) = (cols as f32, rows as f32);
     let mut out: Vec<Rect> = groups
-        .into_iter()
-        .filter(|g| g.4 >= cfg.min_cells)
-        .map(|(x0, y0, x1, y1, _)| Rect {
+        .iter()
+        .filter(|g| g.4 as usize >= cfg.min_cells)
+        .map(|&(x0, y0, x1, y1, _)| Rect {
             x: x0 as f32 / fc,
             y: y0 as f32 / fr,
             w: (x1 - x0 + 1) as f32 / fc,

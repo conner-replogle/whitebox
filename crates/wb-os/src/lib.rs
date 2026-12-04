@@ -33,15 +33,24 @@ impl PollFd {
 
 /// Wait until any fd is readable or `timeout_ms` passes. EINTR → Ok(0).
 pub fn poll_readable(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
-    let mut raw: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|f| libc::pollfd {
+    let mut stack = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 8];
+    let mut heap = Vec::new();
+    let raw: &mut [libc::pollfd] = if fds.len() <= stack.len() {
+        for (dst, src) in stack.iter_mut().zip(fds.iter()) {
+            dst.fd = src.fd;
+            dst.events = libc::POLLIN;
+            dst.revents = 0;
+        }
+        &mut stack[..fds.len()]
+    } else {
+        heap.extend(fds.iter().map(|f| libc::pollfd {
             fd: f.fd,
             events: libc::POLLIN,
             revents: 0,
-        })
-        .collect();
-    // SAFETY: `raw` is a valid array of `raw.len()` pollfds for the call.
+        }));
+        &mut heap
+    };
+    // SAFETY: `raw` is a valid slice of `raw.len()` pollfds for the call.
     let n = unsafe { libc::poll(raw.as_mut_ptr(), raw.len() as libc::nfds_t, timeout_ms) };
     if n < 0 {
         let e = io::Error::last_os_error();
@@ -51,7 +60,7 @@ pub fn poll_readable(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
             Err(e)
         };
     }
-    for (f, r) in fds.iter_mut().zip(&raw) {
+    for (f, r) in fds.iter_mut().zip(raw.iter()) {
         f.readable = r.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
     }
     Ok(n as usize)
@@ -103,10 +112,19 @@ pub fn process_cpu_time() -> Duration {
 /// The 160 KB default overflowed on 1080p keyframe bursts to several viewers:
 /// the kernel counted tens of thousands of SndbufErrors (silently lost packets).
 pub fn set_send_buffer(fd: RawFd, bytes: usize) -> io::Result<usize> {
+    set_sock_buffer(fd, libc::SO_SNDBUF, bytes)
+}
+
+/// Ask for a `SO_RCVBUF` of `bytes`; returns what the socket actually got.
+pub fn set_recv_buffer(fd: RawFd, bytes: usize) -> io::Result<usize> {
+    set_sock_buffer(fd, libc::SO_RCVBUF, bytes)
+}
+
+fn set_sock_buffer(fd: RawFd, opt: libc::c_int, bytes: usize) -> io::Result<usize> {
     let want: libc::c_int = bytes.min(libc::c_int::MAX as usize) as libc::c_int;
     // SAFETY: `fd` is a socket the caller owns; we pass a valid c_int and its size.
     let r = unsafe {
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &want as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t)
+        libc::setsockopt(fd, libc::SOL_SOCKET, opt, &want as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t)
     };
     if r != 0 {
         return Err(io::Error::last_os_error());
@@ -114,7 +132,7 @@ pub fn set_send_buffer(fd: RawFd, bytes: usize) -> io::Result<usize> {
     let mut got: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: valid out-pointers for a c_int and its length.
-    let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &mut got as *mut libc::c_int as *mut libc::c_void, &mut len) };
+    let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, opt, &mut got as *mut libc::c_int as *mut libc::c_void, &mut len) };
     if r != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -123,14 +141,25 @@ pub fn set_send_buffer(fd: RawFd, bytes: usize) -> io::Result<usize> {
 
 // ──────────────────────────── threads ───────────────────────────
 
-/// Lower the calling thread's CPU priority (Linux per-thread nice, +10), for
-/// background work that must not compete with the media loop on a single core.
-pub fn lower_thread_priority() {
+/// Set the calling thread's Linux per-thread nice value (-20..=19).
+pub fn set_thread_nice(nice: i32) {
     // SAFETY: plain syscalls on the calling thread's own id; no pointers.
     unsafe {
         let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+        libc::setpriority(libc::PRIO_PROCESS, tid, nice.clamp(-20, 19));
     }
+}
+
+/// Raise the calling thread's CPU priority (nice -5) so the real-time media
+/// loop wins the single core over recording, signaling, IVS and background jobs.
+pub fn raise_thread_priority() {
+    set_thread_nice(-5);
+}
+
+/// Lower the calling thread's CPU priority (Linux per-thread nice, +10), for
+/// background work that must not compete with the media loop on a single core.
+pub fn lower_thread_priority() {
+    set_thread_nice(10);
 }
 
 // ──────────────────────────── filesystems ───────────────────────

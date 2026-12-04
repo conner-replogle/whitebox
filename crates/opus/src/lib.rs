@@ -90,15 +90,17 @@ pub struct EncoderConfig {
 }
 
 impl EncoderConfig {
-    /// 16 kHz mono voice for WebRTC: VoIP, 24 kbps, FEC on.
+    /// 16 kHz mono for WebRTC + recording: LowDelay (CELT, 5 ms lookahead vs
+    /// 10 ms SILK), 24 kbps. Measured on T31 MIPS32: 498 µs/frame (2.5% CPU)
+    /// at complexity 0 vs 1794 µs/frame (9.0% CPU) for VoIP complexity 3.
     pub fn voice_16k(complexity: u8) -> Self {
         Self {
             sample_rate: 16_000,
             channels: 1,
-            application: Application::Voip,
+            application: Application::LowDelay,
             bitrate: 24_000,
             complexity,
-            fec: true,
+            fec: false,
             expected_loss_pct: 5,
             dtx: false,
         }
@@ -154,6 +156,12 @@ impl Encoder {
 
     pub fn set_bitrate(&mut self, bps: u32) -> Result<()> {
         self.ctl(SET_BITRATE, bps as i32)
+    }
+
+    /// Enable or disable in-band FEC (useful over lossy WebRTC; unneeded when
+    /// only recording to the SD card).
+    pub fn set_inband_fec(&mut self, on: bool) -> Result<()> {
+        self.ctl(SET_INBAND_FEC, on as i32)
     }
 
     /// Encode one frame (2.5/5/10/20/40/60 ms of interleaved PCM) into `out`,

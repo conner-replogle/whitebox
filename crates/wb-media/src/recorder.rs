@@ -3,18 +3,19 @@
 //! keyframe, enforces the byte budget, and appends motion bookmarks and
 //! thumbnails (each segment's in its own `.wbthm`, see thumbs.rs).
 //! Dropping the [`Recorder`] closes the current segment cleanly and joins.
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 // MIPS32 has no 64-bit atomics: counters are u32 (bytes in KiB).
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::container::{Header, RecordingKey, Writer};
-use crate::store::{self, MotionBookmark};
+use crate::store::{self, MotionBookmark, Segment};
 use crate::thumbs::{thumbs_path, ThumbWriter};
 use crate::{now_ms, FrameKind, MediaFrame};
 
@@ -40,12 +41,15 @@ pub struct RecorderConfig {
     /// Seal segments with this key (kept off the card), so a card taken
     /// from the camera can't be watched. `None`: plain segments.
     pub key: Option<RecordingKey>,
+    /// Optional hook invoked once at the start of the recorder thread (e.g. to
+    /// lower thread priority on a single-core camera).
+    pub on_thread_start: Option<fn()>,
 }
 
 impl RecorderConfig {
     /// Defaults for a store directory: no free-space floor, no device guard.
     pub fn new(dir: PathBuf, segment: Duration, max_bytes: u64) -> Self {
-        Self { dir, segment, max_bytes, min_free_bytes: 0, free_bytes: None, guard_dev: None, h265: false, width: 1920, height: 1080, key: None }
+        Self { dir, segment, max_bytes, min_free_bytes: 0, free_bytes: None, guard_dev: None, h265: false, width: 1920, height: 1080, key: None, on_thread_start: None }
     }
 
     /// Make sure the store directory exists on an allowed device.
@@ -84,9 +88,19 @@ enum Msg {
     Thumb { wall_ms: u64, flags: u8, jpeg: Vec<u8> },
 }
 
+/// Maximum capacity of a recycled frame buffer (prevents an outlier IDR from
+/// permanently pinning a huge allocation in the pool).
+const MAX_RECYCLE_CAP: usize = 256 * 1024;
+
 pub struct Recorder {
     tx: Option<SyncSender<Msg>>,
+    /// Recycled `Vec<u8>` buffers returned by the recorder thread after writing,
+    /// eliminating ~80 heap malloc/free cycles per second on the media loop.
+    pool: Receiver<Vec<u8>>,
     stats: Arc<RecorderStats>,
+    /// Completed segments cached in memory (oldest first), updated on rotation
+    /// and retention so neither rotation nor `ListRecordings` rescans the card.
+    segments: Arc<Mutex<Option<Vec<Segment>>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -99,12 +113,34 @@ impl Recorder {
             Err(e) if cfg.guard_dev.is_some() => log::warn!("recorder: {}: {e}; waiting for it", cfg.dir.display()),
             Err(e) => return Err(e),
         }
-        // ~4 s of 30 fps video + 50 fps audio before frames are dropped.
-        let (tx, rx) = sync_channel(320);
+        // ~6.4 s of 30 fps video + 50 fps audio headroom for SD card flash GC pauses.
+        let (tx, rx) = sync_channel(512);
+        let (pool_tx, pool) = sync_channel(8);
         let stats = Arc::new(RecorderStats::default());
+        let segments = Arc::new(Mutex::new(None));
         let s = stats.clone();
-        let thread = std::thread::Builder::new().name("recorder".into()).spawn(move || run(rx, cfg, s))?;
-        Ok(Recorder { tx: Some(tx), stats, thread: Some(thread) })
+        let segs_shared = segments.clone();
+        let thread = std::thread::Builder::new().name("recorder".into()).spawn(move || {
+            if let Some(hook) = cfg.on_thread_start {
+                hook();
+            }
+            run(rx, pool_tx, cfg, s, segs_shared)
+        })?;
+        Ok(Recorder { tx: Some(tx), pool, stats, segments, thread: Some(thread) })
+    }
+
+    /// Borrow a recycled buffer from the pool (or allocate one) filled with `data`.
+    pub fn buf_from_slice(&self, data: &[u8]) -> Vec<u8> {
+        let mut v = self.pool.try_recv().unwrap_or_else(|_| Vec::with_capacity(data.len()));
+        v.clear();
+        v.extend_from_slice(data);
+        v
+    }
+
+    /// Snapshot of completed segments from the recorder's in-memory cache
+    /// (`None` if the store hasn't been scanned yet or is unmounted).
+    pub fn cached_segments(&self) -> Option<Vec<Segment>> {
+        self.segments.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Hand a frame to the recorder. Never blocks: if the recorder is behind,
@@ -155,7 +191,71 @@ struct Open {
     thumbs: Option<ThumbWriter>,
 }
 
-fn run(rx: Receiver<Msg>, cfg: RecorderConfig, stats: Arc<RecorderStats>) {
+/// Rewrite `events.jsonl` after at least this many retired segments instead of
+/// every single minute once the card is full.
+const PRUNE_EVERY_DELETIONS: usize = 15;
+
+struct SegCache {
+    segs: VecDeque<Segment>,
+    total_bytes: u64,
+    pending_prune_cutoff: Option<u64>,
+    deletions_since_prune: usize,
+}
+
+impl SegCache {
+    fn load(dir: &Path) -> Self {
+        let v = store::list_segments(dir);
+        let total_bytes = v.iter().map(|s| s.bytes).sum();
+        Self { segs: v.into(), total_bytes, pending_prune_cutoff: None, deletions_since_prune: 0 }
+    }
+
+    fn push(&mut self, s: Segment) {
+        self.total_bytes = self.total_bytes.saturating_add(s.bytes);
+        self.segs.push_back(s);
+    }
+
+    fn make_room(&mut self, dir: &Path, max_bytes: u64, min_free: u64, free_bytes: Option<fn(&Path) -> Option<u64>>) -> usize {
+        let mut deleted = 0;
+        let mut free = free_bytes.and_then(|f| f(dir));
+        while !self.segs.is_empty() {
+            if self.total_bytes <= max_bytes && free.is_none_or(|f| f >= min_free) {
+                break;
+            }
+            let s = self.segs.pop_front().expect("front");
+            self.total_bytes = self.total_bytes.saturating_sub(s.bytes);
+            if store::remove_segment(dir, &s) {
+                deleted += 1;
+                self.deletions_since_prune += 1;
+                self.pending_prune_cutoff = Some(s.end_ms);
+                free = free.map(|f| free_bytes.and_then(|g| g(dir)).unwrap_or(f + s.bytes));
+            }
+        }
+        if self.deletions_since_prune >= PRUNE_EVERY_DELETIONS {
+            self.flush_prune(dir);
+        }
+        deleted
+    }
+
+    fn flush_prune(&mut self, dir: &Path) {
+        if let Some(cutoff) = self.pending_prune_cutoff.take() {
+            store::prune_events(dir, cutoff);
+            self.deletions_since_prune = 0;
+        }
+    }
+
+    fn publish(&self, shared: &Arc<Mutex<Option<Vec<Segment>>>>) {
+        let snapshot: Vec<Segment> = self.segs.iter().cloned().collect();
+        *shared.lock().unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
+    }
+}
+
+fn run(
+    rx: Receiver<Msg>,
+    pool_tx: SyncSender<Vec<u8>>,
+    cfg: RecorderConfig,
+    stats: Arc<RecorderStats>,
+    shared_segs: Arc<Mutex<Option<Vec<Segment>>>>,
+) {
     let budget = if cfg.max_bytes == u64::MAX { "whole filesystem".to_string() } else { format!("{} MB", cfg.max_bytes >> 20) };
     log::info!(
         "recorder: {}s segments in {} (budget {budget}, keep {} MB free)",
@@ -164,6 +264,12 @@ fn run(rx: Receiver<Msg>, cfg: RecorderConfig, stats: Arc<RecorderStats>) {
         cfg.min_free_bytes >> 20
     );
     let mut seg: Option<Open> = None;
+    let mut cache: Option<SegCache> = None;
+    if cfg.ensure_store().is_ok() {
+        let c = SegCache::load(&cfg.dir);
+        c.publish(&shared_segs);
+        cache = Some(c);
+    }
     let seg_us = cfg.segment.as_micros() as u64;
     let mut healthy = true;
     while let Ok(msg) = rx.recv() {
@@ -195,13 +301,17 @@ fn run(rx: Receiver<Msg>, cfg: RecorderConfig, stats: Arc<RecorderStats>) {
         let keyframe = f.kind == FrameKind::Video && f.keyframe;
         if keyframe && seg.as_ref().is_none_or(|s| f.pts_us.saturating_sub(s.first_pts) >= seg_us) {
             if let Some(s) = seg.take() {
-                close(s, &stats);
+                if let Some(done) = close(s, &stats) {
+                    if let Some(c) = cache.as_mut() {
+                        c.push(done);
+                    }
+                }
             }
             seg = match cfg.ensure_store().and_then(|()| {
-                let dir = cfg.dir.as_path();
-                let free = cfg.free_bytes.map(|f| move || f(dir));
-                let deleted = store::make_room(&cfg.dir, cfg.max_bytes, cfg.min_free_bytes, free);
+                let c = cache.get_or_insert_with(|| SegCache::load(&cfg.dir));
+                let deleted = c.make_room(&cfg.dir, cfg.max_bytes, cfg.min_free_bytes, cfg.free_bytes);
                 stats.deleted.fetch_add(deleted as u32, Relaxed);
+                c.publish(&shared_segs);
                 open(&cfg, f.pts_us)
             }) {
                 Ok(s) => {
@@ -214,6 +324,8 @@ fn run(rx: Receiver<Msg>, cfg: RecorderConfig, stats: Arc<RecorderStats>) {
                 }
                 Err(e) => {
                     healthy = false;
+                    cache = None;
+                    *shared_segs.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     warn_rate_limited(&stats, format_args!("open segment in {}: {e}", cfg.dir.display()));
                     stats.write_errors.fetch_add(1, Relaxed);
                     None
@@ -222,13 +334,20 @@ fn run(rx: Receiver<Msg>, cfg: RecorderConfig, stats: Arc<RecorderStats>) {
         }
         // Frames before the first keyframe are dropped: segments start decodable.
         if let Some(s) = seg.as_mut() {
-            match s.writer.write(&f) {
-                Ok(()) => {
+            let payload_len = f.data.len() as u32;
+            match s.writer.write_owned(f) {
+                Ok(mut buf) => {
                     stats.frames.fetch_add(1, Relaxed);
-                    stats.kib.fetch_add((f.data.len() as u32).div_ceil(1024), Relaxed);
+                    stats.kib.fetch_add(payload_len.div_ceil(1024), Relaxed);
+                    if buf.capacity() <= MAX_RECYCLE_CAP {
+                        buf.clear();
+                        let _ = pool_tx.try_send(buf);
+                    }
                 }
                 Err(e) => {
                     healthy = false;
+                    cache = None;
+                    *shared_segs.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     warn_rate_limited(&stats, format_args!("write: {e}"));
                     stats.write_errors.fetch_add(1, Relaxed);
                     // Abandon (keeping what reached the card); a fresh segment opens on the next keyframe.
@@ -240,7 +359,15 @@ fn run(rx: Receiver<Msg>, cfg: RecorderConfig, stats: Arc<RecorderStats>) {
         }
     }
     if let Some(s) = seg.take() {
-        close(s, &stats);
+        if let Some(done) = close(s, &stats) {
+            if let Some(c) = cache.as_mut() {
+                c.push(done);
+                c.publish(&shared_segs);
+            }
+        }
+    }
+    if let Some(c) = cache.as_mut() {
+        c.flush_prune(&cfg.dir);
     }
     log::info!("recorder: stopped");
 }
@@ -272,7 +399,8 @@ fn add_thumb(s: &mut Open, cfg: &RecorderConfig, wall_ms: u64, flags: u8, jpeg: 
     s.thumbs.as_mut().expect("just made").append(wall_ms, flags, jpeg)
 }
 
-fn close(s: Open, stats: &RecorderStats) {
+fn close(s: Open, stats: &RecorderStats) -> Option<Segment> {
+    let bytes = s.writer.bytes;
     // Index first: a crash before the rename leaves a .part, which recovery
     // salvages; an index without its segment is harmless (and retired with it).
     if let Some(dir) = s.part.parent() {
@@ -291,7 +419,11 @@ fn close(s: Open, stats: &RecorderStats) {
     }
     let end_ms = now_ms().max(s.start_ms + 1);
     let done = s.part.with_file_name(format!("{}-{end_ms}.wbrec", s.start_ms));
-    if let Err(e) = fs::rename(&s.part, &done) {
-        log::warn!("recorder: finalize {}: {e}", s.part.display());
+    match fs::rename(&s.part, &done) {
+        Ok(()) => Some(Segment { start_ms: s.start_ms, end_ms, bytes, path: done }),
+        Err(e) => {
+            log::warn!("recorder: finalize {}: {e}", s.part.display());
+            None
+        }
     }
 }
