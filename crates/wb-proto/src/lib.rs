@@ -538,6 +538,10 @@ pub enum ControlMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
     },
+    /// Owner only: the camera's name, as every device shows it (see
+    /// [`check_camera_name`]). Kept across restarts; every connected viewer
+    /// is told with [`ControlMsg::Name`].
+    SetName { name: String },
     /// Recording thumbnails near these wall times (ms; at most
     /// [`MAX_THUMBS`]). Acknowledged at once; one [`ThumbReply`] per time then
     /// follows on the `thumbs` data channel, in order. A newer request from
@@ -578,6 +582,8 @@ pub enum ControlMsg {
     Motion { active: bool },
     /// Privacy mode changed (pushed to every connected viewer).
     Privacy { on: bool },
+    /// The camera was renamed (pushed to every connected viewer).
+    Name { name: String },
     /// Where things are moving, for drawing boxes over the live picture.
     /// Pushed a few times a second while motion is active and something
     /// moved; an empty list clears the boxes. Largest first.
@@ -653,6 +659,9 @@ pub struct CameraState {
     /// `ssh root@<address>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_address: Option<String>,
+    /// The camera's name ([`ControlMsg::SetName`]); absent from older cameras.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,6 +759,25 @@ pub const MAX_THUMBS: usize = 64;
 /// Length limits for the developer-mode SSH password, in characters.
 pub const DEV_PASSWORD_MIN: usize = 12;
 pub const DEV_PASSWORD_MAX: usize = 128;
+
+/// Longest camera name, in characters ([`ControlMsg::SetName`]).
+pub const CAMERA_NAME_MAX: usize = 32;
+
+/// A camera name as it is kept: trimmed, 1 to [`CAMERA_NAME_MAX`]
+/// characters, no control characters.
+pub fn check_camera_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("the name can't be empty".into());
+    }
+    if name.chars().count() > CAMERA_NAME_MAX {
+        return Err(format!("the name can be at most {CAMERA_NAME_MAX} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name can't contain control characters".into());
+    }
+    Ok(name.to_string())
+}
 /// Largest `tolerance_ms` honoured (larger ones are clamped).
 pub const MAX_THUMB_TOLERANCE_MS: u64 = 10 * 60 * 1000;
 
@@ -844,6 +872,16 @@ mod tests {
         assert_eq!(ThumbReply::decode(&none.encode()), Some(none));
         assert_eq!(ThumbReply::decode(&[1, 0, 0]), None);
         assert_eq!(ThumbReply::decode(&[9; 24]), None);
+    }
+
+    #[test]
+    fn camera_names() {
+        assert_eq!(check_camera_name("  Front Door ").as_deref(), Ok("Front Door"));
+        assert!(check_camera_name("   ").is_err());
+        assert!(check_camera_name("a\nb").is_err());
+        assert!(check_camera_name(&"x".repeat(CAMERA_NAME_MAX)).is_ok());
+        assert!(check_camera_name(&"x".repeat(CAMERA_NAME_MAX + 1)).is_err());
+        assert!(check_camera_name(&"é".repeat(CAMERA_NAME_MAX)).is_ok());
     }
 
     /// Every golden fixture parses and re-serialises to the same JSON value.

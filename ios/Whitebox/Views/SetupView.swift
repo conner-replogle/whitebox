@@ -22,9 +22,10 @@ struct SetupView: View {
         NavigationStack {
             Group {
                 if let flow {
-                    SetupCodeView(flow: flow) { camera in
+                    SetupCodeView(flow: flow) { camera, name in
                         dismiss()
                         model.add(camera)
+                        if let name { model.session(camera.id)?.renameWhenConnected(name) }
                     }
                 } else {
                     form
@@ -114,8 +115,11 @@ struct SetupView: View {
 
 struct SetupCodeView: View {
     let flow: SetupFlow
-    let onPaired: (PairedCamera) -> Void
+    /// The camera, and a new name for it (nil: keep the camera's).
+    let onPaired: (PairedCamera, String?) -> Void
     @State private var savedBrightness: CGFloat?
+    @State private var name = ""
+    @FocusState private var naming: Bool
 
     var body: some View {
         VStack(spacing: 22) {
@@ -126,6 +130,9 @@ struct SetupCodeView: View {
                     .background(.white, in: .rect(cornerRadius: 24))
                     .frame(maxWidth: 330)
                     .accessibilityLabel("Setup code for the camera")
+                Label(wifiNote, systemImage: flow.code.wifi == nil ? "wifi.slash" : "wifi")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 12) {
                     step(1, "Hold the camera's button for 5 seconds until it beeps. A new camera is already listening.")
                     step(2, "Hold this screen steady, facing the lens, about 30 cm (1 ft) away.")
@@ -143,8 +150,22 @@ struct SetupCodeView: View {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 60)).foregroundStyle(.green)
                 Text("\(camera.camera.name) is yours").font(.title2.bold())
                 Text("Only iPhones you approve can see it.").foregroundStyle(.secondary)
+                if camera.role == .owner {
+                    TextField("Name", text: $name, prompt: Text(camera.camera.name))
+                        .textInputAutocapitalization(.words)
+                        .focused($naming)
+                        .submitLabel(.done)
+                        .padding(12)
+                        .background(.quaternary, in: .rect(cornerRadius: 10))
+                        .onAppear { if name.isEmpty { name = camera.camera.name } }
+                    Text("Name it after where it is, like Front Door. Every iPhone that uses it sees this name.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 Button {
-                    onPaired(camera)
+                    let n = CameraName.clean(name)
+                    onPaired(camera, n == camera.camera.name ? nil : n)
                 } label: {
                     Text("Open Live View").frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
@@ -175,6 +196,11 @@ struct SetupCodeView: View {
                 screen.brightness = b
             }
         }
+    }
+
+    private var wifiNote: String {
+        if let w = flow.code.wifi { return "Includes Wi-Fi: \(w.ssid)" }
+        return "No Wi-Fi: only for a camera that is already online"
     }
 
     private var status: String {

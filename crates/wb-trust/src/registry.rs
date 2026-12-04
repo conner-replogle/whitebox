@@ -216,6 +216,16 @@ impl Trust {
         self.hub_id = id.into();
     }
 
+    /// The camera's name, as devices show it.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Rename the camera (already checked: `wb_proto::check_camera_name`).
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.name = name.into();
+    }
+
     pub fn camera_info(&self) -> CameraInfo {
         CameraInfo {
             id: self.identity.id(),
@@ -334,6 +344,14 @@ impl Trust {
     /// Read a setup code and waiting for its phone to claim the camera.
     pub fn setup_pending(&self) -> bool {
         self.setup.is_some()
+    }
+
+    /// Give up on the setup code that was read (no phone claimed the camera).
+    pub fn cancel_setup(&mut self) {
+        if self.setup.take().is_some() {
+            self.save_setup();
+            log::info!("trust: setup code dropped");
+        }
     }
 
     /// The camera read a setup code: start saying hello at its rendezvous.
@@ -526,14 +544,16 @@ impl Trust {
     }
 
     /// An owner removes a device, or any device removes itself. The last
-    /// owner cannot be removed.
+    /// owner can only remove itself, and only when no other device is
+    /// paired: the camera is then unowned and back in setup mode.
     pub fn revoke(&mut self, me: &str, device_id: &str) -> Result<Vec<Action>> {
         if me != device_id {
             self.owner(me)?;
         }
         let d = self.find(device_id).cloned().ok_or_else(|| Error::Denied("no such device".into()))?;
-        if d.role == DeviceRole::Owner && self.owners().count() == 1 {
-            return Err(Error::Denied("can't remove the only owner".into()));
+        let leaving_alone = me == device_id && self.devices.len() == 1;
+        if d.role == DeviceRole::Owner && self.owners().count() == 1 && !leaving_alone {
+            return Err(Error::Denied("can't remove the only owner while other devices are paired: make one of them an owner or remove them first".into()));
         }
         self.devices.retain(|x| x.info.id != device_id);
         // Tell the device before publishing: the hub closes a socket as soon
@@ -829,17 +849,31 @@ mod tests {
         let a = cam.deny(&o, &request_id.clone(), 1).unwrap();
         assert!(matches!(&p.inbox(&cam, &a)[..], [SealedMsg::JoinDenied { .. }]));
 
-        assert!(cam.revoke(&o, &o).is_err(), "the only owner stays");
         let (invite, _) = cam.create_invite(&o, 0).unwrap();
         let (enc, ct) = p.send(&cam, SealedMsg::Join { secret: invite, device: p.info() });
         let a = handled(cam.receive("g", &enc, &ct, 0));
         let [SealedMsg::JoinPending { request_id, .. }] = &p.inbox(&cam, &a)[..] else { panic!() };
         cam.approve(&o, &request_id.clone(), false, 1).unwrap();
+        assert!(cam.revoke(&o, &o).is_err(), "the only owner stays while a member is paired");
         assert!(cam.revoke(&p.id.id(), &o).is_err(), "members can't remove others");
         let a = cam.revoke(&o, &p.id.id()).unwrap();
         assert!(a.contains(&Action::Revoked(p.id.id())));
         assert_eq!(p.inbox(&cam, &a), vec![SealedMsg::Revoked]);
         assert_eq!(cam.hub_devices().len(), 1);
+
+        // Alone, the owner can leave: the camera is unowned (setup mode).
+        let a = cam.revoke(&o, &o).unwrap();
+        assert!(a.contains(&Action::Revoked(o.clone())));
+        assert!(!cam.has_owner());
+        assert!(cam.hub_devices().is_empty());
+    }
+
+    #[test]
+    fn rename() {
+        let (mut cam, _owner) = paired_owner();
+        cam.set_name("Front Door");
+        assert_eq!(cam.name(), "Front Door");
+        assert_eq!(cam.camera_info().name, "Front Door");
     }
 
     #[test]

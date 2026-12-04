@@ -12,6 +12,8 @@ struct CameraScreen: View {
     @State private var showPhotos = false
     @State private var showSettings = false
     @State private var showDevMode = false
+    @State private var renaming: PairedCamera?
+    @State private var removing: PairedCamera?
     @State private var flash = false
     @State private var saved = 0
     @AppStorage(Prefs.motionTagging) private var tagging = true
@@ -65,6 +67,11 @@ struct CameraScreen: View {
                             Label("Developer Mode", systemImage: session.state?.devMode == true ? "terminal.fill" : "terminal")
                         }
                     }
+                    Divider()
+                    if session.isOwner {
+                        Button { renaming = session.paired } label: { Label("Rename…", systemImage: "pencil") }
+                    }
+                    Button(role: .destructive) { removing = session.paired } label: { Label("Remove Camera…", systemImage: "trash") }
                 } label: {
                     Image(systemName: "ellipsis")
                 }
@@ -86,6 +93,7 @@ struct CameraScreen: View {
         .sheet(isPresented: $showPhotos) { PhotosView() }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(isPresented: $showDevMode) { DeveloperModeView(session: session) }
+        .cameraManagement(renaming: $renaming, removing: $removing)
         .noticeToast(session: session)
         .sensoryFeedback(.success, trigger: saved)
     }

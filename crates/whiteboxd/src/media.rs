@@ -106,6 +106,9 @@ const FAKE_STALL_FILE: &str = "/run/whitebox/fake-stall";
 /// restarts us if it stops changing (a hung loop never reaches the stall check).
 const HEARTBEAT_FILE: &str = "/run/whitebox/heartbeat";
 
+/// How long a read setup code waits for its phone before the camera listens again.
+const CLAIM_WAIT: Duration = Duration::from_secs(15 * 60);
+
 pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recorder>, opts: Options, stop: &AtomicBool) -> Result<()> {
     // Win the single MIPS core over recording, signaling, playback, thumbs, and IVS.
     wb_os::raise_thread_priority();
@@ -171,6 +174,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
 
     let started = Instant::now();
     let mut prefs = PrefsFile::load(&opts.prefs);
+    if let Some(name) = prefs.prefs.name.as_deref().and_then(|n| wb_proto::check_camera_name(n).ok()) {
+        trust.lock().unwrap_or_else(|p| p.into_inner()).set_name(name);
+    }
     crate::privacy::startup(&mut cam, &mut prefs);
     crate::devmode::startup(prefs.prefs.dev_mode);
     // Results of work a control message started on another thread.
@@ -202,6 +208,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut setup = Setup::spawn()?;
     let mut tones = Tones::default();
     let mut next_tick = Instant::now();
+    // When the camera started waiting for a phone to claim it (setup.rs).
+    let mut claim_wait: Option<Instant> = None;
+    let mut next_claim_check = Instant::now();
     let mut rec_paused = false;
     // Talk-back audio arriving (for the log: start / stop).
     let mut talk_since: Option<Instant> = None;
@@ -277,6 +286,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         };
                         let was_playing = peers[i].playback.is_some();
                         let was_private = prefs.prefs.privacy;
+                        let was_named = prefs.prefs.name.clone();
                         let mut actions = Vec::new();
                         let replies =
                             control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &mut motion, &mut prefs, &ctx, &trust, &mut actions, &mut wake_sig, &data);
@@ -288,6 +298,14 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             privacy_changed(prefs.prefs.privacy, &mut cam, night_mode, &mut auto, &mut motion, &mut peers);
                             // Live viewers and the next segment start on a keyframe.
                             want_idr |= !prefs.prefs.privacy;
+                        }
+                        if prefs.prefs.name != was_named {
+                            if let Some(name) = prefs.prefs.name.clone() {
+                                let msg = ControlFrame::new(ControlMsg::Name { name });
+                                for p in peers.iter_mut() {
+                                    p.send_control(&msg);
+                                }
+                            }
                         }
                         for a in &actions {
                             if let Action::Revoked(id) = a {
@@ -682,6 +700,25 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             talk_since = None;
         }
 
+        // A code was read but no phone has claimed the camera: give up after
+        // a while (wrong Wi-Fi password, the phone gave up), so an unowned
+        // camera is back in setup mode instead of silent for good. Counted
+        // from this start too: the pending code survives restarts.
+        if now >= next_claim_check {
+            next_claim_check = now + Duration::from_secs(5);
+            let mut t = trust.lock().unwrap_or_else(|p| p.into_inner());
+            if t.setup_pending() && !t.has_owner() {
+                let since = *claim_wait.get_or_insert(now);
+                if now.duration_since(since) > CLAIM_WAIT {
+                    log::warn!("setup: no phone claimed the camera in {} min; listening for a new code", CLAIM_WAIT.as_secs() / 60);
+                    t.cancel_setup();
+                    claim_wait = None;
+                }
+            } else {
+                claim_wait = None;
+            }
+        }
+
         // Setup mode: read a phone's setup code through the lens.
         let event = setup.tick(now, &mut cam, || {
             let t = trust.lock().unwrap_or_else(|p| p.into_inner());
@@ -715,9 +752,17 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 // Decoded from a frame queued just before setup mode ended.
                 log::info!("setup: ignoring a code read after setup mode ended");
             }
+            Some(crate::setup::Event::Code(code)) if code.wifi.is_none() && !crate::setup::has_wifi() => {
+                // "Camera is already on Wi-Fi" in the app, shown to a camera
+                // that has none: it could never reach the phone. Say so, and
+                // keep looking for a code that brings a network.
+                log::warn!("setup: this code has no Wi-Fi and the camera has no network; make one with the Wi-Fi details");
+                tones.play(Tone::Error);
+            }
             Some(crate::setup::Event::Code(code)) => {
                 // Read it: the phone claims the camera over the hub (signaling
                 // sends hellos at the code's rendezvous until it does).
+                log::info!("setup: code read ({})", if code.wifi.is_some() { "with Wi-Fi" } else { "keeping the current network" });
                 let started = trust.lock().unwrap_or_else(|p| p.into_inner()).start_setup(code.secret.clone());
                 match started {
                     Ok(()) => {
@@ -1003,6 +1048,7 @@ fn control(
                 privacy: prefs.prefs.privacy,
                 dev_mode: prefs.prefs.dev_mode,
                 ssh_address: prefs.prefs.dev_mode.then(|| ctx.host_ip.to_string()),
+                name: Some(trust.lock().unwrap_or_else(|p| p.into_inner()).name().to_string()),
             };
             vec![ControlFrame::reply_to(id, ControlMsg::State { state })]
         }
@@ -1095,6 +1141,22 @@ fn control(
         ControlMsg::RevokeDevice { device_id } => {
             let r = trust.lock().unwrap_or_else(|p| p.into_inner()).revoke(&peer.device, &device_id);
             registry_result(id, r, actions)
+        }
+        ControlMsg::SetName { name } => {
+            let mut t = trust.lock().unwrap_or_else(|p| p.into_inner());
+            if t.role(&peer.device) != Some(wb_proto::DeviceRole::Owner) {
+                return fail(ErrorCode::Unauthorized, "only an owner device can do that".into());
+            }
+            let name = match wb_proto::check_camera_name(&name) {
+                Ok(n) => n,
+                Err(e) => return fail(ErrorCode::BadRequest, e),
+            };
+            log::info!("camera renamed to {name:?} by {}", peer.device);
+            t.set_name(name.clone());
+            drop(t);
+            prefs.prefs.name = Some(name);
+            // Every viewer is told after this returns (the name changed).
+            prefs.save().map_or_else(|e| fail(ErrorCode::Internal, format!("renamed, but saving the name failed: {e}")), |_| ok())
         }
         ControlMsg::SetDevMode { on, password } => {
             let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);

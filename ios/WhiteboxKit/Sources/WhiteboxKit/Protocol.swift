@@ -89,6 +89,8 @@ public struct CameraState: Codable, Sendable, Equatable {
     public var devMode: Bool
     /// While developer mode is on: where to `ssh root@`.
     public var sshAddress: String?
+    /// The camera's name (`ControlMsg.setName`); nil from older cameras.
+    public var name: String?
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -104,6 +106,7 @@ public struct CameraState: Codable, Sendable, Equatable {
         privacy = try c.or("privacy", false)
         devMode = try c.or("dev_mode", false)
         sshAddress = try c.opt("ssh_address")
+        name = try c.opt("name")
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -120,6 +123,7 @@ public struct CameraState: Codable, Sendable, Equatable {
         try c.put("privacy", privacy)
         try c.put("dev_mode", devMode)
         try c.put("ssh_address", sshAddress)
+        try c.put("name", name)
     }
 }
 
@@ -564,6 +568,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     /// Owner only: developer mode (SSH as root). On needs a password
     /// (`DevMode.passwordLength` characters, no `:`). Never log it.
     case setDevMode(on: Bool, password: String?)
+    /// Owner only: rename the camera (`CameraName.isValid`); every viewer then gets `.name`.
+    case setName(String)
     /// Thumbnails near these times; one `ThumbReply` each follows on the thumbs channel.
     case thumbs(req: UInt32, timesMs: [UInt64], toleranceMs: UInt64)
     // camera → device
@@ -574,6 +580,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     case playbackEnded
     case motion(active: Bool)
     case privacy(on: Bool)
+    /// The camera was renamed.
+    case name(String)
     case motionBoxes([MotionBox])
     case viewers(live: UInt8, playback: UInt8)
     case devices(devices: [DeviceSummary], pending: [PendingJoin], you: String)
@@ -603,6 +611,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case "set_privacy": self = .setPrivacy(on: try c.get("on"))
         case "set_dev_mode": self = .setDevMode(on: try c.get("on"), password: try c.opt("password"))
         case "privacy": self = .privacy(on: try c.get("on"))
+        case "set_name": self = .setName(try c.get("name"))
+        case "name": self = .name(try c.get("name"))
         case "thumbs": self = .thumbs(req: try c.get("req"), timesMs: try c.get("times_ms"), toleranceMs: try c.get("tolerance_ms"))
         case "ack": self = .ack(ok: try c.get("ok"), code: try c.opt("code"), message: try c.opt("message"))
         case "state": self = .state(try c.get("state"))
@@ -641,6 +651,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case .setPrivacy(let on): try c.put("type", "set_privacy"); try c.put("on", on)
         case .setDevMode(let on, let password): try c.put("type", "set_dev_mode"); try c.put("on", on); try c.put("password", password)
         case .privacy(let on): try c.put("type", "privacy"); try c.put("on", on)
+        case .setName(let n): try c.put("type", "set_name"); try c.put("name", n)
+        case .name(let n): try c.put("type", "name"); try c.put("name", n)
         case .thumbs(let r, let t, let tol): try c.put("type", "thumbs"); try c.put("req", r); try c.put("times_ms", t); try c.put("tolerance_ms", tol)
         case .ack(let ok, let code, let m): try c.put("type", "ack"); try c.put("ok", ok); try c.put("code", code); try c.put("message", m)
         case .state(let s): try c.put("type", "state"); try c.put("state", s)
@@ -694,6 +706,20 @@ public struct ThumbReply: Sendable, Equatable {
         wallMs = header.wallMs
         motion = header.flags & 1 != 0
         jpeg = header.status == 0 ? data.subdata(in: (data.startIndex + 24)..<data.endIndex) : nil
+    }
+}
+
+/// Camera names (`ControlMsg.setName`), as the camera checks them
+/// (wb-proto `check_camera_name`).
+public enum CameraName {
+    public static let maxLength = 32
+
+    /// Trimmed, or nil if the camera would refuse it.
+    public static func clean(_ name: String) -> String? {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty, n.unicodeScalars.count <= maxLength,
+              !n.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return n
     }
 }
 

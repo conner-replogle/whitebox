@@ -35,4 +35,8 @@ dev_mode: boolean,
  * While developer mode is on: the camera's address on its network, for
  * `ssh root@<address>`.
  */
-ssh_address?: string | null, };
+ssh_address?: string | null, 
+/**
+ * The camera's name ([`ControlMsg::SetName`]); absent from older cameras.
+ */
+name?: string | null, };

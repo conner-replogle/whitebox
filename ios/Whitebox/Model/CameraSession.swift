@@ -44,7 +44,8 @@ final class CameraSession: Identifiable {
         var playback: Int
     }
 
-    let paired: PairedCamera
+    /// Only the name changes in place (`applyName`); anything else is a new session.
+    private(set) var paired: PairedCamera
     var id: String { paired.id }
     var name: String { paired.camera.name }
 
@@ -114,6 +115,10 @@ final class CameraSession: Identifiable {
     private var retryTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     var onRevoked: (() -> Void)?
+    /// The camera's name changed (renamed here, or by another device).
+    var onRenamed: ((PairedCamera) -> Void)?
+    /// A name to send once the control channel opens (named right after setup).
+    var pendingName: String?
     /// Push alert settings to give the camera on every hub connect.
     var notifySettings: (() -> NotifySettings?)?
     var onNotifySent: (() -> Void)?
@@ -387,6 +392,7 @@ final class CameraSession: Identifiable {
         case .controlOpen:
             controlReady = true
             Task {
+                await sendPendingName()
                 await refreshState()
                 await refreshRecordings()
                 if isOwner { _ = try? await listDevices() }
@@ -485,6 +491,7 @@ final class CameraSession: Identifiable {
             notice = Notice(text: "Reached the end of the recording.", isError: false)
             setMode(.live)
         case .viewers(let l, let p): viewers = Viewers(live: Int(l), playback: Int(p))
+        case .name(let n): applyName(n)
         case .privacy(let on):
             state?.privacy = on
             if on {
@@ -541,6 +548,7 @@ final class CameraSession: Identifiable {
     func refreshState() async {
         if case .state(let s)? = await run(.getState) {
             state = s
+            if let n = s.name, pendingName == nil { applyName(n) }
             viewers = Viewers(live: Int(s.viewers) - Int(s.playbackViewers), playback: Int(s.playbackViewers))
         }
     }
@@ -771,6 +779,39 @@ final class CameraSession: Identifiable {
 
     func revoke(_ deviceID: String) async throws {
         _ = try await request(.revokeDevice(deviceID: deviceID))
+    }
+
+    // MARK: name and leaving
+
+    /// Owner only: rename the camera for every device.
+    func rename(_ name: String) async throws {
+        guard let n = CameraName.clean(name) else { throw CameraError.camera("Use 1 to \(CameraName.maxLength) characters.") }
+        _ = try await request(.setName(n))
+        applyName(n)
+    }
+
+    /// Rename once connected (right after setup the stream isn't up yet).
+    func renameWhenConnected(_ name: String) {
+        guard let n = CameraName.clean(name), n != paired.camera.name else { return }
+        pendingName = n
+        applyName(n)
+        if controlReady { Task { await sendPendingName() } }
+    }
+
+    private func sendPendingName() async {
+        guard let n = pendingName, isOwner else { pendingName = nil; return }
+        if (try? await request(.setName(n))) != nil { pendingName = nil }
+    }
+
+    /// Take this iPhone off the camera (the camera stops trusting it).
+    func leave() async throws {
+        _ = try await request(.revokeDevice(deviceID: keys.id))
+    }
+
+    private func applyName(_ n: String) {
+        guard n != paired.camera.name else { return }
+        paired.camera.name = n
+        onRenamed?(paired)
     }
 }
 

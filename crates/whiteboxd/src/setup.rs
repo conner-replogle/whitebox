@@ -178,6 +178,12 @@ fn decode(f: &Frame) -> Vec<String> {
     }
 }
 
+/// A Wi-Fi network is configured (thingino's wpa_supplicant.conf names one;
+/// the setup hotspot's own config lives in /run).
+pub fn has_wifi() -> bool {
+    std::fs::read_to_string("/etc/wpa_supplicant.conf").is_ok_and(|c| c.lines().any(|l| l.trim_start().starts_with("ssid=")))
+}
+
 /// Join the Wi-Fi network a setup code names, unless already on it. Changing
 /// networks reboots the camera (thingino's own way to bring Wi-Fi up); the
 /// device registry and the pending `paired` announcement are on flash.
