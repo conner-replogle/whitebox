@@ -6,7 +6,6 @@ import WhiteboxKit
 /// password and the camera's SSH server is stopped.
 struct DeveloperModeView: View {
     let session: CameraSession
-    @Environment(\.dismiss) private var dismiss
     @State private var password = ""
     @State private var confirm = ""
     @State private var busy = false
@@ -30,53 +29,50 @@ struct DeveloperModeView: View {
     private var canSet: Bool { !password.isEmpty && problem == nil && confirm == password && !busy && session.controlReady }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    LabeledContent("SSH", value: on ? "On" : "Off")
-                    if on, let address = session.state?.sshAddress {
-                        LabeledContent("Connect with") {
-                            Text("ssh root@\(address)").font(.footnote.monospaced()).textSelection(.enabled)
-                        }
-                    }
-                } footer: {
-                    Text("For working on the camera itself. Anyone on the camera's network who knows the password can sign in as root and change anything, so turn it off when you're done.")
-                }
-
-                Section {
-                    SecureField("Password", text: $password).textContentType(.newPassword)
-                    SecureField("Confirm password", text: $confirm).textContentType(.newPassword)
-                    Button(on ? "Change Password" : "Turn On") { Task { await set(true) } }
-                        .disabled(!canSet)
-                } header: {
-                    Text(on ? "New root password" : "Root password")
-                } footer: {
-                    if let problem { Text(problem).foregroundStyle(.red) } else {
-                        Text("\(DevMode.passwordLength.lowerBound) or more characters.")
+        Form {
+            Section {
+                LabeledContent("SSH", value: on ? "On" : "Off")
+                if on, let address = session.state?.sshAddress {
+                    LabeledContent("Connect with") {
+                        Text("ssh root@\(address)").font(.footnote.monospaced()).textSelection(.enabled)
                     }
                 }
+            } footer: {
+                Text("For working on the camera itself. Anyone on the camera's network who knows the password can sign in as root and change anything, so turn it off when you're done.")
+            }
 
-                if on {
-                    Section {
-                        Button("Turn Off", role: .destructive) { Task { await set(false) } }
-                            .disabled(busy || !session.controlReady)
-                    } footer: {
-                        Text("Clears the password and stops SSH on the camera.")
-                    }
-                }
-
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
+            Section {
+                SecureField("Password", text: $password).textContentType(.newPassword)
+                SecureField("Confirm password", text: $confirm).textContentType(.newPassword)
+                Button(on ? "Change Password" : "Turn On") { Task { await set(true) } }
+                    .disabled(!canSet)
+            } header: {
+                Text(on ? "New root password" : "Root password")
+            } footer: {
+                if let problem { Text(problem).foregroundStyle(.red) } else {
+                    Text("\(DevMode.passwordLength.lowerBound) or more characters.")
                 }
             }
-            .navigationTitle("Developer Mode")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-                if busy { ToolbarItem(placement: .principal) { ProgressView() } }
+
+            if on {
+                Section {
+                    Button("Turn Off", role: .destructive) { Task { await set(false) } }
+                        .disabled(busy || !session.controlReady)
+                } footer: {
+                    Text("Clears the password and stops SSH on the camera.")
+                }
             }
-            .sensoryFeedback(.success, trigger: done)
+
+            if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            }
         }
+        .navigationTitle("Developer Mode")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if busy { ToolbarItem(placement: .topBarTrailing) { ProgressView() } }
+        }
+        .sensoryFeedback(.success, trigger: done)
     }
 
     private func set(_ turnOn: Bool) async {

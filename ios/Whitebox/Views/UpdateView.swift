@@ -5,7 +5,6 @@ import WhiteboxKit
 /// install it on the camera (owner only, behind Face ID).
 struct UpdateView: View {
     let session: CameraSession
-    @Environment(\.dismiss) private var dismiss
     @State private var checking = false
     @State private var starting = false
     @State private var info: CameraSession.UpdateCheck?
@@ -28,135 +27,132 @@ struct UpdateView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("Camera") {
-                    LabeledContent("Installed", value: currentVersion)
-                    if let repo = session.state?.otaRepo {
-                        LabeledContent("Releases") {
-                            Text(repo).font(.footnote.monospaced()).foregroundStyle(.secondary)
+        Form {
+            Section("Camera") {
+                LabeledContent("Installed", value: currentVersion)
+                if let repo = session.state?.otaRepo {
+                    LabeledContent("Releases") {
+                        Text(repo).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if let installedVersion {
+                Section {
+                    Label("Updated to \(installedVersion)", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                }
+            }
+
+            if isUpdating {
+                Section {
+                    progressContent
+                } header: {
+                    Text("Installing Update")
+                } footer: {
+                    Text("Do not unplug \(session.name) while firmware is being written. The camera will reboot automatically and reconnect.")
+                }
+            } else if let check = info {
+                if let release = check.available, !check.upToDate {
+                    Section {
+                        LabeledContent("New Version", value: release.version)
+                        LabeledContent("Download", value: ByteCountFormatter.string(fromByteCount: Int64(release.size), countStyle: .file))
+                        if let notes = release.notes, !notes.isEmpty {
+                            Text(notes).font(.footnote).foregroundStyle(.secondary)
                         }
-                    }
-                }
-
-                if let installedVersion {
-                    Section {
-                        Label("Updated to \(installedVersion)", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    }
-                }
-
-                if isUpdating {
-                    Section {
-                        progressContent
-                    } header: {
-                        Text("Installing Update")
-                    } footer: {
-                        Text("Do not unplug \(session.name) while firmware is being written. The camera will reboot automatically and reconnect.")
-                    }
-                } else if let check = info {
-                    if let release = check.available, !check.upToDate {
-                        Section {
-                            LabeledContent("New Version", value: release.version)
-                            LabeledContent("Download", value: ByteCountFormatter.string(fromByteCount: Int64(release.size), countStyle: .file))
-                            if let notes = release.notes, !notes.isEmpty {
-                                Text(notes).font(.footnote).foregroundStyle(.secondary)
+                        Button {
+                            Task { await install(release) }
+                        } label: {
+                            HStack {
+                                Text("Install \(release.version)")
+                                if starting { Spacer(); ProgressView() }
                             }
-                            Button {
+                        }
+                        .disabled(starting || !session.controlReady)
+                    } header: {
+                        Text("Update Available")
+                    } footer: {
+                        Text(release.layoutMigration
+                            ? "This update also upgrades the camera's partition layout. Your Wi-Fi, pairing and settings are backed up and restored automatically."
+                            : "Updates are verified with the release signing key before flashing. Your Wi-Fi, pairing and settings stay intact.")
+                    }
+                } else {
+                    Section {
+                        Label(check.available == nil ? "No releases published yet." : "\(session.name) is up to date.", systemImage: "checkmark.circle")
+                            .foregroundStyle(.secondary)
+                        if let release = check.available {
+                            Button("Reinstall \(release.version)") {
                                 Task { await install(release) }
-                            } label: {
-                                HStack {
-                                    Text("Install \(release.version)")
-                                    if starting { Spacer(); ProgressView() }
-                                }
                             }
                             .disabled(starting || !session.controlReady)
-                        } header: {
-                            Text("Update Available")
-                        } footer: {
-                            Text(release.layoutMigration
-                                ? "This update also upgrades the camera's partition layout. Your Wi-Fi, pairing and settings are backed up and restored automatically."
-                                : "Updates are verified with the release signing key before flashing. Your Wi-Fi, pairing and settings stay intact.")
                         }
-                    } else {
-                        Section {
-                            Label(check.available == nil ? "No releases published yet." : "\(session.name) is up to date.", systemImage: "checkmark.circle")
-                                .foregroundStyle(.secondary)
-                            if let release = check.available {
-                                Button("Reinstall \(release.version)") {
-                                    Task { await install(release) }
-                                }
-                                .disabled(starting || !session.controlReady)
-                            }
-                        }
-                    }
-                } else if checking {
-                    Section {
-                        HStack {
-                            ProgressView()
-                            Text("Checking GitHub Releases…").foregroundStyle(.secondary)
-                        }
-                    }
-                } else if session.state?.otaRepo == nil {
-                    Section {
-                        Text("This camera's firmware doesn't support in-app updates yet.")
-                            .foregroundStyle(.secondary)
                     }
                 }
-
-                if case .failed(let msg) = session.otaStatus {
-                    Section {
-                        Text(msg).foregroundStyle(.red)
-                    }
-                } else if let error {
-                    Section {
-                        Text(error).foregroundStyle(.red)
+            } else if checking {
+                Section {
+                    HStack {
+                        ProgressView()
+                        Text("Checking GitHub Releases…").foregroundStyle(.secondary)
                     }
                 }
-
-                if !isUpdating {
-                    Section {
-                        Button("Check for Updates") { Task { await check() } }
-                            .disabled(checking || !session.controlReady)
-                    }
+            } else if session.state?.otaRepo == nil {
+                Section {
+                    Text("This camera's firmware doesn't support in-app updates yet.")
+                        .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Software Update")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-                if checking || starting { ToolbarItem(placement: .principal) { ProgressView() } }
+
+            if case .failed(let msg) = session.otaStatus {
+                Section {
+                    Text(msg).foregroundStyle(.red)
+                }
+            } else if let error {
+                Section {
+                    Text(error).foregroundStyle(.red)
+                }
             }
-            .sensoryFeedback(.success, trigger: done)
-            .task {
-                if !isUpdating, session.controlReady {
+
+            if !isUpdating {
+                Section {
+                    Button("Check for Updates") { Task { await check() } }
+                        .disabled(checking || !session.controlReady)
+                }
+            }
+        }
+        .navigationTitle("Software Update")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if checking || starting { ToolbarItem(placement: .topBarTrailing) { ProgressView() } }
+        }
+        .sensoryFeedback(.success, trigger: done)
+        .task {
+            if !isUpdating, session.controlReady {
+                await check()
+            }
+        }
+        .onChange(of: session.otaStatus) { _, status in
+            switch status {
+            case .flashing, .rebooting:
+                waitingForReboot = true
+            case .failed:
+                waitingForReboot = false
+                sawOffline = false
+            default:
+                break
+            }
+        }
+        .onChange(of: session.controlReady) { _, ready in
+            guard waitingForReboot else { return }
+            if !ready {
+                sawOffline = true
+            } else if sawOffline {
+                waitingForReboot = false
+                sawOffline = false
+                Task {
+                    await session.refreshState()
+                    installedVersion = session.state?.firmware ?? session.state?.version
+                    done += 1
                     await check()
-                }
-            }
-            .onChange(of: session.otaStatus) { _, status in
-                switch status {
-                case .flashing, .rebooting:
-                    waitingForReboot = true
-                case .failed:
-                    waitingForReboot = false
-                    sawOffline = false
-                default:
-                    break
-                }
-            }
-            .onChange(of: session.controlReady) { _, ready in
-                guard waitingForReboot else { return }
-                if !ready {
-                    sawOffline = true
-                } else if sawOffline {
-                    waitingForReboot = false
-                    sawOffline = false
-                    Task {
-                        await session.refreshState()
-                        installedVersion = session.state?.firmware ?? session.state?.version
-                        done += 1
-                        await check()
-                    }
                 }
             }
         }

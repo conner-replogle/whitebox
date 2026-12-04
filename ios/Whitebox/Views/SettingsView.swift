@@ -34,7 +34,7 @@ struct SettingsView: View {
                 Section {
                     Toggle("Motion Tagging", isOn: $tagging)
                 } footer: {
-                    Text("Draw a box around anything moving in the live picture. Motion tracking, which turns the camera to follow, is on each camera's live controls.")
+                    Text("Draw a box around anything moving in the live picture. Motion tracking, which turns the camera to follow, is in each camera's settings.")
                 }
                 AlertsSection()
                 HomeSection()

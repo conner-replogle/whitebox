@@ -5,6 +5,7 @@ import WhiteboxKit
 /// Who can see this camera. Owners invite, approve (with Face ID) and remove.
 struct DevicesView: View {
     let session: CameraSession
+    var embedded: Bool = false
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var devices: [DeviceSummary] = []
@@ -17,56 +18,64 @@ struct DevicesView: View {
     @State private var done = 0
 
     var body: some View {
-        NavigationStack {
-            List {
-                if session.isOwner, !session.pendingJoins.isEmpty {
-                    Section {
-                        ForEach(session.pendingJoins) { r in pendingRow(r) }
-                    } header: {
-                        Text("Waiting for approval")
-                    } footer: {
-                        Text("Approve only if the code matches the one on the other iPhone.")
-                    }
-                }
-                Section {
-                    if loading && devices.isEmpty {
-                        HStack { Spacer(); ProgressView(); Spacer() }
-                    }
-                    ForEach(devices) { d in deviceRow(d) }
-                } header: {
-                    Text("Paired devices")
-                } footer: {
-                    if let error { Text(error).foregroundStyle(.red) }
-                }
-                Section {
-                    Label("Video, audio, photos and controls are encrypted between the camera and each device above. The relay server can't see them.", systemImage: "lock.shield")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("Devices")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-                if session.isOwner {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button { inviting = true } label: { Label("Add iPhone", systemImage: "plus") }
-                            .disabled(!session.controlReady)
-                    }
-                }
-            }
-            .task { await load() }
-            .refreshable { await load() }
-            .sheet(isPresented: $inviting) { InviteView(session: session) }
-            .confirmationDialog("Remove \(confirmRemove?.name ?? "")?", isPresented: Binding(get: { confirmRemove != nil }, set: { if !$0 { confirmRemove = nil } }), titleVisibility: .visible) {
-                Button(confirmRemove?.id == you ? "Remove This iPhone" : "Remove", role: .destructive) {
-                    if let d = confirmRemove { Task { await remove(d) } }
-                }
-            } message: {
-                Text(confirmRemove?.id == you ? "This iPhone will no longer be able to see the camera." : "It will be disconnected and can't connect again unless invited.")
-            }
-            .sensoryFeedback(.success, trigger: done)
+        if embedded {
+            content
+        } else {
+            NavigationStack { content }
         }
+    }
+
+    private var content: some View {
+        List {
+            if session.isOwner, !session.pendingJoins.isEmpty {
+                Section {
+                    ForEach(session.pendingJoins) { r in pendingRow(r) }
+                } header: {
+                    Text("Waiting for approval")
+                } footer: {
+                    Text("Approve only if the code matches the one on the other iPhone.")
+                }
+            }
+            Section {
+                if loading && devices.isEmpty {
+                    HStack { Spacer(); ProgressView(); Spacer() }
+                }
+                ForEach(devices) { d in deviceRow(d) }
+            } header: {
+                Text("Paired devices")
+            } footer: {
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            Section {
+                Label("Video, audio, photos and controls are encrypted between the camera and each device above. The relay server can't see them.", systemImage: "lock.shield")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Devices")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !embedded {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            if session.isOwner {
+                ToolbarItem(placement: embedded ? .topBarTrailing : .topBarLeading) {
+                    Button { inviting = true } label: { Label("Add iPhone", systemImage: "plus") }
+                        .disabled(!session.controlReady)
+                }
+            }
+        }
+        .task { await load() }
+        .refreshable { await load() }
+        .sheet(isPresented: $inviting) { InviteView(session: session) }
+        .confirmationDialog("Remove \(confirmRemove?.name ?? "")?", isPresented: Binding(get: { confirmRemove != nil }, set: { if !$0 { confirmRemove = nil } }), titleVisibility: .visible) {
+            Button(confirmRemove?.id == you ? "Remove This iPhone" : "Remove", role: .destructive) {
+                if let d = confirmRemove { Task { await remove(d) } }
+            }
+        } message: {
+            Text(confirmRemove?.id == you ? "This iPhone will no longer be able to see the camera." : "It will be disconnected and can't connect again unless invited.")
+        }
+        .sensoryFeedback(.success, trigger: done)
     }
 
     private func pendingRow(_ r: PendingJoin) -> some View {

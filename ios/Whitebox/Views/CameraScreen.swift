@@ -10,14 +10,9 @@ struct CameraScreen: View {
     @State private var fullscreen = false
     @State private var showDevices = false
     @State private var showPhotos = false
-    @State private var showSettings = false
-    @State private var showDevMode = false
-    @State private var showUpdate = false
-    @State private var renaming: PairedCamera?
-    @State private var removing: PairedCamera?
+    @State private var showCameraSettings = false
     @State private var flash = false
     @State private var saved = 0
-    @AppStorage(Prefs.motionTagging) private var tagging = true
 
     enum Tab: String, CaseIterable {
         case live = "Live", recordings = "Recordings"
@@ -49,37 +44,21 @@ struct CameraScreen: View {
         .toolbarBackground(.black, for: .navigationBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { showDevices = true } label: {
-                    Image(systemName: session.pendingJoins.isEmpty ? "person.2" : "person.2.badge.plus")
-                        .symbolRenderingMode(.multicolor)
+                if !session.pendingJoins.isEmpty {
+                    Button { showDevices = true } label: {
+                        Image(systemName: "person.2.badge.plus")
+                            .symbolRenderingMode(.multicolor)
+                    }
+                    .accessibilityLabel("Devices, \(session.pendingJoins.count) waiting")
                 }
-                .accessibilityLabel(session.pendingJoins.isEmpty ? "Devices" : "Devices, \(session.pendingJoins.count) waiting")
-                Menu {
-                    Toggle(isOn: $tagging) { Label("Motion Tagging", systemImage: "rectangle.dashed") }
-                    if let tracking = session.state?.tracking {
-                        Toggle(isOn: Binding(get: { tracking }, set: { session.setTracking($0) })) {
-                            Label("Motion Tracking", systemImage: "dot.viewfinder")
-                        }
-                    }
-                    Button { showPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
-                    Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-                    if session.isOwner {
-                        Button { showUpdate = true } label: {
-                            Label("Software Update", systemImage: "arrow.down.circle")
-                        }
-                        Button { showDevMode = true } label: {
-                            Label("Developer Mode", systemImage: session.state?.devMode == true ? "terminal.fill" : "terminal")
-                        }
-                    }
-                    Divider()
-                    if session.isOwner {
-                        Button { renaming = session.paired } label: { Label("Rename…", systemImage: "pencil") }
-                    }
-                    Button(role: .destructive) { removing = session.paired } label: { Label("Remove Camera…", systemImage: "trash") }
-                } label: {
-                    Image(systemName: "ellipsis")
+                Button { showPhotos = true } label: {
+                    Image(systemName: "photo.on.rectangle")
                 }
-                .accessibilityLabel("More")
+                .accessibilityLabel("Photos")
+                Button { showCameraSettings = true } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel("Camera Settings")
             }
         }
         .onAppear { session.setWantsStream(true) }
@@ -95,10 +74,7 @@ struct CameraScreen: View {
         }
         .sheet(isPresented: $showDevices) { DevicesView(session: session) }
         .sheet(isPresented: $showPhotos) { PhotosView() }
-        .sheet(isPresented: $showSettings) { SettingsView() }
-        .sheet(isPresented: $showUpdate) { UpdateView(session: session) }
-        .sheet(isPresented: $showDevMode) { DeveloperModeView(session: session) }
-        .cameraManagement(renaming: $renaming, removing: $removing)
+        .sheet(isPresented: $showCameraSettings) { CameraSettingsView(session: session) }
         .noticeToast(session: session)
         .sensoryFeedback(.success, trigger: saved)
     }
