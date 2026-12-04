@@ -5,6 +5,8 @@ import type { ErrorCode } from "./ErrorCode";
 import type { MotionBox } from "./MotionBox";
 import type { MotionSpan } from "./MotionSpan";
 import type { NightMode } from "./NightMode";
+import type { OtaRelease } from "./OtaRelease";
+import type { OtaStatus } from "./OtaStatus";
 import type { PendingJoin } from "./PendingJoin";
 import type { RecordingSpan } from "./RecordingSpan";
 
@@ -15,7 +17,7 @@ export type ControlFrame = { v: number, id?: number | null, } & ({ "type": "ptz"
 /**
  * Make it an owner too (default: member).
  */
-owner: boolean, } | { "type": "deny_join", request_id: string, } | { "type": "revoke_device", device_id: string, } | { "type": "set_tracking", on: boolean, } | { "type": "set_privacy", on: boolean, } | { "type": "set_dev_mode", on: boolean, password?: string | null, } | { "type": "set_name", name: string, } | { "type": "thumbs", req: number, times_ms: number[], tolerance_ms: number, } | { "type": "ack", ok: boolean, code?: ErrorCode | null, message?: string | null, } | { "type": "state", state: CameraState, } | { "type": "recordings", spans: Array<RecordingSpan>, motion: Array<MotionSpan>, now_ms: number, } | { "type": "playback", position_ms: number, speed: number, paused: boolean, } | { "type": "playback_ended" } | { "type": "motion", active: boolean, } | { "type": "privacy", on: boolean, } | { "type": "name", name: string, } | { "type": "motion_boxes", boxes: Array<MotionBox>, } | { "type": "viewers", live: number, playback: number, } | { "type": "devices", devices: Array<DeviceSummary>, 
+owner: boolean, } | { "type": "deny_join", request_id: string, } | { "type": "revoke_device", device_id: string, } | { "type": "set_tracking", on: boolean, } | { "type": "set_privacy", on: boolean, } | { "type": "set_dev_mode", on: boolean, password?: string | null, } | { "type": "set_name", name: string, } | { "type": "check_update" } | { "type": "start_update", tag?: string | null, } | { "type": "thumbs", req: number, times_ms: number[], tolerance_ms: number, } | { "type": "ack", ok: boolean, code?: ErrorCode | null, message?: string | null, } | { "type": "state", state: CameraState, } | { "type": "recordings", spans: Array<RecordingSpan>, motion: Array<MotionSpan>, now_ms: number, } | { "type": "playback", position_ms: number, speed: number, paused: boolean, } | { "type": "playback_ended" } | { "type": "motion", active: boolean, } | { "type": "privacy", on: boolean, } | { "type": "name", name: string, } | { "type": "motion_boxes", boxes: Array<MotionBox>, } | { "type": "viewers", live: number, playback: number, } | { "type": "devices", devices: Array<DeviceSummary>, 
 /**
  * Empty unless the receiver is an owner.
  */
@@ -27,4 +29,4 @@ you: string, } | { "type": "invite", secret: string,
 /**
  * Camera clock.
  */
-expires_ms: number, } | { "type": "join_request", request: PendingJoin, } | { "type": "unknown" });
+expires_ms: number, } | { "type": "join_request", request: PendingJoin, } | { "type": "update_info", current: string, available?: OtaRelease | null, up_to_date: boolean, } | { "type": "ota_progress", status: OtaStatus, } | { "type": "unknown" });

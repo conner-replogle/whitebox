@@ -12,6 +12,7 @@ struct CameraScreen: View {
     @State private var showPhotos = false
     @State private var showSettings = false
     @State private var showDevMode = false
+    @State private var showUpdate = false
     @State private var renaming: PairedCamera?
     @State private var removing: PairedCamera?
     @State private var flash = false
@@ -63,6 +64,9 @@ struct CameraScreen: View {
                     Button { showPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
                     Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                     if session.isOwner {
+                        Button { showUpdate = true } label: {
+                            Label("Software Update", systemImage: "arrow.down.circle")
+                        }
                         Button { showDevMode = true } label: {
                             Label("Developer Mode", systemImage: session.state?.devMode == true ? "terminal.fill" : "terminal")
                         }
@@ -92,6 +96,7 @@ struct CameraScreen: View {
         .sheet(isPresented: $showDevices) { DevicesView(session: session) }
         .sheet(isPresented: $showPhotos) { PhotosView() }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showUpdate) { UpdateView(session: session) }
         .sheet(isPresented: $showDevMode) { DeveloperModeView(session: session) }
         .cameraManagement(renaming: $renaming, removing: $removing)
         .noticeToast(session: session)

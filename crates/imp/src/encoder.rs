@@ -127,7 +127,10 @@ impl VideoConfig {
         Self {
             codec: Codec::H264,
             profile: Profile::High,
-            rc: RateControl::CappedQuality,
+            // CappedVbr keeps sustained bitrate and I-frame bursts bounded for
+            // 2.4 GHz Wi-Fi (CappedQuality let 1080p keyframes spike to ~200 KB
+            // / ~170 RTP packets and blew past the target bitrate by 60%).
+            rc: RateControl::CappedVbr,
             width,
             height,
             fps,
@@ -189,11 +192,37 @@ impl Encoder {
                     cfg.fps,
                     1,
                     cfg.gop,
-                    2,  // uMaxSameSenceCnt (raptor default)
+                    1,  // uMaxSameSenceCnt=1: honour gop (2 s) instead of stretching to 4 s
                     -1, // initial QP: let the SDK choose
                     cfg.bitrate_kbps,
                 ),
             )?;
+            // Cap max bitrate and single-frame (I-frame) size in kbits so
+            // keyframes stay ~60-85 KB (~50-75 RTP pkts) instead of 200 KB
+            // bursts that overflow 2.4 GHz Wi-Fi and stall WebRTC decoders.
+            let max_bitrate = (cfg.bitrate_kbps * 5 / 4).max(cfg.bitrate_kbps);
+            let max_pic_kbits = (cfg.bitrate_kbps / 3).max(400);
+            match cfg.rc {
+                RateControl::CappedVbr => {
+                    let rc = &mut attr.rcAttr.attrRcMode.__bindgen_anon_1.attrCappedVbr;
+                    rc.uMaxBitRate = max_bitrate;
+                    rc.uMaxPictureSize = max_pic_kbits;
+                }
+                RateControl::CappedQuality => {
+                    let rc = &mut attr.rcAttr.attrRcMode.__bindgen_anon_1.attrCappedQuality;
+                    rc.uMaxBitRate = max_bitrate;
+                    rc.uMaxPictureSize = max_pic_kbits;
+                }
+                RateControl::Cbr => {
+                    let rc = &mut attr.rcAttr.attrRcMode.__bindgen_anon_1.attrCbr;
+                    rc.uMaxPictureSize = max_pic_kbits;
+                }
+                RateControl::Vbr => {
+                    let rc = &mut attr.rcAttr.attrRcMode.__bindgen_anon_1.attrVbr;
+                    rc.uMaxBitRate = max_bitrate;
+                    rc.uMaxPictureSize = max_pic_kbits;
+                }
+            }
             check(
                 "IMP_Encoder_CreateChn",
                 sys::IMP_Encoder_CreateChn(chn, &mut attr),

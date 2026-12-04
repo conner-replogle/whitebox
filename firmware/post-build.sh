@@ -18,15 +18,37 @@ die() { echo "whitebox post-build: $*" >&2; exit 1; }
 
 [ -s "$BIN" ] || die "$BIN missing: build it with cargo xtask firmware"
 
-# The daemon, its supervisor and its boot script.
+# The daemon, its supervisor, OTA flasher and boot script.
 install -D -m 0755 "$BIN" "$TARGET/usr/bin/whiteboxd"
 install -D -m 0755 "$ROOT/deploy/thingino/whitebox-supervise" "$TARGET/usr/sbin/whitebox-supervise"
+install -D -m 0755 "$ROOT/deploy/thingino/whitebox-ota-apply" "$TARGET/usr/sbin/whitebox-ota-apply"
 install -D -m 0755 "$ROOT/deploy/thingino/S95whitebox" "$TARGET/etc/init.d/S95whitebox"
 
 # Defaults; the camera's own files (identity, devices, prefs, token) are
 # created at runtime in the overlay and survive an OTA that keeps /overlay.
 install -d -m 0700 "$TARGET/etc/whitebox"
 install -m 0600 "$FW/whitebox.env" "$TARGET/etc/whitebox/env"
+# Kept outside /etc/whitebox so cfg-backup never overwrites it with an older
+# version across a full-image OTA migration.
+printf '%s\n' "${WHITEBOX_VERSION:-0.1.0}" > "$TARGET/etc/whitebox-version"
+chmod 0644 "$TARGET/etc/whitebox-version"
+
+# Preserve /etc/whitebox across full-image OTA layout migrations (cfg-backup
+# writes these to the 64 KiB backup MTD partition; S37cfg-autorestore restores
+# them before Wi-Fi and whiteboxd start).
+if [ -f "$TARGET/etc/cfg-backup.list" ] && ! grep -q '^/etc/whitebox$' "$TARGET/etc/cfg-backup.list"; then
+	printf '\n# Whitebox identity, paired devices, prefs and recording key\n/etc/whitebox\n' >> "$TARGET/etc/cfg-backup.list"
+fi
+grep -q '^/etc/whitebox$' "$TARGET/etc/cfg-backup.list" || die "/etc/cfg-backup.list: /etc/whitebox not added"
+
+# Motors: thingino reversed wyze_campan3's gpio_tilt phase order from
+# "59 61 62 63" to "63 62 61 59", which inverted vertical tilt (+tilt went down
+# instead of up, breaking PTZ, motion tracking and privacy mode). Keep the
+# original phase order so +tilt is up and 0 is the bottom/base on every unit.
+tjson="$TARGET/etc/thingino.json"
+[ -f "$tjson" ] || die "$tjson missing"
+sed -i 's/"gpio_tilt":[[:space:]]*"63 62 61 59"/"gpio_tilt": "59 61 62 63"/' "$tjson"
+grep -q '"gpio_tilt":[[:space:]]*"59 61 62 63"' "$tjson" || die "$tjson: gpio_tilt is not 59 61 62 63"
 
 # Button: a 5 s hold enters whitebox setup mode (thingino: forget Wi-Fi and
 # reboot); the 20 s hold still factory-resets (firstboot -f), which also
@@ -93,13 +115,14 @@ if [ -n "${WHITEBOX_WIFI_SSID:-}" ]; then
 fi
 
 # SSH: on by default (WB_SSH=1 in whitebox.env; devmode.rs leaves dropbear
-# and root's password alone). Root has no password (`*`: nothing matches; not
-# `!`, which dropbear treats as locked for keys too): get in with the key
-# `cargo xtask firmware` bakes in (WHITEBOX_SSH_KEY, default your
-# ~/.ssh/id_ed25519.pub), a password set on the setup hotspot's page, or
-# developer mode in the app (behind Face ID).
-sed -i 's/^root:[^:]*:/root:*:/' "$TARGET/etc/shadow"
-grep -q '^root:\*:' "$TARGET/etc/shadow" || die "/etc/shadow: root still has a password"
+# and root's password alone). Set root's default password to `root` (SHA-512)
+# so SSH password login works out of the box alongside any baked-in SSH key;
+# developer mode in the app can change or clear it later.
+root_hash=$(openssl passwd -6 root)
+awk -F: -v OFS=: -v h="$root_hash" '$1 == "root" { $2 = h } 1' "$TARGET/etc/shadow" > "$TARGET/etc/shadow.tmp"
+mv "$TARGET/etc/shadow.tmp" "$TARGET/etc/shadow"
+chmod 0600 "$TARGET/etc/shadow"
+grep -q '^root:\$6\$' "$TARGET/etc/shadow" || die "/etc/shadow: root password not set"
 grep -q '^DAEMON_ARGS="-k -K 300 -R"$' "$TARGET/etc/init.d/S30dropbear" ||
 	die "S30dropbear: DAEMON_ARGS not as expected (passwords must be allowed for developer mode)"
 # The target dir persists across builds: a key from an earlier build must

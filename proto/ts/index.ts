@@ -18,6 +18,8 @@ export type { MotionSpan } from "./MotionSpan";
 export type { NightMode } from "./NightMode";
 export type { NotifyMode } from "./NotifyMode";
 export type { NotifySettings } from "./NotifySettings";
+export type { OtaRelease } from "./OtaRelease";
+export type { OtaStatus } from "./OtaStatus";
 export type { PendingJoin } from "./PendingJoin";
 export type { PresenceNote } from "./PresenceNote";
 export type { PtzState } from "./PtzState";

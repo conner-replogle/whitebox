@@ -22,9 +22,13 @@ use wb_core::{
 use wb_device_t31::PanV3;
 use wb_media::{now_ms, MediaFrame, MotionBookmark, Recorder};
 use wb_os::PollFd;
-use wb_proto::{CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, MotionSpan, NightMode, PtzState, RecordingSpan};
+use wb_proto::{
+    CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, MotionSpan, NightMode, OtaStatus, PtzState,
+    RecordingSpan,
+};
 
 use crate::motion::MotionCtl;
+use crate::ota::OtaConfig;
 use crate::peer::{Peer, PeerEvent};
 use crate::prefs::PrefsFile;
 use crate::playback::{Cmd, Feed, Item};
@@ -52,6 +56,8 @@ pub struct Options {
     pub prefs: PathBuf,
     /// A recording thumbnail this often (`None`: no thumbnails).
     pub thumbs_every: Option<Duration>,
+    /// GitHub Releases OTA configuration (`None`: OTA disabled).
+    pub ota: Option<OtaConfig>,
 }
 
 /// Describe an error without trusting its string fields. A loop error once
@@ -181,6 +187,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     crate::devmode::startup(prefs.prefs.dev_mode);
     // Results of work a control message started on another thread.
     let (late_tx, late_rx) = std::sync::mpsc::channel::<Late>();
+    let mut ota_status: Option<OtaStatus> = None;
     let mut night_mode = opts.night;
     let mut auto = AutoDayNight::new(AutoDayNightConfig::default(), DayNight::Day);
     if let Some(n) = cam.night() {
@@ -245,6 +252,13 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         p.send_control(&frame);
                     }
                 }
+                Late::Ota(status) => {
+                    let frame = ControlFrame::new(ControlMsg::OtaProgress { status: status.clone() });
+                    ota_status = Some(status);
+                    for p in peers.iter_mut() {
+                        p.send_control(&frame);
+                    }
+                }
                 Late::StunAddr(addr) => {
                     stun_resolving = false;
                     stun_addr = addr;
@@ -272,7 +286,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             more_tx |= more;
             for ev in events.drain(..) {
                 match ev {
-                    PeerEvent::KeyframeRequest => want_idr = true,
+                    PeerEvent::KeyframeRequest => {
+                        want_idr = true;
+                        stats.plis += 1;
+                    }
                     PeerEvent::Control(data) => {
                         let ctx = Ctx {
                             rec_dir: opts.rec_dir.as_deref(),
@@ -283,6 +300,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             thumbs: thumb_server.as_ref().filter(|_| thumbnails),
                             late: &late_tx,
                             host_ip: host.ip(),
+                            ota: opts.ota.as_ref(),
+                            ota_status: ota_status.as_ref(),
                         };
                         let was_playing = peers[i].playback.is_some();
                         let was_private = prefs.prefs.privacy;
@@ -383,9 +402,11 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         }
         // Round sub-millisecond waits UP to 1 ms so poll() never busy-spins
         // with timeout 0 while waiting for a future timer (e.g. next_mic).
+        // When pacing a multi-chunk keyframe (more_tx), give the 2.4 GHz Wi-Fi
+        // TX queue 2 ms to drain between 16-packet chunks.
         let wait_dur = next_wake.saturating_duration_since(Instant::now());
         let mut wait = if more_tx {
-            1
+            2
         } else if wait_dur.is_zero() {
             0
         } else {
@@ -515,6 +536,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             &scratch
                         }
                     };
+                    if frame.is_keyframe() {
+                        stats.max_kf_bytes = stats.max_kf_bytes.max(data.len() as u64);
+                    }
                     if live {
                         let ts = MediaTime::new(pts_us * 9 / 100, Frequency::NINETY_KHZ);
                         for p in peers.iter_mut() {
@@ -920,6 +944,10 @@ struct Ctx<'a> {
     late: &'a std::sync::mpsc::Sender<Late>,
     /// Cached local IP address of the camera.
     host_ip: IpAddr,
+    /// GitHub Releases OTA configuration.
+    ota: Option<&'a OtaConfig>,
+    /// Last reported OTA status, if any.
+    ota_status: Option<&'a OtaStatus>,
 }
 
 /// Sent back to the media loop by work a control message started elsewhere.
@@ -928,6 +956,8 @@ enum Late {
     DevMode(bool),
     /// A reply for the viewer with this session (if it is still connected).
     Reply { session: String, frame: Box<ControlFrame> },
+    /// OTA status changed: store and broadcast to every connected viewer.
+    Ota(OtaStatus),
     /// Background DNS resolution of the STUN server completed.
     StunAddr(Option<SocketAddr>),
 }
@@ -1049,6 +1079,9 @@ fn control(
                 dev_mode: prefs.prefs.dev_mode,
                 ssh_address: prefs.prefs.dev_mode.then(|| ctx.host_ip.to_string()),
                 name: Some(trust.lock().unwrap_or_else(|p| p.into_inner()).name().to_string()),
+                firmware: Some(crate::ota::installed_version()),
+                ota_repo: ctx.ota.filter(|_| crate::ota::is_supported()).map(|c| c.repo.clone()),
+                ota: ctx.ota_status.cloned(),
             };
             vec![ControlFrame::reply_to(id, ControlMsg::State { state })]
         }
@@ -1184,6 +1217,42 @@ fn control(
             // Answered when it has taken effect (Late::Reply).
             Vec::new()
         }
+        ControlMsg::CheckUpdate => {
+            let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);
+            if !owner {
+                return fail(ErrorCode::Unauthorized, "only an owner device can do that".into());
+            }
+            let Some(ota_cfg) = ctx.ota.cloned() else {
+                return fail(ErrorCode::Unavailable, "OTA updates are disabled on this camera".into());
+            };
+            let (late, session) = (ctx.late.clone(), peer.session.clone());
+            crate::ota::check_in_background(ota_cfg, move |r| {
+                let frame = match r {
+                    Ok((current, available, up_to_date)) => {
+                        ControlFrame::reply_to(id, ControlMsg::UpdateInfo { current, available, up_to_date })
+                    }
+                    Err(e) => ControlFrame::err(id, ErrorCode::Internal, e),
+                };
+                let _ = late.send(Late::Reply { session, frame: Box::new(frame) });
+            });
+            Vec::new()
+        }
+        ControlMsg::StartUpdate { tag } => {
+            let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);
+            if !owner {
+                return fail(ErrorCode::Unauthorized, "only an owner device can do that".into());
+            }
+            let Some(ota_cfg) = ctx.ota.cloned() else {
+                return fail(ErrorCode::Unavailable, "OTA updates are disabled on this camera".into());
+            };
+            let late = ctx.late.clone();
+            match crate::ota::start_in_background(ota_cfg, tag, move |status| {
+                let _ = late.send(Late::Ota(status));
+            }) {
+                Ok(()) => ok(),
+                Err(e) => fail(ErrorCode::Busy, e),
+            }
+        }
         // Camera → viewer messages or newer types: not requests we serve.
         _ => fail(ErrorCode::BadRequest, "not a request".into()),
     }
@@ -1230,6 +1299,10 @@ struct Stats {
     max_pass: Duration,
     /// UDP sends that failed (packets lost at the camera) since the last report.
     tx_errors: u64,
+    /// Keyframe requests (PLI/FIR) received from viewers since the last report.
+    plis: u64,
+    /// Largest video keyframe size seen since the last report.
+    max_kf_bytes: u64,
 }
 
 /// Wall time of a loop pass minus what it spent waiting in poll (consumed).
@@ -1239,7 +1312,17 @@ fn busy_since(start: Instant, now: Instant, poll_wait: &mut Duration) -> Duratio
 
 impl Stats {
     fn new() -> Self {
-        Self { since: Instant::now(), cpu0: wb_os::process_cpu_time(), frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO, tx_errors: 0 }
+        Self {
+            since: Instant::now(),
+            cpu0: wb_os::process_cpu_time(),
+            frames: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            max_pass: Duration::ZERO,
+            tx_errors: 0,
+            plis: 0,
+            max_kf_bytes: 0,
+        }
     }
 
     fn note_pass(&mut self, busy: Duration) {
@@ -1266,16 +1349,28 @@ impl Stats {
             )
         });
         log::info!(
-            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | viewers {} ({} playing) | tx {:.0} kbps ({} lost) rx {:.0} kbps{rec_line}",
+            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | kf max {} KB | pli {} | viewers {} ({} playing) | tx {:.0} kbps ({} lost) rx {:.0} kbps{rec_line}",
             (cpu - self.cpu0).as_secs_f64() / secs * 100.0,
             self.frames as f64 / secs,
             self.max_pass.as_millis(),
+            self.max_kf_bytes / 1024,
+            self.plis,
             peers.iter().filter(|p| p.connected).count(),
             peers.iter().filter(|p| p.playback.is_some()).count(),
             self.tx_bytes as f64 * 8.0 / 1000.0 / secs,
             self.tx_errors,
             self.rx_bytes as f64 * 8.0 / 1000.0 / secs,
         );
-        *self = Self { since: now, cpu0: cpu, frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO, tx_errors: 0 };
+        *self = Self {
+            since: now,
+            cpu0: cpu,
+            frames: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            max_pass: Duration::ZERO,
+            tx_errors: 0,
+            plis: 0,
+            max_kf_bytes: 0,
+        };
     }
 }

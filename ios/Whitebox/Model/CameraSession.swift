@@ -69,6 +69,8 @@ final class CameraSession: Identifiable {
     private(set) var stats: StreamStats?
     private(set) var viewers: Viewers?
     private(set) var pendingJoins: [PendingJoin] = []
+    /// Live progress of an OTA firmware update on the camera, if active or failed.
+    private(set) var otaStatus: OtaStatus?
     /// This device was removed from the camera.
     private(set) var revoked = false
     /// Bumped when the shown video track changes (so views re-bind).
@@ -499,6 +501,9 @@ final class CameraSession: Identifiable {
                 setBoxes([])
             }
         case .joinRequest(let r): addPending(r)
+        case .otaProgress(let s):
+            otaStatus = s
+            state?.ota = s
         default: break
         }
     }
@@ -548,6 +553,7 @@ final class CameraSession: Identifiable {
     func refreshState() async {
         if case .state(let s)? = await run(.getState) {
             state = s
+            if let o = s.ota { otaStatus = o }
             if let n = s.name, pendingName == nil { applyName(n) }
             viewers = Viewers(live: Int(s.viewers) - Int(s.playbackViewers), playback: Int(s.playbackViewers))
         }
@@ -646,6 +652,28 @@ final class CameraSession: Identifiable {
     func setDevMode(_ on: Bool, password: String?) async throws {
         _ = try await request(.setDevMode(on: on, password: on ? password : nil))
         await refreshState()
+    }
+
+    struct UpdateCheck: Equatable {
+        var current: String
+        var available: OtaRelease?
+        var upToDate: Bool
+    }
+
+    /// Ask the camera to check GitHub Releases for a signed firmware update (owner only).
+    func checkUpdate() async throws -> UpdateCheck {
+        let reply = try await request(.checkUpdate, timeout: 35)
+        guard case .updateInfo(let current, let available, let upToDate) = reply else {
+            throw CameraError.camera("Unexpected response from camera.")
+        }
+        return UpdateCheck(current: current, available: available, upToDate: upToDate)
+    }
+
+    /// Tell the camera to download, verify, flash and reboot into a signed GitHub Release (owner only;
+    /// the caller asks for Face ID first). Progress arrives via `otaStatus`.
+    func startUpdate(tag: String? = nil) async throws {
+        otaStatus = .checking
+        _ = try await request(.startUpdate(tag: tag), timeout: 15)
     }
 
     /// Motion tracking: the camera turns to follow what moves.

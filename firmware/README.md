@@ -50,9 +50,28 @@ still has the symbols it needs, and the image suits wyze-v3-ota.
   writes `autoupdate-full.done`), or `sysupgrade -x <image>` on the camera.
   Both write the whole flash: identity, pairing and Wi-Fi are erased.
 
+## OTA updates (GitHub Releases)
+
+* `cargo xtask firmware` fixes `ROOTFS_PARTITION_KB=10240` (10 MiB rootfs,
+  4 MiB `/overlay` data), so normal OTA updates flash only `rootfs` (and
+  `kernel` if changed) in place without touching the bootloader or `/overlay`
+  (Wi-Fi, identity, paired devices, prefs and recording key stay intact).
+* Older cameras with a dynamic rootfs layout automatically perform a
+  config-preserving full migration (`cfg-backup` saves `/etc/whitebox` +
+  Wi-Fi to the 64 KiB `backup` partition and restores on first boot).
+* Releases are signed offline with ECDSA P-256 (`firmware/ota-signing.pub`
+  is baked into `whiteboxd`; private key in `~/.config/whitebox/ota-signing.key`):
+
+```sh
+cargo xtask ota-keygen                           # once: create keypair
+cargo xtask release v0.2.0 --notes "Release..."  # build, sign, publish to GitHub Releases
+```
+
+* In the iOS app, owners can open **••• → Software Update** on a camera to
+  check GitHub Releases and install updates (behind Face ID) with live
+  download, verification and flash progress.
+
 ## Not done yet
 
 * The relay must run a Worker with identity sign-in (web/) for a fresh camera
   to reach it.
-* OTA updates that keep `/overlay` need a fixed partition layout
-  (`ROOTFS_PARTITION_KB`); today the rootfs partition is sized to the build.

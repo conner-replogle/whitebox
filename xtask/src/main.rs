@@ -31,6 +31,10 @@ const TOOLCHAIN_DIR: &str = ".toolchain/mipsel-thingino-linux-uclibc_sdk-buildro
 /// The thingino commit the firmware is built from (and tested on).
 const THINGINO_REV: &str = "00414a19d";
 const THINGINO_CAMERA: &str = "wyze_campan3_t31x_gc2053_atbm6031";
+/// Fixed rootfs partition size (KiB, 64 KiB-aligned) so OTA updates can flash
+/// kernel + rootfs in place without moving `/overlay` (`data`, 4096 KiB).
+const ROOTFS_PARTITION_KB: u32 = 10240;
+const OTA_REPO: &str = "conner-replogle/whitebox-wyze";
 const HEADERS_REPO: &str = "https://github.com/gtxaspec/ingenic-headers.git";
 
 fn main() {
@@ -98,13 +102,15 @@ fn main() {
             rest.first().map_or(default_host.as_str(), String::as_str),
             rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(70),
         ),
-        "firmware" => firmware(),
+        "firmware" => firmware(None),
+        "ota-keygen" => ota_keygen(rest.first().map(String::as_str)),
+        "release" => release(rest),
         _ => usage(),
     }
 }
 
 fn usage() -> ! {
-    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|bench|stop-stock|proto|firmware] ...  (see xtask/src/main.rs)");
+    eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|bench|stop-stock|proto|firmware|ota-keygen|release] ...  (see xtask/src/main.rs)");
     exit(2)
 }
 
@@ -252,8 +258,13 @@ fn deploy(bin: &str, host: &str) {
 /// Pan v3 with whiteboxd in the rootfs and nothing else listening, then check
 /// what the build can't: the SD clock override took, and the libimp in the
 /// image is the one whiteboxd was linked against.
-fn firmware() {
+fn firmware(version_override: Option<&str>) {
     let root = workspace_root();
+    let version = version_override
+        .map(str::to_string)
+        .or_else(|| std::env::var("WHITEBOX_VERSION").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(default_firmware_version);
+    println!("[xtask] firmware version: {version}");
     let thingino = std::env::var("THINGINO_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| root.parent().unwrap().join("thingino-firmware"));
@@ -328,9 +339,11 @@ fn firmware() {
         .env("GROUP", "exp")
         .env("CAMERA", THINGINO_CAMERA)
         .env("WORKFLOW", "1")
+        .env("ROOTFS_PARTITION_KB", ROOTFS_PARTITION_KB.to_string())
         .env("THINGINO_USER_DIR", &user)
         .env("WHITEBOX_ROOT", &root)
-        .env("WHITEBOX_THINGINO", &thingino);
+        .env("WHITEBOX_THINGINO", &thingino)
+        .env("WHITEBOX_VERSION", &version);
     // SSH key for the image: WHITEBOX_SSH_KEY, else ~/.ssh/id_ed25519.pub;
     // "none" for no key.
     let key = match std::env::var("WHITEBOX_SSH_KEY") {
@@ -420,13 +433,232 @@ fn firmware() {
         eprintln!("[xtask] {} is not a 16 MiB image with squashfs at 0x200000: wyze-v3-ota can't install it", image.display());
         exit(1);
     }
-    println!("[xtask] SD clock 24 MHz, libimp matches .sdk, libalog has {from_alog:?}");
+    let rootfs_len = std::fs::metadata(out.join("images/rootfs.squashfs")).map(|m| m.len()).unwrap_or(0);
+    let max_rootfs = u64::from(ROOTFS_PARTITION_KB) * 1024;
+    if rootfs_len == 0 || rootfs_len > max_rootfs {
+        eprintln!("[xtask] rootfs.squashfs ({rootfs_len} B) does not fit in ROOTFS_PARTITION_KB={ROOTFS_PARTITION_KB} ({max_rootfs} B)");
+        exit(1);
+    }
+    let tjson = std::fs::read_to_string(out.join("target/etc/thingino.json")).unwrap_or_default();
+    if !tjson.contains("\"gpio_tilt\": \"59 61 62 63\"") {
+        eprintln!("[xtask] target/etc/thingino.json does not have gpio_tilt = \"59 61 62 63\"");
+        exit(1);
+    }
+    println!("[xtask] SD clock 24 MHz, tilt phases 59 61 62 63, rootfs {rootfs_len}/{max_rootfs} B, libimp matches .sdk, libalog has {from_alog:?}");
     println!("[xtask] stock Wyze -> whitebox: wyze-v3-ota flash --image {} (no --ssid/--psk: Wi-Fi comes from the setup code)", image.display());
     println!("[xtask] images:");
     let _ = Command::new("sh")
         .arg("-c")
-        .arg(format!("ls -l {}/images/*.bin; true", out.display()))
+        .arg(format!("ls -l {}/images/*.bin {0}/images/uImage {0}/images/rootfs.squashfs; true", out.display()))
         .status();
+}
+
+fn default_firmware_version() -> String {
+    Command::new("git")
+        .args(["describe", "--tags", "--always", "--dirty"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0.1.0".into())
+}
+
+fn default_ota_key_path() -> PathBuf {
+    if let Ok(p) = std::env::var("WB_OTA_SIGNING_KEY") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".config/whitebox/ota-signing.key")
+}
+
+/// Generate a P-256 release signing keypair (or print the existing public key).
+/// Private key lives outside the repo (`~/.config/whitebox/ota-signing.key`,
+/// mode 0600); public key is committed at `firmware/ota-signing.pub`.
+fn ota_keygen(key_arg: Option<&str>) {
+    let root = workspace_root();
+    let key_path = key_arg.map(PathBuf::from).unwrap_or_else(default_ota_key_path);
+    let pub_path = root.join("firmware/ota-signing.pub");
+    let key = if key_path.exists() {
+        println!("[xtask] loading existing OTA signing key from {}", key_path.display());
+        wb_trust::ota::OtaSigningKey::load(&key_path).unwrap_or_else(|e| {
+            eprintln!("[xtask] load {}: {e}", key_path.display());
+            exit(1);
+        })
+    } else {
+        let k = wb_trust::ota::OtaSigningKey::generate();
+        k.save(&key_path).unwrap_or_else(|e| {
+            eprintln!("[xtask] save {}: {e}", key_path.display());
+            exit(1);
+        });
+        println!("[xtask] generated new OTA signing key at {} (keep this private & backed up!)", key_path.display());
+        k
+    };
+    let pub_b64u = key.pub_key_b64u();
+    std::fs::write(&pub_path, format!("{pub_b64u}\n")).unwrap_or_else(|e| {
+        eprintln!("[xtask] write {}: {e}", pub_path.display());
+        exit(1);
+    });
+    println!("[xtask] wrote public key to {}", pub_path.display());
+    println!("[xtask] pubkey: {pub_b64u}");
+}
+
+/// Build, sign and publish a GitHub Release for Whitebox OTA updates:
+///   cargo xtask release <tag> [--notes "..."] [--draft] [--no-push] [--skip-build]
+fn release(args: &[String]) {
+    let mut tag: Option<String> = None;
+    let mut notes: Option<String> = None;
+    let mut draft = false;
+    let mut no_push = false;
+    let mut skip_build = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--draft" => draft = true,
+            "--no-push" => no_push = true,
+            "--skip-build" => skip_build = true,
+            "--notes" => {
+                i += 1;
+                notes = Some(args.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("[xtask] --notes requires a value");
+                    exit(2);
+                }));
+            }
+            s if s.starts_with('-') => {
+                eprintln!("[xtask] unknown option: {s}");
+                exit(2);
+            }
+            s if tag.is_none() => tag = Some(s.to_string()),
+            s => {
+                eprintln!("[xtask] unexpected argument: {s}");
+                exit(2);
+            }
+        }
+        i += 1;
+    }
+    let Some(tag) = tag else {
+        eprintln!("usage: cargo xtask release <tag> [--notes \"...\"] [--draft] [--no-push] [--skip-build]");
+        exit(2);
+    };
+    if !wb_trust::ota::is_valid_tag(&tag) {
+        eprintln!("[xtask] invalid release tag: {tag:?}");
+        exit(2);
+    }
+
+    let root = workspace_root();
+    let key_path = default_ota_key_path();
+    let pub_path = root.join("firmware/ota-signing.pub");
+    let key = wb_trust::ota::OtaSigningKey::load(&key_path).unwrap_or_else(|e| {
+        eprintln!("[xtask] cannot load OTA signing key at {} ({e}); run `cargo xtask ota-keygen` first", key_path.display());
+        exit(1);
+    });
+    let repo_pub = std::fs::read_to_string(&pub_path).unwrap_or_else(|e| {
+        eprintln!("[xtask] cannot read {} ({e}); run `cargo xtask ota-keygen` first", pub_path.display());
+        exit(1);
+    });
+    if repo_pub.trim() != key.pub_key_b64u() {
+        eprintln!("[xtask] {} does not match signing key {}", pub_path.display(), key_path.display());
+        exit(1);
+    }
+
+    if !skip_build {
+        firmware(Some(&tag));
+    }
+
+    let thingino = std::env::var("THINGINO_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.parent().unwrap().join("thingino-firmware"));
+    let images = thingino.join(format!("output/master/{THINGINO_CAMERA}-3.10.14-uclibc/images"));
+    let stage = root.join("target/release-ota").join(&tag);
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).expect("stage dir");
+
+    let full_name = format!("whitebox-pan3-{tag}.bin");
+    let kernel_name = format!("whitebox-pan3-{tag}-kernel.uimage");
+    let rootfs_name = format!("whitebox-pan3-{tag}-rootfs.squashfs");
+
+    let copy_asset = |src: PathBuf, name: &str| -> wb_trust::ota::ReleaseAsset {
+        let dst = stage.join(name);
+        std::fs::copy(&src, &dst).unwrap_or_else(|e| {
+            eprintln!("[xtask] copy {} -> {}: {e}", src.display(), dst.display());
+            exit(1);
+        });
+        let size = std::fs::metadata(&dst).expect("metadata").len();
+        let sha256 = wb_trust::ota::sha256_file(&dst).unwrap_or_else(|e| {
+            eprintln!("[xtask] sha256 {}: {e}", dst.display());
+            exit(1);
+        });
+        wb_trust::ota::ReleaseAsset { asset: name.to_string(), size, sha256 }
+    };
+
+    let full = copy_asset(images.join(format!("thingino-{THINGINO_CAMERA}.bin")), &full_name);
+    let kernel = copy_asset(images.join("uImage"), &kernel_name);
+    let rootfs = copy_asset(images.join("rootfs.squashfs"), &rootfs_name);
+
+    let published_at = Command::new("date")
+        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let manifest = wb_trust::ota::ReleaseManifest {
+        version: tag.clone(),
+        camera: wb_trust::ota::PAN3_CAMERA.into(),
+        published_at,
+        notes: notes.clone(),
+        rootfs_partition_kb: ROOTFS_PARTITION_KB,
+        full,
+        kernel,
+        rootfs,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("manifest json");
+    let sig_b64u = key.sign_manifest(&manifest_bytes);
+
+    // Self-verify against the baked-in public key before uploading anything.
+    wb_trust::ota::verify_manifest(repo_pub.trim(), &manifest_bytes, &sig_b64u, wb_trust::ota::PAN3_CAMERA)
+        .unwrap_or_else(|e| {
+            eprintln!("[xtask] manifest self-verification failed: {e}");
+            exit(1);
+        });
+
+    let manifest_path = stage.join(wb_trust::ota::MANIFEST_ASSET);
+    let sig_path = stage.join(wb_trust::ota::SIGNATURE_ASSET);
+    std::fs::write(&manifest_path, &manifest_bytes).expect("write manifest");
+    std::fs::write(&sig_path, format!("{sig_b64u}\n")).expect("write sig");
+
+    println!("[xtask] staged signed release in {}:", stage.display());
+    for f in [&full_name, &kernel_name, &rootfs_name, wb_trust::ota::MANIFEST_ASSET, wb_trust::ota::SIGNATURE_ASSET] {
+        let len = std::fs::metadata(stage.join(f)).map(|m| m.len()).unwrap_or(0);
+        println!("  {f} ({len} bytes)");
+    }
+
+    if no_push {
+        println!("[xtask] --no-push set; skipping `gh release create`");
+        return;
+    }
+
+    let repo = std::env::var("WB_OTA_REPO").unwrap_or_else(|_| OTA_REPO.into());
+    let mut gh = Command::new("gh");
+    gh.args(["release", "create", &tag, "--repo", &repo, "--title", &format!("Whitebox {tag}")]);
+    if draft {
+        gh.arg("--draft");
+    }
+    if let Some(n) = &notes {
+        gh.args(["--notes", n]);
+    } else {
+        gh.arg("--generate-notes");
+    }
+    for f in [&full_name, &kernel_name, &rootfs_name, wb_trust::ota::MANIFEST_ASSET, wb_trust::ota::SIGNATURE_ASSET] {
+        gh.arg(stage.join(f));
+    }
+    if !gh.status().is_ok_and(|s| s.success()) {
+        eprintln!("[xtask] gh release create failed");
+        exit(1);
+    }
+    println!("[xtask] published GitHub Release {tag} on {repo}");
 }
 
 /// Install whiteboxd as the boot service. Also points the button's 5-second

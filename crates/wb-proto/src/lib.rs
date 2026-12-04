@@ -542,6 +542,16 @@ pub enum ControlMsg {
     /// [`check_camera_name`]). Kept across restarts; every connected viewer
     /// is told with [`ControlMsg::Name`].
     SetName { name: String },
+    /// Owner only: check GitHub Releases for a signed firmware update
+    /// (answered with [`ControlMsg::UpdateInfo`]).
+    CheckUpdate,
+    /// Owner only: download, verify, flash and reboot into a signed GitHub
+    /// Release (`tag`, or the latest release when omitted). Acknowledged once
+    /// started; progress follows as [`ControlMsg::OtaProgress`] to every viewer.
+    StartUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
     /// Recording thumbnails near these wall times (ms; at most
     /// [`MAX_THUMBS`]). Acknowledged at once; one [`ThumbReply`] per time then
     /// follows on the `thumbs` data channel, in order. A newer request from
@@ -606,6 +616,15 @@ pub enum ControlMsg {
     },
     /// Pushed to connected owners when a device asks to join.
     JoinRequest { request: PendingJoin },
+    /// Answer to [`ControlMsg::CheckUpdate`].
+    UpdateInfo {
+        current: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        available: Option<OtaRelease>,
+        up_to_date: bool,
+    },
+    /// Pushed to every connected viewer as an OTA update progresses.
+    OtaProgress { status: OtaStatus },
 
     #[serde(other)]
     Unknown,
@@ -662,6 +681,49 @@ pub struct CameraState {
     /// The camera's name ([`ControlMsg::SetName`]); absent from older cameras.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Installed firmware version/tag (from `/etc/whitebox-version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<String>,
+    /// GitHub `owner/repo` used for signed OTA updates; absent if OTA is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ota_repo: Option<String>,
+    /// Current OTA update status, when an update is running or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ota: Option<OtaStatus>,
+}
+
+/// A verified GitHub Release ready for the camera to install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct OtaRelease {
+    pub tag: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub size: u64,
+    /// True when the camera's current rootfs partition is smaller than the
+    /// release's squashfs, so it will perform a config-preserving full flash.
+    #[serde(default)]
+    pub layout_migration: bool,
+}
+
+/// Progress of an OTA firmware update on the camera.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum OtaStatus {
+    Idle,
+    Checking,
+    Downloading { tag: String, percent: u8 },
+    Verifying { tag: String },
+    Flashing { tag: String },
+    Rebooting { tag: String },
+    Failed { message: String },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

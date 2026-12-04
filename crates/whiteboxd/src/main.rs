@@ -19,6 +19,7 @@ mod devmode;
 mod media;
 mod motion;
 mod notify;
+mod ota;
 mod peer;
 mod playback;
 mod prefs;
@@ -140,6 +141,7 @@ impl Settings {
                 prefs: env("WB_PREFS").unwrap_or_else(|| "/etc/whitebox/prefs.json".into()).into(),
                 // Recording thumbnails (scrubbing, motion events, alert pictures); WB_THUMB_SECS=0: off.
                 thumbs_every: Some(num("WB_THUMB_SECS", 10)).filter(|&n| n > 0).map(Duration::from_secs),
+                ota: ota::OtaConfig::from_env(rec.as_ref().map(|r| r.dir.clone())),
             },
             rec,
         })

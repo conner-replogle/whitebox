@@ -57,10 +57,13 @@ impl Peer {
             .clear_codecs()
             .enable_h264(true)
             .enable_opus(true, false)
-            // Camera never receives video; trim unused RX reorder buffer and
-            // cap NACK history to ~1 s of 1080p (~256 packets) to save RAM.
+            // Camera never receives video; trim unused RX reorder buffer, but
+            // keep ~3-4 s of video NACK/RTX history (1024 pkts, ~1.2 MB) so
+            // lost keyframe/P-frame packets over 2.4 GHz Wi-Fi are recovered
+            // by NACK instead of stalling iOS VideoToolbox at 0 fps until the
+            // next IDR (256 pkts evicted a 170-pkt keyframe in ~300 ms).
             .set_reordering_size_video(0)
-            .set_send_buffer_video(256)
+            .set_send_buffer_video(1024)
             .build(Instant::now())
     }
 
@@ -98,10 +101,10 @@ impl Peer {
     }
 
     /// Maximum UDP datagrams transmitted per viewer per loop pass.
-    /// Normal P-frames (6–10 pkts) finish in one pass; huge 200+ pkt keyframes
-    /// yield every ~8 ms so control pings, NACKs, talkback, and Wi-Fi TX queues
-    /// aren't stalled for 55–115 ms in a single burst.
-    const MAX_TX_PER_PASS: usize = 32;
+    /// Keeps each pass under ~15 ms on the single MIPS32 core (well below one
+    /// 33 ms video frame) and paces keyframe bursts over the 2.4 GHz Wi-Fi
+    /// SDIO queue so RTCP NACKs/PLIs, talkback, and control stay responsive.
+    const MAX_TX_PER_PASS: usize = 16;
 
     /// Drain str0m: send up to `MAX_TX_PER_PASS` UDP transmits directly (zero
     /// intermediate copies) and collect non-transmit events. Returns
