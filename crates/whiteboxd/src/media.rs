@@ -270,120 +270,136 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         }
 
         // 1. Drain every viewer: transmits (bounded per pass), events, next timeout.
+        //    If control handlers queue replies (or a control channel opens and pushes
+        //    initial state), run one immediate flush pass so replies go out to UDP
+        //    right away without discarding any events produced during the flush.
         let mut next_wake = now + Duration::from_millis(500);
         let mut more_tx = false;
-        let mut replied = false;
-        let mut gone = Vec::new();
-        let mut revoked: Vec<String> = Vec::new();
-        let mut want_idr = false;
-        let mut wake_sig = false;
-        for i in 0..peers.len() {
-            events.clear();
-            let (t, more) = peers[i].poll(&udp, &mut stats.tx_bytes, &mut stats.tx_errors, &mut events);
-            if let Some(t) = t {
-                next_wake = next_wake.min(t);
-            }
-            more_tx |= more;
-            for ev in events.drain(..) {
-                match ev {
-                    PeerEvent::KeyframeRequest => {
-                        want_idr = true;
-                        stats.plis += 1;
-                    }
-                    PeerEvent::Control(data) => {
-                        let ctx = Ctx {
-                            rec_dir: opts.rec_dir.as_deref(),
-                            rec_key: opts.rec_key.as_ref(),
-                            rec: rec.as_ref(),
-                            viewers: ViewerCounts::of(&peers),
-                            recording: rec.is_some(),
-                            thumbs: thumb_server.as_ref().filter(|_| thumbnails),
-                            late: &late_tx,
-                            host_ip: host.ip(),
-                            ota: opts.ota.as_ref(),
-                            ota_status: ota_status.as_ref(),
-                        };
-                        let was_playing = peers[i].playback.is_some();
-                        let was_private = prefs.prefs.privacy;
-                        let was_named = prefs.prefs.name.clone();
-                        let mut actions = Vec::new();
-                        let replies =
-                            control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &mut motion, &mut prefs, &ctx, &trust, &mut actions, &mut wake_sig, &data);
-                        for r in replies {
-                            peers[i].send_control(&r);
-                            replied = true;
-                        }
-                        if prefs.prefs.privacy != was_private {
-                            privacy_changed(prefs.prefs.privacy, &mut cam, night_mode, &mut auto, &mut motion, &mut peers);
-                            // Live viewers and the next segment start on a keyframe.
-                            want_idr |= !prefs.prefs.privacy;
-                        }
-                        if prefs.prefs.name != was_named {
-                            if let Some(name) = prefs.prefs.name.clone() {
-                                let msg = ControlFrame::new(ControlMsg::Name { name });
-                                for p in peers.iter_mut() {
-                                    p.send_control(&msg);
-                                }
-                            }
-                        }
-                        for a in &actions {
-                            if let Action::Revoked(id) = a {
-                                revoked.push(id.clone());
-                            }
-                        }
-                        actions.retain(|a| !matches!(a, Action::Revoked(_) | Action::JoinRequested(_)));
-                        if !actions.is_empty() {
-                            sig.send(FromMedia::Actions(actions));
-                        }
-                        // A viewer back from playback needs a keyframe to resume live. Only
-                        // then: forcing one on every control message (state polls, PTZ
-                        // clicks) multiplied the bitrate and caused loss under load.
-                        want_idr |= was_playing && peers[i].playback.is_none();
-                    }
-                    PeerEvent::TalkAudio(packet) => {
-                        if talk_since.is_none() {
-                            log::info!("talk: audio from {} started", peers[i].session);
-                            talk_since = Some(now);
-                        }
-                        talk_last = now;
-                        if let (Some(dec), Some(spk)) = (talk.as_mut(), cam.speaker()) {
-                            if let Ok(n) = dec.decode(Some(&packet), &mut pcm_buf) {
-                                // Never block the loop on the speaker; drop if it's full.
-                                let _ = spk.write(&pcm_buf[..n], false);
-                            }
-                        }
-                    }
-                    PeerEvent::Gone => gone.push(i),
-                }
-            }
-        }
-        if wake_sig {
-            sig.wake();
-        }
-        // A viewer can report Gone more than once in one poll (ICE Disconnected,
-        // then Closed or an rtc error): removing its index twice panicked.
-        // Indices were pushed in ascending order, so duplicates are adjacent.
-        gone.dedup();
-        for i in gone.into_iter().rev() {
-            let p = peers.remove(i);
-            log::info!("media: viewer {} left ({} remaining)", p.session, peers.len());
-        }
-        drop_revoked(&mut peers, &revoked);
-        if want_idr {
-            if let Some(v) = cam.video() {
-                let _ = v.request_keyframe();
-            }
-        }
-        // If control handlers queued replies, flush them out to UDP immediately
-        // before sleeping in poll() so control RTT doesn't wait a full tick.
-        if replied {
-            for p in peers.iter_mut() {
+        for pass in 0..2 {
+            let mut replied = false;
+            let mut gone = Vec::new();
+            let mut revoked: Vec<String> = Vec::new();
+            let mut want_idr = false;
+            let mut wake_sig = false;
+            for i in 0..peers.len() {
                 events.clear();
-                let (t, more) = p.poll(&udp, &mut stats.tx_bytes, &mut stats.tx_errors, &mut events);
+                let (t, more) = peers[i].poll(&udp, &mut stats.tx_bytes, &mut stats.tx_errors, &mut events);
                 if let Some(t) = t {
                     next_wake = next_wake.min(t);
                 }
                 more_tx |= more;
+                for ev in events.drain(..) {
+                    match ev {
+                        PeerEvent::KeyframeRequest => {
+                            want_idr = true;
+                            stats.plis += 1;
+                        }
+                        PeerEvent::ControlOpen => {
+                            let ctx = Ctx {
+                                rec_dir: opts.rec_dir.as_deref(),
+                                rec_key: opts.rec_key.as_ref(),
+                                rec: rec.as_ref(),
+                                viewers: ViewerCounts::of(&peers),
+                                recording: rec.is_some(),
+                                thumbs: thumb_server.as_ref().filter(|_| thumbnails),
+                                late: &late_tx,
+                                host_ip: host.ip(),
+                                ota: opts.ota.as_ref(),
+                                ota_status: ota_status.as_ref(),
+                            };
+                            let state = build_state(&mut cam, night_mode, &motion, &prefs, &ctx, &trust);
+                            peers[i].send_control(&ControlFrame::new(ControlMsg::State { state }));
+                            replied = true;
+                        }
+                        PeerEvent::Control(data) => {
+                            let ctx = Ctx {
+                                rec_dir: opts.rec_dir.as_deref(),
+                                rec_key: opts.rec_key.as_ref(),
+                                rec: rec.as_ref(),
+                                viewers: ViewerCounts::of(&peers),
+                                recording: rec.is_some(),
+                                thumbs: thumb_server.as_ref().filter(|_| thumbnails),
+                                late: &late_tx,
+                                host_ip: host.ip(),
+                                ota: opts.ota.as_ref(),
+                                ota_status: ota_status.as_ref(),
+                            };
+                            let was_playing = peers[i].playback.is_some();
+                            let was_private = prefs.prefs.privacy;
+                            let was_named = prefs.prefs.name.clone();
+                            let mut actions = Vec::new();
+                            let replies =
+                                control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &mut motion, &mut prefs, &ctx, &trust, &mut actions, &mut wake_sig, &data);
+                            for r in replies {
+                                peers[i].send_control(&r);
+                                replied = true;
+                            }
+                            if prefs.prefs.privacy != was_private {
+                                privacy_changed(prefs.prefs.privacy, &mut cam, night_mode, &mut auto, &mut motion, &mut peers);
+                                // Live viewers and the next segment start on a keyframe.
+                                want_idr |= !prefs.prefs.privacy;
+                            }
+                            if prefs.prefs.name != was_named {
+                                if let Some(name) = prefs.prefs.name.clone() {
+                                    let msg = ControlFrame::new(ControlMsg::Name { name });
+                                    for p in peers.iter_mut() {
+                                        p.send_control(&msg);
+                                    }
+                                }
+                            }
+                            for a in &actions {
+                                if let Action::Revoked(id) = a {
+                                    revoked.push(id.clone());
+                                }
+                            }
+                            actions.retain(|a| !matches!(a, Action::Revoked(_) | Action::JoinRequested(_)));
+                            if !actions.is_empty() {
+                                sig.send(FromMedia::Actions(actions));
+                            }
+                            // A viewer back from playback needs a keyframe to resume live. Only
+                            // then: forcing one on every control message (state polls, PTZ
+                            // clicks) multiplied the bitrate and caused loss under load.
+                            want_idr |= was_playing && peers[i].playback.is_none();
+                        }
+                        PeerEvent::TalkAudio(packet) => {
+                            if talk_since.is_none() {
+                                log::info!("talk: audio from {} started", peers[i].session);
+                                talk_since = Some(now);
+                            }
+                            talk_last = now;
+                            if let (Some(dec), Some(spk)) = (talk.as_mut(), cam.speaker()) {
+                                if let Ok(n) = dec.decode(Some(&packet), &mut pcm_buf) {
+                                    // Never block the loop on the speaker; drop if it's full.
+                                    let _ = spk.write(&pcm_buf[..n], false);
+                                }
+                            }
+                        }
+                        PeerEvent::Gone => gone.push(i),
+                    }
+                }
+            }
+            if wake_sig {
+                sig.wake();
+            }
+            // A viewer can report Gone more than once in one poll (ICE Disconnected,
+            // then Closed or an rtc error): removing its index twice panicked.
+            // Indices were pushed in ascending order, so duplicates are adjacent.
+            gone.dedup();
+            for i in gone.into_iter().rev() {
+                let p = peers.remove(i);
+                log::info!("media: viewer {} left ({} remaining)", p.session, peers.len());
+            }
+            drop_revoked(&mut peers, &revoked);
+            if want_idr {
+                if let Some(v) = cam.video() {
+                    let _ = v.request_keyframe();
+                }
+            }
+            if !replied {
+                break;
+            }
+            if pass == 1 {
+                more_tx = true;
             }
         }
         // Playback threads pace their own frames; drain them at least every 10 ms.
@@ -983,6 +999,44 @@ impl ViewerCounts {
     }
 }
 
+fn build_state(
+    cam: &mut PanV3,
+    night_mode: NightMode,
+    motion: &MotionCtl,
+    prefs: &PrefsFile,
+    ctx: &Ctx,
+    trust: &SharedTrust,
+) -> CameraState {
+    let ptz = cam.ptz().and_then(|p| p.position().ok()).map(|p| PtzState {
+        pan: p.pan,
+        tilt: p.tilt,
+        pan_max: p.pan_max,
+        tilt_max: p.tilt_max,
+    });
+    let night = match night_mode {
+        NightMode::Auto => Some(NightMode::Auto),
+        _ => cam.night().and_then(|n| n.mode()).map(|m| if m == DayNight::Night { NightMode::Night } else { NightMode::Day }),
+    };
+    CameraState {
+        version: format!("whiteboxd {}", env!("CARGO_PKG_VERSION")),
+        night,
+        ptz,
+        recording: ctx.recording,
+        talkback: cam.speaker().is_some(),
+        viewers: ctx.viewers.live.saturating_add(ctx.viewers.playback),
+        playback_viewers: ctx.viewers.playback,
+        tracking: (cam.ptz().is_some() && cam.motion().is_some()).then(|| motion.tracking()),
+        thumbnails: ctx.thumbs.is_some(),
+        privacy: prefs.prefs.privacy,
+        dev_mode: prefs.prefs.dev_mode,
+        ssh_address: prefs.prefs.dev_mode.then(|| ctx.host_ip.to_string()),
+        name: Some(trust.lock().unwrap_or_else(|p| p.into_inner()).name().to_string()),
+        firmware: Some(crate::ota::installed_version()),
+        ota_repo: ctx.ota.filter(|_| crate::ota::is_supported()).map(|c| c.repo.clone()),
+        ota: ctx.ota_status.cloned(),
+    }
+}
+
 /// Handle one control frame from a device; returns the frames to send back.
 /// Device-management commands add registry actions to `actions`.
 #[allow(clippy::too_many_arguments)]
@@ -1055,34 +1109,7 @@ fn control(
             n.set_mode(apply).map_or_else(|e| fail(ErrorCode::Internal, e.to_string()), |_| ok())
         }
         ControlMsg::GetState => {
-            let ptz = cam.ptz().and_then(|p| p.position().ok()).map(|p| PtzState {
-                pan: p.pan,
-                tilt: p.tilt,
-                pan_max: p.pan_max,
-                tilt_max: p.tilt_max,
-            });
-            let night = match *night_mode {
-                NightMode::Auto => Some(NightMode::Auto),
-                _ => cam.night().and_then(|n| n.mode()).map(|m| if m == DayNight::Night { NightMode::Night } else { NightMode::Day }),
-            };
-            let state = CameraState {
-                version: format!("whiteboxd {}", env!("CARGO_PKG_VERSION")),
-                night,
-                ptz,
-                recording: ctx.recording,
-                talkback: cam.speaker().is_some(),
-                viewers: ctx.viewers.live.saturating_add(ctx.viewers.playback),
-                playback_viewers: ctx.viewers.playback,
-                tracking: (cam.ptz().is_some() && cam.motion().is_some()).then(|| motion.tracking()),
-                thumbnails: ctx.thumbs.is_some(),
-                privacy: prefs.prefs.privacy,
-                dev_mode: prefs.prefs.dev_mode,
-                ssh_address: prefs.prefs.dev_mode.then(|| ctx.host_ip.to_string()),
-                name: Some(trust.lock().unwrap_or_else(|p| p.into_inner()).name().to_string()),
-                firmware: Some(crate::ota::installed_version()),
-                ota_repo: ctx.ota.filter(|_| crate::ota::is_supported()).map(|c| c.repo.clone()),
-                ota: ctx.ota_status.cloned(),
-            };
+            let state = build_state(cam, *night_mode, motion, prefs, ctx, trust);
             vec![ControlFrame::reply_to(id, ControlMsg::State { state })]
         }
         ControlMsg::ListRecordings { from_ms, to_ms } => {

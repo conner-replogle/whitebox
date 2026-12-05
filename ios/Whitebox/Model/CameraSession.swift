@@ -55,6 +55,9 @@ final class CameraSession: Identifiable {
     private(set) var online: Bool?
     private(set) var mode: Mode = .live
     private(set) var state: CameraState?
+    /// Remembered per camera so movement controls show immediately on reopen instead
+    /// of waiting for the first `GetState` round-trip over SCTP.
+    private var cachedHasPTZ: Bool
     private(set) var motion = false
     /// Where things are moving in the live picture (camera-computed), for
     /// motion tagging. Empty when nothing is.
@@ -114,6 +117,7 @@ final class CameraSession: Identifiable {
     private var waiting: [UInt32: (continuation: CheckedContinuation<ControlMsg, Error>, timeout: Task<Void, Never>)] = [:]
     private var offerTask: Task<Void, Never>?
     private var disconnectGraceTask: Task<Void, Never>?
+    private var stateSyncTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     var onRevoked: (() -> Void)?
@@ -128,8 +132,14 @@ final class CameraSession: Identifiable {
     init(paired: PairedCamera, keys: any DeviceKeys) throws {
         self.paired = paired
         self.keys = keys
+        self.cachedHasPTZ = UserDefaults.standard.bool(forKey: Self.ptzCacheKey(paired.id))
         channel = try CameraChannel(keys: keys, camera: paired.camera)
     }
+
+    private static func ptzCacheKey(_ id: String) -> String { "cameraHasPTZ.\(id)" }
+
+    /// Whether this camera has pan/tilt controls (live state once received, or cached from prior sessions).
+    var hasPTZ: Bool { state.map { $0.ptz != nil } ?? cachedHasPTZ }
 
     var liveTrack: RTCVideoTrack? { peer?.liveVideo }
     var recordedTrack: RTCVideoTrack? { peer?.recVideo }
@@ -370,6 +380,9 @@ final class CameraSession: Identifiable {
                 disconnectGraceTask = nil
                 set(.live, nil)
                 startStats()
+                if !controlReady, peer.isControlOpen {
+                    onControlOpen(generation)
+                }
             case .disconnected:
                 // ICE disconnected is often transient (brief Wi-Fi hiccup or AP
                 // roam): allow 3 s to self-recover before tearing down DTLS/video.
@@ -392,15 +405,11 @@ final class CameraSession: Identifiable {
                 break
             }
         case .controlOpen:
-            controlReady = true
-            Task {
-                await sendPendingName()
-                await refreshState()
-                await refreshRecordings()
-                if isOwner { _ = try? await listDevices() }
-            }
+            onControlOpen(generation)
         case .controlClosed:
             controlReady = false
+            stateSyncTask?.cancel()
+            stateSyncTask = nil
             failWaiting()
         case .control(let data):
             onControl(data)
@@ -408,6 +417,38 @@ final class CameraSession: Identifiable {
             thumbsOpen = true
         case .thumb(let data):
             onThumb(data)
+        }
+    }
+
+    private func onControlOpen(_ generation: Int) {
+        guard !controlReady else { return }
+        controlReady = true
+        stateSyncTask?.cancel()
+        stateSyncTask = Task { [weak self] in
+            guard let self else { return }
+            await self.syncInitialState(generation: generation)
+            guard !Task.isCancelled, generation == self.streamGeneration, self.controlReady else { return }
+            await self.sendPendingName()
+            await self.refreshRecordings()
+            if self.isOwner { _ = try? await self.listDevices() }
+        }
+    }
+
+    /// Fetch initial camera state with short retries so a transient timeout on the
+    /// initial keyframe burst never leaves `state == nil` (which hides PTZ controls).
+    private func syncInitialState(generation: Int) async {
+        let hadState = state != nil
+        for attempt in 0..<5 {
+            guard !Task.isCancelled, generation == streamGeneration, controlReady else { return }
+            // An unsolicited state push from the camera may already have arrived.
+            if !hadState, state != nil { return }
+            if let reply = try? await request(.getState, timeout: 4), case .state(let s) = reply {
+                applyState(s)
+                return
+            }
+            if hadState { return }
+            let delay = min(Double(attempt + 1), 3)
+            try? await Task.sleep(for: .seconds(delay))
         }
     }
 
@@ -425,6 +466,8 @@ final class CameraSession: Identifiable {
         offerTask = nil
         disconnectGraceTask?.cancel()
         disconnectGraceTask = nil
+        stateSyncTask?.cancel()
+        stateSyncTask = nil
         statsTask?.cancel()
         statsTask = nil
         thumbFlush?.cancel()
@@ -483,6 +526,8 @@ final class CameraSession: Identifiable {
             return
         }
         switch f.msg {
+        case .state(let s):
+            applyState(s)
         case .motion(let a):
             motion = a
             if !a { setBoxes([]) }
@@ -550,12 +595,21 @@ final class CameraSession: Identifiable {
         }
     }
 
+    private func applyState(_ s: CameraState) {
+        state = s
+        let hasPtz = s.ptz != nil
+        if cachedHasPTZ != hasPtz {
+            cachedHasPTZ = hasPtz
+            UserDefaults.standard.set(hasPtz, forKey: Self.ptzCacheKey(paired.id))
+        }
+        if let o = s.ota { otaStatus = o }
+        if let n = s.name, pendingName == nil { applyName(n) }
+        viewers = Viewers(live: Int(s.viewers) - Int(s.playbackViewers), playback: Int(s.playbackViewers))
+    }
+
     func refreshState() async {
         if case .state(let s)? = await run(.getState) {
-            state = s
-            if let o = s.ota { otaStatus = o }
-            if let n = s.name, pendingName == nil { applyName(n) }
-            viewers = Viewers(live: Int(s.viewers) - Int(s.playbackViewers), playback: Int(s.playbackViewers))
+            applyState(s)
         }
     }
 

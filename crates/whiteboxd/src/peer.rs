@@ -31,6 +31,7 @@ pub struct Peer {
     /// Recording thumbnails go out here (binary; see thumbs.rs).
     pub thumbs: Option<ChannelId>,
     pub connected: bool,
+    pub connected_at: Option<Instant>,
     pub created: Instant,
     /// Set while this viewer reviews a recording (its playback thread).
     pub playback: Option<Feed>,
@@ -39,6 +40,8 @@ pub struct Peer {
 /// Things the media loop must act on.
 pub enum PeerEvent {
     KeyframeRequest,
+    /// Control data channel just opened; media loop can push initial state immediately.
+    ControlOpen,
     Control(Vec<u8>),
     /// An Opus packet the viewer sent on the live audio m-line (talk-back).
     TalkAudio(Vec<u8>),
@@ -94,6 +97,7 @@ impl Peer {
             control: None,
             thumbs: None,
             connected: false,
+            connected_at: None,
             created: now,
             playback: None,
         };
@@ -139,6 +143,7 @@ impl Peer {
         match e {
             Event::Connected => {
                 self.connected = true;
+                self.connected_at = Some(Instant::now());
                 log::info!("peer {}: connected ({:?} to set up)", self.session, self.created.elapsed());
                 out.push(PeerEvent::KeyframeRequest);
             }
@@ -168,7 +173,17 @@ impl Peer {
                 }
             }
             Event::KeyframeRequest(_) => out.push(PeerEvent::KeyframeRequest),
-            Event::ChannelOpen(id, label) if label == wb_proto::CONTROL_CHANNEL => self.control = Some(id),
+            Event::ChannelOpen(id, label) if label == wb_proto::CONTROL_CHANNEL => {
+                self.control = Some(id);
+                let since_conn = self.connected_at.map(|t| t.elapsed()).unwrap_or_else(|| self.created.elapsed());
+                log::info!(
+                    "peer {}: control channel open ({:?} after connect, {:?} total)",
+                    self.session,
+                    since_conn,
+                    self.created.elapsed()
+                );
+                out.push(PeerEvent::ControlOpen);
+            }
             Event::ChannelOpen(id, label) if label == wb_proto::THUMBS_CHANNEL => self.thumbs = Some(id),
             Event::ChannelData(d) if Some(d.id) == self.control => out.push(PeerEvent::Control(d.data)),
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) | Event::Closed => {

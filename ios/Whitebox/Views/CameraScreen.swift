@@ -226,7 +226,7 @@ struct VideoStage: View {
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { g in
-                    guard session.mode == .live, session.state?.ptz != nil, !privacy else { return }
+                    guard session.mode == .live, session.hasPTZ, session.controlReady, !privacy else { return }
                     // Swipe the picture where you want to look: drag right pans left.
                     let pan = Int(-g.translation.width * 3)
                     let tilt = Int(g.translation.height * 2)
@@ -335,8 +335,9 @@ struct LivePanel: View {
                     .frame(maxWidth: .infinity)
             }
             .padding(.top, 18)
-            if session.state?.ptz != nil, !isPrivate {
+            if session.hasPTZ, !isPrivate {
                 PTZPad(session: session)
+                    .disabled(!session.controlReady)
                 Text("Or swipe the picture to look around.")
                     .font(.footnote)
                     .foregroundStyle(.tertiary)
@@ -499,6 +500,7 @@ struct NightMenu: View {
 struct PTZPad: View {
     let session: CameraSession
     @State private var tick = 0
+    @Environment(\.isEnabled) private var enabled
 
     var body: some View {
         ZStack {
@@ -513,6 +515,7 @@ struct PTZPad: View {
                 arrow("chevron.down", "Tilt down", 0, -150)
             }
         }
+        .opacity(enabled ? 1 : 0.4)
         .sensoryFeedback(.selection, trigger: tick)
     }
 

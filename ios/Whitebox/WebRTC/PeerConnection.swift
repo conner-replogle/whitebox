@@ -151,6 +151,7 @@ final class PeerConnection {
     }
 
     var hasAnswer: Bool { pc.remoteDescription != nil }
+    var isControlOpen: Bool { dc.readyState == .open }
 
     func send(_ data: Data) -> Bool {
         dc.readyState == .open && dc.sendData(RTCDataBuffer(data: data, isBinary: false))
