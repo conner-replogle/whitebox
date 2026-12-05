@@ -112,3 +112,6 @@ Not ported yet:
 * One video view moves between the live and recorded tracks (iOS keeps two
   and crossfades); it keeps the last picture until the other track's first
   frame, so switching doesn't flash black.
+* Photos are taken from the next frame decoded, not the last one: holding a
+  frame stalls Android's hardware decoders, which hand out one picture at a
+  time. A paused recording has no next frame, so it can't be photographed.

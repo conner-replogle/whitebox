@@ -15,8 +15,10 @@ import android.graphics.Matrix
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
@@ -374,57 +376,68 @@ class Peer(iceServers: List<Ice.Server>, relayOnly: Boolean = false, private val
     }
 }
 
-/** Keeps the most recent frame of a track (decoded on the phone) so a photo
- *  can be taken from the stream. */
+/** Takes a photo from a track: the next frame decoded on the phone, copied
+ *  out. It never keeps a frame. A hardware decoder hands out one picture at a
+ *  time and decodes nothing more until it gets it back, so holding the latest
+ *  frame (as the iOS app does) froze the video after its first picture. */
 class FrameGrabber : VideoSink {
-    private var frame: VideoFrame? = null
+    private class Grab(val i420: VideoFrame.I420Buffer, val rotation: Int)
 
-    @Synchronized
+    private var waiting: CompletableDeferred<Grab?>? = null
+
     override fun onFrame(f: VideoFrame) {
-        f.retain()
-        frame?.release()
-        frame = f
+        val want = synchronized(this) { waiting.also { waiting = null } } ?: return
+        val i420 = f.buffer.toI420()
+        if (i420 == null || !want.complete(Grab(i420, f.rotation))) i420?.release()
     }
 
     @Synchronized
     fun clear() {
-        frame?.release()
-        frame = null
+        waiting?.complete(null)
+        waiting = null
     }
 
-    /** The latest frame as an upright bitmap (BT.709, limited range). */
-    fun snapshot(): Bitmap? {
-        val f = synchronized(this) { frame?.also { it.retain() } } ?: return null
+    /** The next frame as an upright bitmap (BT.709, limited range), or null
+     *  if none arrives within 2 s (no video, or a paused recording). */
+    suspend fun snapshot(): Bitmap? {
+        val want = CompletableDeferred<Grab?>()
+        synchronized(this) {
+            waiting?.complete(null)
+            waiting = want
+        }
+        val grab = withTimeoutOrNull(2_000) { want.await() }
+        if (grab == null) {
+            synchronized(this) { if (waiting === want) waiting = null }
+            // A frame may have come in just as the wait ran out.
+            if (!want.complete(null)) want.getCompleted()?.i420?.release()
+            return null
+        }
+        val i420 = grab.i420
         try {
-            val i420 = f.buffer.toI420() ?: return null
-            try {
-                val w = i420.width
-                val h = i420.height
-                val y = i420.dataY
-                val u = i420.dataU
-                val v = i420.dataV
-                val px = IntArray(w * h)
-                for (row in 0 until h) {
-                    val yRow = row * i420.strideY
-                    val cRow = (row / 2)
-                    for (col in 0 until w) {
-                        val yy = ((y.get(yRow + col).toInt() and 0xff) - 16) * 1.164f
-                        val cu = (u.get(cRow * i420.strideU + col / 2).toInt() and 0xff) - 128
-                        val cv = (v.get(cRow * i420.strideV + col / 2).toInt() and 0xff) - 128
-                        val r = (yy + 1.793f * cv).toInt().coerceIn(0, 255)
-                        val g = (yy - 0.213f * cu - 0.533f * cv).toInt().coerceIn(0, 255)
-                        val b = (yy + 2.112f * cu).toInt().coerceIn(0, 255)
-                        px[row * w + col] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
-                    }
+            val w = i420.width
+            val h = i420.height
+            val y = i420.dataY
+            val u = i420.dataU
+            val v = i420.dataV
+            val px = IntArray(w * h)
+            for (row in 0 until h) {
+                val yRow = row * i420.strideY
+                val cRow = (row / 2)
+                for (col in 0 until w) {
+                    val yy = ((y.get(yRow + col).toInt() and 0xff) - 16) * 1.164f
+                    val cu = (u.get(cRow * i420.strideU + col / 2).toInt() and 0xff) - 128
+                    val cv = (v.get(cRow * i420.strideV + col / 2).toInt() and 0xff) - 128
+                    val r = (yy + 1.793f * cv).toInt().coerceIn(0, 255)
+                    val g = (yy - 0.213f * cu - 0.533f * cv).toInt().coerceIn(0, 255)
+                    val b = (yy + 2.112f * cu).toInt().coerceIn(0, 255)
+                    px[row * w + col] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
                 }
-                val bmp = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
-                if (f.rotation == 0) return bmp
-                return Bitmap.createBitmap(bmp, 0, 0, w, h, Matrix().apply { postRotate(f.rotation.toFloat()) }, true)
-            } finally {
-                i420.release()
             }
+            val bmp = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+            if (grab.rotation == 0) return bmp
+            return Bitmap.createBitmap(bmp, 0, 0, w, h, Matrix().apply { postRotate(grab.rotation.toFloat()) }, true)
         } finally {
-            f.release()
+            i420.release()
         }
     }
 }
