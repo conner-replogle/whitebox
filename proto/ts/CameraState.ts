@@ -52,4 +52,8 @@ ota_repo?: string | null,
 /**
  * Current OTA update status, when an update is running or failed.
  */
-ota?: OtaStatus | null, };
+ota?: OtaStatus | null, 
+/**
+ * Camera supports standby WebRTC connections (`Offer.standby` / `ControlMsg::Standby`).
+ */
+standby?: boolean, };

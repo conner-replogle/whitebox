@@ -269,7 +269,15 @@ pub struct SealedBody {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SealedMsg {
     // device → camera
-    Offer { session: String, sdp: String },
+    Offer {
+        session: String,
+        sdp: String,
+        /// Connect ICE/DTLS/SCTP without starting live media yet. The viewer
+        /// starts video/audio with [`ControlMsg::Live`] (or `Play`) and pauses
+        /// it again with [`ControlMsg::Standby`]. Absent/false: live at once.
+        #[serde(default, skip_serializing_if = "is_false")]
+        standby: bool,
+    },
     Hangup { session: String },
     /// Setup: claim the camera with the secret from the setup code it read.
     Claim { secret: String, device: DeviceInfo },
@@ -502,8 +510,11 @@ pub enum ControlMsg {
     Pause,
     Resume,
     SetSpeed { speed: f32 },
-    /// Stop playback and return to live.
+    /// Stop playback (or leave standby) and start live video/audio.
     Live,
+    /// Pause live/playback media while keeping the WebRTC peer and control
+    /// channel open (e.g. while browsing the camera list).
+    Standby,
     /// Paired devices and pending join requests (answered with `devices`).
     ListDevices,
     /// Owner only: a one-time invite for another device (answered with `invite`).
@@ -634,6 +645,10 @@ fn one() -> f32 {
     1.0
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(TS), ts(export))]
 #[serde(rename_all = "snake_case")]
@@ -690,6 +705,9 @@ pub struct CameraState {
     /// Current OTA update status, when an update is running or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ota: Option<OtaStatus>,
+    /// Camera supports standby WebRTC connections (`Offer.standby` / `ControlMsg::Standby`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub standby: bool,
 }
 
 /// A verified GitHub Release ready for the camera to install.

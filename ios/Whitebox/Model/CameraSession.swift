@@ -67,7 +67,7 @@ final class CameraSession: Identifiable {
     private(set) var playback: Playback?
     private(set) var talking = false
     var soundOn = true {
-        didSet { peer?.setSoundOn(soundOn) }
+        didSet { if !peerStandby { peer?.setSoundOn(soundOn) } }
     }
     private(set) var stats: StreamStats?
     private(set) var viewers: Viewers?
@@ -110,6 +110,11 @@ final class CameraSession: Identifiable {
     private var hubTask: Task<Void, Never>?
     private var hubConnected = false
     private var wantsStream = false
+    /// True when the active WebRTC peer is in standby (ICE/DTLS/SCTP open, media paused).
+    private var peerStandby = false
+    /// Learned from `CameraState.standby`: false on older cameras so we don't keep a
+    /// streaming peer open while browsing the camera list.
+    private var supportsStandby: Bool?
     private var streamGeneration = 0
     private var session: String?
     private var replay = ReplayCache()
@@ -118,6 +123,7 @@ final class CameraSession: Identifiable {
     private var offerTask: Task<Void, Never>?
     private var disconnectGraceTask: Task<Void, Never>?
     private var stateSyncTask: Task<Void, Never>?
+    private var liveTransitionTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     var onRevoked: (() -> Void)?
@@ -164,7 +170,7 @@ final class CameraSession: Identifiable {
             Task { await hub.start() }
             // Warm the TURN credentials so the first offer goes out at once.
             Task { _ = try? await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys) }
-        } else if wantsStream, peer == nil {
+        } else if peer == nil {
             startStreamIfPossible()
         }
     }
@@ -176,13 +182,14 @@ final class CameraSession: Identifiable {
         if let hub {
             Task { await hub.reconnectNow() }
         }
-        if wantsStream, status != .live, peer == nil {
+        if status != .live, peer == nil {
             startStreamIfPossible(force: true)
         }
     }
 
     /// Drop everything (app in the background).
     func deactivate() {
+        AudioDevice.shared.setWatching(id, false)
         stopStream()
         hubTask?.cancel()
         hubTask = nil
@@ -196,14 +203,58 @@ final class CameraSession: Identifiable {
     /// The camera screen appeared / disappeared.
     func setWantsStream(_ on: Bool) {
         wantsStream = on
+        AudioDevice.shared.setWatching(id, on)
         // Its alerts aren't shown as banners while its live view is.
         if on { Alerts.shared.watching = id } else if Alerts.shared.watching == id { Alerts.shared.watching = nil }
         if on {
             activate()
-            if peer == nil { startStreamIfPossible() }
+            if online == false {
+                set(.offline, "The camera is offline.")
+                return
+            }
+            if let peer {
+                if peerStandby {
+                    if controlReady {
+                        enterLiveFromStandby(generation: streamGeneration)
+                    } else if status != .reconnecting {
+                        set(.connecting, "Connecting…")
+                    }
+                } else if status != .live {
+                    // Already connecting in live mode.
+                    if status != .reconnecting { set(.connecting, "Connecting…") }
+                } else {
+                    peer.setSoundOn(soundOn)
+                }
+            } else {
+                startStreamIfPossible()
+            }
         } else {
-            stopStream()
-            status = .idle
+            liveTransitionTask?.cancel()
+            liveTransitionTask = nil
+            retryTask?.cancel()
+            retryTask = nil
+            statsTask?.cancel()
+            statsTask = nil
+            peer?.setTalking(false)
+            talking = false
+            mode = .live
+            playback = nil
+            stats = nil
+            scrub = nil
+            grabber.clear()
+            setBoxes([])
+            if let peer, controlReady, supportsStandby == true {
+                // Keep ICE/DTLS/SCTP warm in standby so re-opening is instant.
+                peerStandby = true
+                peer.setSoundOn(false)
+                status = .idle
+                message = nil
+                Task { _ = try? await request(.standby, timeout: 4) }
+            } else {
+                stopStream()
+                status = .idle
+                message = nil
+            }
         }
     }
 
@@ -244,7 +295,7 @@ final class CameraSession: Identifiable {
             if !isOnline {
                 stopStream()
                 if wantsStream { set(.offline, "The camera is offline.") }
-            } else if wantsStream, peer == nil {
+            } else if peer == nil {
                 startStreamIfPossible()
             }
         case .sealed(let enc, let ct):
@@ -276,14 +327,14 @@ final class CameraSession: Identifiable {
                 do {
                     try await peer.accept(answer: sdp)
                 } catch {
-                    set(.failed, "The camera's answer was not usable.")
-                    scheduleRetry(after: 3)
+                    if wantsStream { set(.failed, "The camera's answer was not usable.") }
+                    scheduleRetry(after: wantsStream ? 3 : 6)
                 }
             }
         case .error(let s, let code, let message) where s == nil || s == session:
-            set(code == .busy ? .reconnecting : .failed, message)
+            if wantsStream { set(code == .busy ? .reconnecting : .failed, message) }
             stopPeer()
-            scheduleRetry(after: code == .busy ? 6 : 4)
+            scheduleRetry(after: code == .busy ? 6 : (wantsStream ? 4 : 8))
         case .event(.motionStarted):
             motion = true
         case .event(.motionEnded):
@@ -329,7 +380,7 @@ final class CameraSession: Identifiable {
     }
 
     private func startStreamIfPossible(force: Bool = false) {
-        guard wantsStream, hubConnected, online != false, force || peer == nil else { return }
+        guard hubConnected, online != false, wantsStream || supportsStandby != false, force || peer == nil else { return }
         startStream()
     }
 
@@ -339,29 +390,74 @@ final class CameraSession: Identifiable {
         let generation = streamGeneration
         let session = "s-\(Data.random(6).base64URL)"
         self.session = session
-        if status != .reconnecting { set(.connecting, "Connecting…") }
+        peerStandby = !wantsStream
+        if wantsStream, status != .reconnecting { set(.connecting, "Connecting…") }
         offerTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let ice = try await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys)
                 guard generation == streamGeneration else { return }
                 let peer = try PeerConnection(iceServers: ice) { [weak self] e in self?.onPeer(e, generation) }
-                peer.setSoundOn(soundOn)
+                peer.setSoundOn(wantsStream ? soundOn : false)
                 self.peer = peer
                 let sdp = try await peer.makeOffer()
                 guard generation == streamGeneration, let hub else { return }
-                try await hub.send(try channel.seal(.offer(session: session, sdp: sdp)))
+                // Re-check wantsStream after candidate gathering: if the user opened
+                // the camera while we were gathering, ask for live media right away.
+                let standby = !wantsStream
+                peerStandby = standby
+                peer.setSoundOn(standby ? false : soundOn)
+                try await hub.send(try channel.seal(.offer(session: session, sdp: sdp, standby: standby)))
                 try await Task.sleep(for: .seconds(10))
                 if generation == streamGeneration, !(self.peer?.hasAnswer ?? true) {
-                    set(.reconnecting, "No answer from the camera. Retrying…")
+                    if wantsStream { set(.reconnecting, "No answer from the camera. Retrying…") }
                     startStream()
                 }
             } catch is CancellationError {
             } catch {
                 guard generation == streamGeneration else { return }
-                set(.reconnecting, error.localizedDescription)
+                if wantsStream { set(.reconnecting, error.localizedDescription) }
                 stopPeer()
-                scheduleRetry(after: 3)
+                scheduleRetry(after: wantsStream ? 3 : 8)
+            }
+        }
+    }
+
+    /// Promote an already-connected standby peer to live video in one RTT.
+    private func enterLiveFromStandby(generation: Int) {
+        liveTransitionTask?.cancel()
+        if status != .live, status != .reconnecting { set(.connecting, "Connecting…") }
+        liveTransitionTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.request(.live, timeout: 4)
+                guard !Task.isCancelled, generation == self.streamGeneration else { return }
+                if !self.wantsStream {
+                    // User backed out while `.live` was in flight; return to standby.
+                    self.peerStandby = true
+                    self.peer?.setSoundOn(false)
+                    _ = try? await self.request(.standby, timeout: 4)
+                    return
+                }
+                self.peerStandby = false
+                self.peer?.setSoundOn(self.soundOn)
+                self.set(.live, nil)
+                self.startStats()
+            } catch is CancellationError {
+            } catch CameraError.camera(let m) {
+                guard !Task.isCancelled, generation == self.streamGeneration, self.wantsStream else { return }
+                self.set(.reconnecting, m)
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, generation == self.streamGeneration, self.wantsStream else { return }
+                if self.controlReady, self.peerStandby {
+                    self.enterLiveFromStandby(generation: generation)
+                } else {
+                    self.startStreamIfPossible(force: true)
+                }
+            } catch {
+                guard !Task.isCancelled, generation == self.streamGeneration, self.wantsStream else { return }
+                self.set(.reconnecting, "Reconnecting…")
+                self.startStream()
             }
         }
     }
@@ -378,8 +474,11 @@ final class CameraSession: Identifiable {
             case .connected:
                 disconnectGraceTask?.cancel()
                 disconnectGraceTask = nil
-                set(.live, nil)
-                startStats()
+                if wantsStream, !peerStandby {
+                    peer.setSoundOn(soundOn)
+                    set(.live, nil)
+                    startStats()
+                }
                 if !controlReady, peer.isControlOpen {
                     onControlOpen(generation)
                 }
@@ -391,16 +490,16 @@ final class CameraSession: Identifiable {
                     try? await Task.sleep(for: .seconds(3))
                     guard !Task.isCancelled, let self, generation == self.streamGeneration else { return }
                     self.disconnectGraceTask = nil
-                    self.set(.reconnecting, "Connection lost. Reconnecting…")
+                    if self.wantsStream { self.set(.reconnecting, "Connection lost. Reconnecting…") }
                     self.stopPeer()
-                    self.scheduleRetry(after: 1.0)
+                    self.scheduleRetry(after: self.wantsStream ? 1.0 : 5.0)
                 }
             case .failed:
                 disconnectGraceTask?.cancel()
                 disconnectGraceTask = nil
-                set(.reconnecting, "Connection lost. Reconnecting…")
+                if wantsStream { set(.reconnecting, "Connection lost. Reconnecting…") }
                 stopPeer()
-                scheduleRetry(after: 1.5)
+                scheduleRetry(after: wantsStream ? 1.5 : 5.0)
             default:
                 break
             }
@@ -423,6 +522,9 @@ final class CameraSession: Identifiable {
     private func onControlOpen(_ generation: Int) {
         guard !controlReady else { return }
         controlReady = true
+        if wantsStream, peerStandby {
+            enterLiveFromStandby(generation: generation)
+        }
         stateSyncTask?.cancel()
         stateSyncTask = Task { [weak self] in
             guard let self else { return }
@@ -468,6 +570,8 @@ final class CameraSession: Identifiable {
         disconnectGraceTask = nil
         stateSyncTask?.cancel()
         stateSyncTask = nil
+        liveTransitionTask?.cancel()
+        liveTransitionTask = nil
         statsTask?.cancel()
         statsTask = nil
         thumbFlush?.cancel()
@@ -481,6 +585,7 @@ final class CameraSession: Identifiable {
         peer = nil
         grabber.clear()
         session = nil
+        peerStandby = false
         controlReady = false
         thumbsOpen = false
         thumbWants = []
@@ -597,6 +702,7 @@ final class CameraSession: Identifiable {
 
     private func applyState(_ s: CameraState) {
         state = s
+        supportsStandby = s.standby
         let hasPtz = s.ptz != nil
         if cachedHasPTZ != hasPtz {
             cachedHasPTZ = hasPtz
@@ -605,6 +711,11 @@ final class CameraSession: Identifiable {
         if let o = s.ota { otaStatus = o }
         if let n = s.name, pendingName == nil { applyName(n) }
         viewers = Viewers(live: Int(s.viewers) - Int(s.playbackViewers), playback: Int(s.playbackViewers))
+        // Older camera firmware ignores `Offer.standby` and streams live media at once:
+        // tear down the standby peer when we're on the camera list so we don't waste bandwidth.
+        if !wantsStream, peerStandby, !s.standby {
+            stopStream()
+        }
     }
 
     func refreshState() async {

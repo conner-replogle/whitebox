@@ -92,7 +92,9 @@ struct CameraRow: View {
 
     private var dotColor: Color {
         switch session.online {
-        case true?: session.motion ? .orange : .green
+        case true?:
+            if session.state?.privacy == true { .secondary }
+            else { session.motion ? .orange : .green }
         case false?: .red
         case nil: .gray
         }
@@ -100,7 +102,9 @@ struct CameraRow: View {
 
     private var statusText: String {
         switch session.online {
-        case true?: session.motion ? "Motion now" : "Online"
+        case true?:
+            if session.state?.privacy == true { "Privacy Mode" }
+            else { session.motion ? "Motion now" : "Online" }
         case false?: "Offline"
         case nil: "Connecting…"
         }

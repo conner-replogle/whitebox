@@ -155,7 +155,7 @@ fn session(device: &Device, plan: &Plan, stop: &Arc<AtomicBool>, r: &mut Report)
     let session = format!("s-bench-{}-{}", std::process::id(), now.elapsed().as_nanos() ^ (r.name.len() as u128 * 7919));
     let offer_at = Instant::now();
     let trace = std::env::var_os("WB_LOADGEN_TRACE").is_some();
-    hub.tx.send(device.seal(SealedMsg::Offer { session: session.clone(), sdp: offer.to_sdp_string() })?).map_err(|_| "hub closed")?;
+    hub.tx.send(device.seal(SealedMsg::Offer { session: session.clone(), sdp: offer.to_sdp_string(), standby: false })?).map_err(|_| "hub closed")?;
 
     let mut buf = vec![0u8; 2048];
     let mut control: Option<ChannelId> = None;

@@ -31,6 +31,8 @@ pub struct Peer {
     /// Recording thumbnails go out here (binary; see thumbs.rs).
     pub thumbs: Option<ChannelId>,
     pub connected: bool,
+    /// True while this peer is actively receiving live media (false in standby).
+    pub watching: bool,
     pub connected_at: Option<Instant>,
     pub created: Instant,
     /// Set while this viewer reviews a recording (its playback thread).
@@ -70,7 +72,7 @@ impl Peer {
             .build(Instant::now())
     }
 
-    pub fn answer(device: String, session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>, mut rtc: Rtc) -> Result<(Peer, String), String> {
+    pub fn answer(device: String, session: String, offer_sdp: &str, host: SocketAddr, srflx: Option<SocketAddr>, standby: bool, mut rtc: Rtc) -> Result<(Peer, String), String> {
         let now = Instant::now();
         // A pooled Rtc may have been built long ago, and its DTLS clock (dimpl's
         // `last_now`) is the build instant until it sees a timeout. The handshake
@@ -97,6 +99,7 @@ impl Peer {
             control: None,
             thumbs: None,
             connected: false,
+            watching: !standby,
             connected_at: None,
             created: now,
             playback: None,
@@ -144,8 +147,15 @@ impl Peer {
             Event::Connected => {
                 self.connected = true;
                 self.connected_at = Some(Instant::now());
-                log::info!("peer {}: connected ({:?} to set up)", self.session, self.created.elapsed());
-                out.push(PeerEvent::KeyframeRequest);
+                log::info!(
+                    "peer {}: connected ({:?} to set up{})",
+                    self.session,
+                    self.created.elapsed(),
+                    if self.watching { "" } else { ", standby" }
+                );
+                if self.watching {
+                    out.push(PeerEvent::KeyframeRequest);
+                }
             }
             Event::MediaAdded(m) => {
                 let want = if m.kind == MediaKind::Video { "H264" } else { "Opus" };
@@ -163,16 +173,20 @@ impl Peer {
                     MediaKind::Audio => &mut self.rec_audio,
                 };
                 *slot = Some((m.mid, pt));
-                if m.kind == MediaKind::Video {
+                if m.kind == MediaKind::Video && self.watching {
                     out.push(PeerEvent::KeyframeRequest);
                 }
             }
             Event::MediaData(d) => {
-                if Some(d.mid) == self.live_audio.map(|(m, _)| m) {
+                if self.watching && Some(d.mid) == self.live_audio.map(|(m, _)| m) {
                     out.push(PeerEvent::TalkAudio(d.data.to_vec()));
                 }
             }
-            Event::KeyframeRequest(_) => out.push(PeerEvent::KeyframeRequest),
+            Event::KeyframeRequest(_) => {
+                if self.watching {
+                    out.push(PeerEvent::KeyframeRequest);
+                }
+            }
             Event::ChannelOpen(id, label) if label == wb_proto::CONTROL_CHANNEL => {
                 self.control = Some(id);
                 let since_conn = self.connected_at.map(|t| t.elapsed()).unwrap_or_else(|| self.created.elapsed());
@@ -202,10 +216,16 @@ impl Peer {
         }
     }
 
-    /// Live media goes out only while this viewer isn't reviewing a recording
-    /// (NVR-style switch: keeps the uplink for one stream at a time).
+    /// Whether this viewer is actively receiving live or recorded media
+    /// (counts toward `max_viewers`). Standby peers keep only ICE/DTLS/SCTP up.
+    pub fn is_streaming(&self) -> bool {
+        self.watching || self.playback.is_some()
+    }
+
+    /// Live media goes out only while this viewer is watching live (not in
+    /// standby and not reviewing a recording).
     pub fn wants_live(&self) -> bool {
-        self.connected && self.playback.is_none()
+        self.connected && self.watching && self.playback.is_none()
     }
 
     pub fn wants_live_audio(&self) -> bool {

@@ -7,4 +7,10 @@ import type { ErrorCode } from "./ErrorCode";
 import type { NotifySettings } from "./NotifySettings";
 import type { PendingJoin } from "./PendingJoin";
 
-export type SealedMsg = { "type": "offer", session: string, sdp: string, } | { "type": "hangup", session: string, } | { "type": "claim", secret: string, device: DeviceInfo, } | { "type": "join", secret: string, device: DeviceInfo, } | { "type": "answer", session: string, sdp: string, } | { "type": "error", session?: string | null, code: ErrorCode, message: string, } | { "type": "paired", camera: CameraInfo, role: DeviceRole, } | { "type": "join_pending", request_id: string, safety: string, } | { "type": "join_denied", request_id: string, } | { "type": "join_request", request: PendingJoin, } | { "type": "event", event: CameraEvent, } | { "type": "revoked" } | { "type": "notify", settings: NotifySettings, } | { "type": "unknown" };
+export type SealedMsg = { "type": "offer", session: string, sdp: string, 
+/**
+ * Connect ICE/DTLS/SCTP without starting live media yet. The viewer
+ * starts video/audio with [`ControlMsg::Live`] (or `Play`) and pauses
+ * it again with [`ControlMsg::Standby`]. Absent/false: live at once.
+ */
+standby?: boolean, } | { "type": "hangup", session: string, } | { "type": "claim", secret: string, device: DeviceInfo, } | { "type": "join", secret: string, device: DeviceInfo, } | { "type": "answer", session: string, sdp: string, } | { "type": "error", session?: string | null, code: ErrorCode, message: string, } | { "type": "paired", camera: CameraInfo, role: DeviceRole, } | { "type": "join_pending", request_id: string, safety: string, } | { "type": "join_denied", request_id: string, } | { "type": "join_request", request: PendingJoin, } | { "type": "event", event: CameraEvent, } | { "type": "revoked" } | { "type": "notify", settings: NotifySettings, } | { "type": "unknown" };

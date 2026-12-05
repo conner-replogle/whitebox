@@ -44,6 +44,10 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
     private var rebuildQueued = false
     /// Talk is held (from the app). Recording needs both this and WebRTC's request.
     private var talk = false
+    /// Camera IDs currently being watched on screen. Playout only runs while
+    /// at least one camera is open, so standby WebRTC peers on the camera list
+    /// never activate AVAudioSession or interrupt other audio.
+    private var watchers: Set<String> = []
 
     /// Watchdog timer (on `queue` only): restarts the engine if iOS stopped it
     /// without firing a notification.
@@ -149,6 +153,13 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
         _ = want { $0.talk = on }
     }
 
+    /// The app: a camera screen opened (`on == true`) or closed (`on == false`).
+    func setWatching(_ id: String, _ on: Bool) {
+        _ = want {
+            if on { $0.watchers.insert(id) } else { $0.watchers.remove(id) }
+        }
+    }
+
     /// Change the wanted state and queue one rebuild (bursts fold into one).
     private func want(_ change: (AudioDevice) -> Void) -> Bool {
         let schedule = lock.withLock {
@@ -179,7 +190,7 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
     private func rebuild(force: Bool = false) {
         let (wantPlay, wantRecord, delegate) = lock.withLock {
             rebuildQueued = false
-            return (playing, recording && talk, self.delegate)
+            return (playing && !watchers.isEmpty, recording && talk, self.delegate)
         }
         if !force, built == (wantPlay, wantRecord), engine?.isRunning ?? !(wantPlay || wantRecord) { return }
 

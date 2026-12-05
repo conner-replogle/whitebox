@@ -97,6 +97,8 @@ public struct CameraState: Codable, Sendable, Equatable {
     public var otaRepo: String?
     /// Current OTA update status, if running or failed.
     public var ota: OtaStatus?
+    /// Camera supports standby WebRTC connections (Offer.standby / ControlMsg.standby).
+    public var standby: Bool
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -116,6 +118,7 @@ public struct CameraState: Codable, Sendable, Equatable {
         firmware = try c.opt("firmware")
         otaRepo = try c.opt("ota_repo")
         ota = try c.opt("ota")
+        standby = try c.or("standby", false)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -136,6 +139,7 @@ public struct CameraState: Codable, Sendable, Equatable {
         try c.put("firmware", firmware)
         try c.put("ota_repo", otaRepo)
         try c.put("ota", ota)
+        if standby { try c.put("standby", true) }
     }
 }
 
@@ -549,7 +553,7 @@ public struct SealedBody: Codable, Sendable, Equatable {
 }
 
 public enum SealedMsg: Codable, Sendable, Equatable {
-    case offer(session: String, sdp: String)
+    case offer(session: String, sdp: String, standby: Bool = false)
     case hangup(session: String)
     /// Setup: claim the camera that read our code.
     case claim(secret: String, device: DeviceInfo)
@@ -569,7 +573,7 @@ public enum SealedMsg: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         switch try c.get("type") as String {
-        case "offer": self = .offer(session: try c.get("session"), sdp: try c.get("sdp"))
+        case "offer": self = .offer(session: try c.get("session"), sdp: try c.get("sdp"), standby: try c.or("standby", false))
         case "hangup": self = .hangup(session: try c.get("session"))
         case "claim": self = .claim(secret: try c.get("secret"), device: try c.get("device"))
         case "join": self = .join(secret: try c.get("secret"), device: try c.get("device"))
@@ -589,7 +593,9 @@ public enum SealedMsg: Codable, Sendable, Equatable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
         switch self {
-        case .offer(let s, let sdp): try c.put("type", "offer"); try c.put("session", s); try c.put("sdp", sdp)
+        case .offer(let s, let sdp, let standby):
+            try c.put("type", "offer"); try c.put("session", s); try c.put("sdp", sdp)
+            if standby { try c.put("standby", true) }
         case .hangup(let s): try c.put("type", "hangup"); try c.put("session", s)
         case .claim(let secret, let d): try c.put("type", "claim"); try c.put("secret", secret); try c.put("device", d)
         case .join(let secret, let d): try c.put("type", "join"); try c.put("secret", secret); try c.put("device", d)
@@ -646,6 +652,7 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     case pause, resume
     case setSpeed(Double)
     case live
+    case standby
     case listDevices
     case createInvite
     case approveJoin(requestID: String, owner: Bool)
@@ -697,6 +704,7 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case "resume": self = .resume
         case "set_speed": self = .setSpeed(try c.get("speed"))
         case "live": self = .live
+        case "standby": self = .standby
         case "list_devices": self = .listDevices
         case "create_invite": self = .createInvite
         case "approve_join": self = .approveJoin(requestID: try c.get("request_id"), owner: try c.or("owner", false))
@@ -741,6 +749,7 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case .resume: try c.put("type", "resume")
         case .setSpeed(let s): try c.put("type", "set_speed"); try c.put("speed", s)
         case .live: try c.put("type", "live")
+        case .standby: try c.put("type", "standby")
         case .listDevices: try c.put("type", "list_devices")
         case .createInvite: try c.put("type", "create_invite")
         case .approveJoin(let r, let o): try c.put("type", "approve_join"); try c.put("request_id", r); try c.put("owner", o)

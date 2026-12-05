@@ -115,6 +115,10 @@ const HEARTBEAT_FILE: &str = "/run/whitebox/heartbeat";
 /// How long a read setup code waits for its phone before the camera listens again.
 const CLAIM_WAIT: Duration = Duration::from_secs(15 * 60);
 
+/// Extra peer slots reserved for standby connections (ICE/DTLS/SCTP only, no media)
+/// so phones sitting on the camera list stay pre-connected without blocking real viewers.
+const MAX_STANDBY_PEERS: usize = 8;
+
 pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recorder>, opts: Options, stop: &AtomicBool) -> Result<()> {
     // Win the single MIPS core over recording, signaling, playback, thumbs, and IVS.
     wb_os::raise_thread_priority();
@@ -306,6 +310,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                                 host_ip: host.ip(),
                                 ota: opts.ota.as_ref(),
                                 ota_status: ota_status.as_ref(),
+                                active_streams: peers.iter().filter(|p| p.is_streaming()).count(),
+                                max_viewers: opts.max_viewers,
                             };
                             let state = build_state(&mut cam, night_mode, &motion, &prefs, &ctx, &trust);
                             peers[i].send_control(&ControlFrame::new(ControlMsg::State { state }));
@@ -323,8 +329,11 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                                 host_ip: host.ip(),
                                 ota: opts.ota.as_ref(),
                                 ota_status: ota_status.as_ref(),
+                                active_streams: peers.iter().filter(|p| p.is_streaming()).count(),
+                                max_viewers: opts.max_viewers,
                             };
                             let was_playing = peers[i].playback.is_some();
+                            let was_watching = peers[i].watching;
                             let was_private = prefs.prefs.privacy;
                             let was_named = prefs.prefs.name.clone();
                             let mut actions = Vec::new();
@@ -356,10 +365,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             if !actions.is_empty() {
                                 sig.send(FromMedia::Actions(actions));
                             }
-                            // A viewer back from playback needs a keyframe to resume live. Only
-                            // then: forcing one on every control message (state polls, PTZ
-                            // clicks) multiplied the bitrate and caused loss under load.
-                            want_idr |= was_playing && peers[i].playback.is_none();
+                            // A viewer starting live (from standby or back from playback) needs a
+                            // keyframe right away. Only then: forcing one on every control message
+                            // (state polls, PTZ clicks) multiplied the bitrate and caused loss under load.
+                            want_idr |= (!was_watching && peers[i].watching) || (was_playing && peers[i].playback.is_none());
                         }
                         PeerEvent::TalkAudio(packet) => {
                             if talk_since.is_none() {
@@ -442,7 +451,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         }
         while let Ok(msg) = sig.rx.try_recv() {
             match msg {
-                ToMedia::Offer { device, session, sdp } => {
+                ToMedia::Offer { device, session, sdp, standby } => {
                     // Signaling checked the sender, but a revoke may have been
                     // handled since this offer was queued.
                     if trust.lock().unwrap_or_else(|p| p.into_inner()).role(&device).is_none() {
@@ -452,11 +461,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                     peers.retain(|p| !(p.session == session && p.device == device));
                     // A viewer that never finished connecting can't hold a slot.
                     peers.retain(|p| p.connected || p.created.elapsed() < Duration::from_secs(20));
-                    // At the limit, refuse the newcomer rather than evict someone watching:
-                    // evicting let a reconnecting tab and the others knock each other off
-                    // in a loop. Refusing is cheap (no answer is built); the app shows the
-                    // message and retries until a slot frees.
-                    if peers.len() >= opts.max_viewers {
+                    // Enforce the active streaming cap only for offers that want media right
+                    // away; standby peers check the cap when they later send `live` or `play`.
+                    let active = peers.iter().filter(|p| p.is_streaming()).count();
+                    if !standby && active >= opts.max_viewers {
                         log::info!("media: at the {}-viewer limit, refusing {session}", opts.max_viewers);
                         let message = format!(
                             "The camera is already streaming to {} viewers, its limit. It will connect when someone leaves.",
@@ -465,15 +473,33 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         sig.send(FromMedia::Error { device, session, code: ErrorCode::Busy, message });
                         continue;
                     }
+                    // Bound total peer memory (live + standby); evict the oldest standby peer
+                    // first so standby connections never block a real viewer or wedge the camera.
+                    let max_total = opts.max_viewers.saturating_add(MAX_STANDBY_PEERS);
+                    if peers.len() >= max_total {
+                        if let Some(idx) = peers.iter().position(|p| !p.is_streaming()) {
+                            let evicted = peers.remove(idx);
+                            log::info!("media: evicting standby peer {} to make room for {session}", evicted.session);
+                        } else {
+                            log::info!("media: at total peer limit ({max_total}), refusing {session}");
+                            let message = format!(
+                                "The camera is already streaming to {} viewers, its limit. It will connect when someone leaves.",
+                                opts.max_viewers
+                            );
+                            sig.send(FromMedia::Error { device, session, code: ErrorCode::Busy, message });
+                            continue;
+                        }
+                    }
                     let t = Instant::now();
                     let (rtc, pooled) = match spares.try_recv() {
                         Ok(rtc) => (rtc, true),
                         Err(_) => (Peer::new_rtc(&dtls_cert), false),
                     };
-                    match Peer::answer(device.clone(), session.clone(), &sdp, host, stun.mapped, rtc) {
+                    match Peer::answer(device.clone(), session.clone(), &sdp, host, stun.mapped, standby, rtc) {
                         Ok((peer, answer)) => {
                             log::info!(
-                                "media: answering viewer {session} (answer built in {:?}, {})",
+                                "media: answering viewer {session}{} (answer built in {:?}, {})",
+                                if standby { " [standby]" } else { "" },
                                 t.elapsed(),
                                 if pooled { "pooled rtc" } else { "rtc built inline" }
                             );
@@ -646,9 +672,11 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
             if keep {
                 p.playback = Some(feed);
-            } else if let Some(v) = cam.video() {
+            } else if p.wants_live() {
                 // Back to live (wants_live is true again): resume with a keyframe.
-                let _ = v.request_keyframe();
+                if let Some(v) = cam.video() {
+                    let _ = v.request_keyframe();
+                }
             }
         }
 
@@ -668,7 +696,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         }
         if let Some(boxes) = tick.boxes {
             let msg = ControlFrame::new(ControlMsg::MotionBoxes { boxes });
-            for p in peers.iter_mut().filter(|p| p.playback.is_none()) {
+            for p in peers.iter_mut().filter(|p| p.wants_live()) {
                 p.send_control(&msg);
             }
         }
@@ -964,6 +992,10 @@ struct Ctx<'a> {
     ota: Option<&'a OtaConfig>,
     /// Last reported OTA status, if any.
     ota_status: Option<&'a OtaStatus>,
+    /// Number of peers currently streaming live or recorded media.
+    active_streams: usize,
+    /// Configured cap on simultaneous streaming viewers.
+    max_viewers: usize,
 }
 
 /// Sent back to the media loop by work a control message started elsewhere.
@@ -991,7 +1023,7 @@ impl ViewerCounts {
         for p in peers.iter().filter(|p| p.connected) {
             if p.playback.is_some() {
                 c.playback = c.playback.saturating_add(1);
-            } else {
+            } else if p.watching {
                 c.live = c.live.saturating_add(1);
             }
         }
@@ -1034,6 +1066,7 @@ fn build_state(
         firmware: Some(crate::ota::installed_version()),
         ota_repo: ctx.ota.filter(|_| crate::ota::is_supported()).map(|c| c.repo.clone()),
         ota: ctx.ota_status.cloned(),
+        standby: true,
     }
 }
 
@@ -1140,6 +1173,15 @@ fn control(
             if peer.rec_video.is_none() {
                 return fail(ErrorCode::BadRequest, "offer has no recorded track pair".into());
             }
+            if !peer.is_streaming() && ctx.active_streams >= ctx.max_viewers {
+                return fail(
+                    ErrorCode::Busy,
+                    format!(
+                        "The camera is already streaming to {} viewers, its limit. It will connect when someone leaves.",
+                        ctx.max_viewers
+                    ),
+                );
+            }
             // Opening and seeking read the SD card: done on the feed's thread. The
             // ack goes out when it reports Opened (or the error), see the pump.
             match Feed::start(dir.to_path_buf(), ctx.rec_key.cloned(), start_ms, speed, id) {
@@ -1162,7 +1204,23 @@ fn control(
             ok()
         }
         ControlMsg::Live => {
+            if !peer.is_streaming() && ctx.active_streams >= ctx.max_viewers {
+                log::info!("media: at the {}-viewer limit, refusing live for {}", ctx.max_viewers, peer.session);
+                return fail(
+                    ErrorCode::Busy,
+                    format!(
+                        "The camera is already streaming to {} viewers, its limit. It will connect when someone leaves.",
+                        ctx.max_viewers
+                    ),
+                );
+            }
             peer.playback = None;
+            peer.watching = true;
+            ok()
+        }
+        ControlMsg::Standby => {
+            peer.playback = None;
+            peer.watching = false;
             ok()
         }
         ControlMsg::Thumbs { req, times_ms, tolerance_ms } => {
@@ -1375,14 +1433,17 @@ impl Stats {
                 s.deleted.load(Relaxed)
             )
         });
+        let active_viewers = peers.iter().filter(|p| p.connected && p.is_streaming()).count();
+        let standby_viewers = peers.iter().filter(|p| p.connected && !p.is_streaming()).count();
+        let standby_note = if standby_viewers > 0 { format!(", {standby_viewers} standby") } else { String::new() };
         log::info!(
-            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | kf max {} KB | pli {} | viewers {} ({} playing) | tx {:.0} kbps ({} lost) rx {:.0} kbps{rec_line}",
+            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | kf max {} KB | pli {} | viewers {} ({} playing{standby_note}) | tx {:.0} kbps ({} lost) rx {:.0} kbps{rec_line}",
             (cpu - self.cpu0).as_secs_f64() / secs * 100.0,
             self.frames as f64 / secs,
             self.max_pass.as_millis(),
             self.max_kf_bytes / 1024,
             self.plis,
-            peers.iter().filter(|p| p.connected).count(),
+            active_viewers,
             peers.iter().filter(|p| p.playback.is_some()).count(),
             self.tx_bytes as f64 * 8.0 / 1000.0 / secs,
             self.tx_errors,

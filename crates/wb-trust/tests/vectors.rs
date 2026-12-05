@@ -126,7 +126,7 @@ fn rust_vectors() {
             kem_pub: b64u(dev.kem_pub()),
         };
         let msgs = [
-            ("device_to_camera", &dev, &cam, wb_proto::SealedMsg::Offer { session: "s-1".into(), sdp: "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\n".into() }),
+            ("device_to_camera", &dev, &cam, wb_proto::SealedMsg::Offer { session: "s-1".into(), sdp: "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\n".into(), standby: false }),
             ("device_to_camera", &dev, &cam, wb_proto::SealedMsg::Join { secret: b64u(&[9; 16]), device: device_info }),
             ("camera_to_device", &cam, &dev, wb_proto::SealedMsg::Answer { session: "s-1".into(), sdp: "v=0\r\n".into() }),
             ("camera_to_device", &cam, &dev, wb_proto::SealedMsg::Revoked),

@@ -735,7 +735,7 @@ mod tests {
         let mut cam = Trust::new(id(), "Pan v3", Some(registry.clone())).unwrap();
         let owner = Phone::new("owner");
         setup_by(&mut cam, &owner, 1000);
-        let offer = || SealedMsg::Offer { session: "s".into(), sdp: "v=0".into() };
+        let offer = || SealedMsg::Offer { session: "s".into(), sdp: "v=0".into(), standby: false };
         let t0 = 1_800_000_000_000;
         let recorded = owner.send_at(&cam, offer(), t0);
         assert!(matches!(cam.receive(&owner.id.id(), &recorded.0, &recorded.1, 0), Ok(Incoming::Device { .. })));
@@ -780,10 +780,10 @@ mod tests {
     fn strangers_and_replays_are_rejected() {
         let (mut cam, owner) = paired_owner();
         let stranger = Phone::new("s");
-        let (enc, ct) = stranger.send(&cam, SealedMsg::Offer { session: "s".into(), sdp: "v=0".into() });
+        let (enc, ct) = stranger.send(&cam, SealedMsg::Offer { session: "s".into(), sdp: "v=0".into(), standby: false });
         assert!(matches!(cam.receive("x", &enc, &ct, 0), Err(Error::Rejected(_))));
 
-        let (enc, ct) = owner.send(&cam, SealedMsg::Offer { session: "s".into(), sdp: "v=0".into() });
+        let (enc, ct) = owner.send(&cam, SealedMsg::Offer { session: "s".into(), sdp: "v=0".into(), standby: false });
         assert!(matches!(cam.receive("x", &enc, &ct, 0).unwrap(), Incoming::Device { .. }));
         assert_eq!(cam.receive("x", &enc, &ct, 0).unwrap_err(), Error::Replay);
     }

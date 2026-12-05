@@ -76,7 +76,7 @@ impl Bucket {
 #[derive(Debug)]
 pub enum ToMedia {
     /// From an authenticated, registered device.
-    Offer { device: String, session: String, sdp: String },
+    Offer { device: String, session: String, sdp: String, standby: bool },
     Hangup { device: String, session: String },
     /// Tell owners on an open control channel.
     JoinRequested(PendingJoin),
@@ -608,7 +608,7 @@ impl Worker {
                 log::debug!("signaling: sealed box from {from} opened in {:?}", t.elapsed());
                 match incoming {
                     Ok(Incoming::Device { device_id, msg }) => match msg {
-                        SealedMsg::Offer { session, sdp } => self.to_media(ToMedia::Offer { device: device_id, session, sdp }),
+                        SealedMsg::Offer { session, sdp, standby } => self.to_media(ToMedia::Offer { device: device_id, session, sdp, standby }),
                         SealedMsg::Hangup { session } => self.to_media(ToMedia::Hangup { device: device_id, session }),
                         SealedMsg::Notify { settings } => self.on_notify(&device_id, settings),
                         other => log::debug!("signaling: ignoring {} from {device_id}", kind(&other)),

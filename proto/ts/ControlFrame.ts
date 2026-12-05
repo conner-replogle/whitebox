@@ -13,7 +13,7 @@ import type { RecordingSpan } from "./RecordingSpan";
 /**
  * A frame on the WebRTC `control` data channel (device ↔ camera).
  */
-export type ControlFrame = { v: number, id?: number | null, } & ({ "type": "ptz", pan: number, tilt: number, } | { "type": "ptz_stop" } | { "type": "night", mode: NightMode, } | { "type": "get_state" } | { "type": "list_recordings", from_ms?: number | null, to_ms?: number | null, } | { "type": "play", start_ms: number, speed: number, } | { "type": "pause" } | { "type": "resume" } | { "type": "set_speed", speed: number, } | { "type": "live" } | { "type": "list_devices" } | { "type": "create_invite" } | { "type": "approve_join", request_id: string, 
+export type ControlFrame = { v: number, id?: number | null, } & ({ "type": "ptz", pan: number, tilt: number, } | { "type": "ptz_stop" } | { "type": "night", mode: NightMode, } | { "type": "get_state" } | { "type": "list_recordings", from_ms?: number | null, to_ms?: number | null, } | { "type": "play", start_ms: number, speed: number, } | { "type": "pause" } | { "type": "resume" } | { "type": "set_speed", speed: number, } | { "type": "live" } | { "type": "standby" } | { "type": "list_devices" } | { "type": "create_invite" } | { "type": "approve_join", request_id: string, 
 /**
  * Make it an owner too (default: member).
  */
