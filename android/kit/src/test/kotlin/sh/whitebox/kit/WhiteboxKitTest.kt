@@ -98,6 +98,17 @@ class WireTest {
         assertNull(ThumbReply.parse(none)!!.jpeg)
         assertNull(ThumbReply.parse(b.copyOf(10)))
     }
+
+    /** The same cases as wb-proto's `camera_names`. */
+    @Test
+    fun cameraNames() {
+        assertEquals("Front Door", CameraName.check("  Front Door ").getOrNull())
+        assertTrue(CameraName.check("   ").isFailure)
+        assertTrue(CameraName.check("a\nb").isFailure)
+        assertTrue(CameraName.check("x".repeat(CameraName.MAX)).isSuccess)
+        assertTrue(CameraName.check("x".repeat(CameraName.MAX + 1)).isFailure)
+        assertTrue(CameraName.check("é".repeat(CameraName.MAX)).isSuccess)
+    }
 }
 
 // MARK: - Crypto

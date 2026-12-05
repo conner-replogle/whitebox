@@ -100,6 +100,18 @@ Not ported yet:
   Android offers Always or Off per camera; a phone that never reports counts
   as away, so it never silences iPhones' alerts.
 
+## Not ported yet from the iPhone app
+
+`kit` speaks these messages (the golden fixtures pass), but the app has no
+screens for them yet:
+
+* **Renaming a camera** (`set_name`, `name`, `CameraState.name`): a camera
+  renamed from an iPhone keeps its old name on Android.
+* **Software updates** (`check_update`, `start_update`, `update_info`,
+  `ota_progress`).
+* **The per-camera settings page**: on Android those options are still in
+  the camera screen's menu.
+
 ## Other differences
 
 * The keys are usable while the phone is locked (iOS: `WhenUnlockedThisDeviceOnly`).

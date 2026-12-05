@@ -114,6 +114,14 @@ data class CameraState(
     val devMode: Boolean = false,
     /** While developer mode is on: where to `ssh root@`. */
     val sshAddress: String? = null,
+    /** The camera's name (`ControlMsg.SetName`); null from older cameras. */
+    val name: String? = null,
+    /** The installed firmware's version or tag. */
+    val firmware: String? = null,
+    /** GitHub `owner/repo` its signed updates come from; null if it has none. */
+    val otaRepo: String? = null,
+    /** A firmware update that is running or failed. */
+    val ota: OtaStatus? = null,
 ) {
     fun json() = buildJsonObject {
         put("version", version)
@@ -128,6 +136,10 @@ data class CameraState(
         put("privacy", privacy)
         put("dev_mode", devMode)
         put("ssh_address", sshAddress)
+        put("name", name)
+        put("firmware", firmware)
+        put("ota_repo", otaRepo)
+        put("ota", ota?.json())
     }
 
     companion object {
@@ -144,7 +156,89 @@ data class CameraState(
             privacy = if (o.has("privacy")) o.bool("privacy") else false,
             devMode = if (o.has("dev_mode")) o.bool("dev_mode") else false,
             sshAddress = o.optStr("ssh_address"),
+            name = o.optStr("name"),
+            firmware = o.optStr("firmware"),
+            otaRepo = o.optStr("ota_repo"),
+            ota = if (o.has("ota")) OtaStatus.from(o.obj("ota")) else null,
         )
+    }
+}
+
+/** A verified GitHub Release the camera can install. `layoutMigration`: the
+ *  release needs a full flash that keeps the camera's settings. */
+data class OtaRelease(
+    val tag: String,
+    val version: String,
+    val publishedAt: String? = null,
+    val notes: String? = null,
+    val size: Long,
+    val layoutMigration: Boolean = false,
+) {
+    fun json() = buildJsonObject {
+        put("tag", tag); put("version", version); put("published_at", publishedAt); put("notes", notes)
+        put("size", size); put("layout_migration", layoutMigration)
+    }
+
+    companion object {
+        fun from(o: JsonObject) = OtaRelease(
+            o.str("tag"), o.str("version"), o.optStr("published_at"), o.optStr("notes"), o.long("size"),
+            if (o.has("layout_migration")) o.bool("layout_migration") else false,
+        )
+    }
+}
+
+/** How a firmware update on the camera is going. */
+sealed interface OtaStatus {
+    data object Idle : OtaStatus
+    data object Checking : OtaStatus
+    data class Downloading(val tag: String, val percent: Int) : OtaStatus
+    data class Verifying(val tag: String) : OtaStatus
+    data class Flashing(val tag: String) : OtaStatus
+    data class Rebooting(val tag: String) : OtaStatus
+    data class Failed(val message: String) : OtaStatus
+    data object Unknown : OtaStatus
+
+    fun json() = buildJsonObject {
+        when (val m = this@OtaStatus) {
+            Idle -> put("stage", "idle")
+            Checking -> put("stage", "checking")
+            is Downloading -> { put("stage", "downloading"); put("tag", m.tag); put("percent", m.percent) }
+            is Verifying -> { put("stage", "verifying"); put("tag", m.tag) }
+            is Flashing -> { put("stage", "flashing"); put("tag", m.tag) }
+            is Rebooting -> { put("stage", "rebooting"); put("tag", m.tag) }
+            is Failed -> { put("stage", "failed"); put("message", m.message) }
+            Unknown -> put("stage", "unknown")
+        }
+    }
+
+    companion object {
+        fun from(o: JsonObject): OtaStatus = when (o.str("stage")) {
+            "idle" -> Idle
+            "checking" -> Checking
+            "downloading" -> Downloading(o.str("tag"), o.int("percent"))
+            "verifying" -> Verifying(o.str("tag"))
+            "flashing" -> Flashing(o.str("tag"))
+            "rebooting" -> Rebooting(o.str("tag"))
+            "failed" -> Failed(o.str("message"))
+            else -> Unknown
+        }
+    }
+}
+
+/** Camera names (wb-proto `check_camera_name`). */
+object CameraName {
+    /** Longest name, in characters. */
+    const val MAX = 32
+
+    /** The name as it is kept (trimmed), or why it can't be one. */
+    fun check(name: String): Result<String> {
+        val n = name.trim()
+        return when {
+            n.isEmpty() -> Result.failure(IllegalArgumentException("The name can't be empty."))
+            n.codePointCount(0, n.length) > MAX -> Result.failure(IllegalArgumentException("The name can be at most $MAX characters."))
+            n.codePoints().anyMatch { Character.isISOControl(it) } -> Result.failure(IllegalArgumentException("The name can't contain control characters."))
+            else -> Result.success(n)
+        }
     }
 }
 
@@ -524,6 +618,16 @@ sealed interface ControlMsg {
         override fun toString() = "SetDevMode(on=$on)"
     }
 
+    /** Owner only: rename the camera; every viewer then gets `Name`. */
+    data class SetName(val name: String) : ControlMsg
+
+    /** Owner only: look for a signed firmware update (answered with `UpdateInfo`). */
+    data object CheckUpdate : ControlMsg
+
+    /** Owner only: install a signed release (`tag`, or the latest). Progress
+     *  follows as `OtaProgress` to every viewer. */
+    data class StartUpdate(val tag: String? = null) : ControlMsg
+
     /** Thumbnails near these times; one `ThumbReply` each follows on the thumbs channel. */
     data class Thumbs(val req: Long, val timesMs: List<Long>, val toleranceMs: Long) : ControlMsg
 
@@ -542,6 +646,9 @@ sealed interface ControlMsg {
         override fun toString() = "Invite(expiresMs=$expiresMs)"
     }
     data class JoinRequest(val request: PendingJoin) : ControlMsg
+    data class Name(val name: String) : ControlMsg
+    data class UpdateInfo(val current: String, val available: OtaRelease?, val upToDate: Boolean) : ControlMsg
+    data class OtaProgress(val status: OtaStatus) : ControlMsg
     data object Unknown : ControlMsg
 
     /** The `type` this message travels as (for messages about it). */
@@ -567,7 +674,11 @@ sealed interface ControlMsg {
             is SetTracking -> { put("type", "set_tracking"); put("on", m.on) }
             is SetPrivacy -> { put("type", "set_privacy"); put("on", m.on) }
             is SetDevMode -> { put("type", "set_dev_mode"); put("on", m.on); put("password", m.password) }
+            is SetName -> { put("type", "set_name"); put("name", m.name) }
+            CheckUpdate -> put("type", "check_update")
+            is StartUpdate -> { put("type", "start_update"); put("tag", m.tag) }
             is Privacy -> { put("type", "privacy"); put("on", m.on) }
+            is Name -> { put("type", "name"); put("name", m.name) }
             is Thumbs -> {
                 put("type", "thumbs"); put("req", m.req); putList("times_ms", m.timesMs) { JsonPrimitive(it) }; put("tolerance_ms", m.toleranceMs)
             }
@@ -586,6 +697,8 @@ sealed interface ControlMsg {
             }
             is Invite -> { put("type", "invite"); put("secret", m.secret); put("expires_ms", m.expiresMs) }
             is JoinRequest -> { put("type", "join_request"); put("request", m.request.json()) }
+            is UpdateInfo -> { put("type", "update_info"); put("current", m.current); put("available", m.available?.json()); put("up_to_date", m.upToDate) }
+            is OtaProgress -> { put("type", "ota_progress"); put("status", m.status.json()) }
             Unknown -> put("type", "unknown")
         }
     }
@@ -610,7 +723,11 @@ sealed interface ControlMsg {
             "set_tracking" -> SetTracking(o.bool("on"))
             "set_privacy" -> SetPrivacy(o.bool("on"))
             "set_dev_mode" -> SetDevMode(o.bool("on"), o.optStr("password"))
+            "set_name" -> SetName(o.str("name"))
+            "check_update" -> CheckUpdate
+            "start_update" -> StartUpdate(o.optStr("tag"))
             "privacy" -> Privacy(o.bool("on"))
+            "name" -> Name(o.str("name"))
             "thumbs" -> Thumbs(o.long("req"), o.arr("times_ms").map { it.jsonPrimitive.long }, o.long("tolerance_ms"))
             "ack" -> Ack(o.bool("ok"), o.optStr("code")?.let(ErrorCode::of), o.optStr("message"))
             "state" -> State(CameraState.from(o.obj("state")))
@@ -623,6 +740,8 @@ sealed interface ControlMsg {
             "devices" -> Devices(o.list("devices", DeviceSummary::from), o.list("pending", PendingJoin::from), o.str("you"))
             "invite" -> Invite(o.str("secret"), o.long("expires_ms"))
             "join_request" -> JoinRequest(PendingJoin.from(o.obj("request")))
+            "update_info" -> UpdateInfo(o.str("current"), if (o.has("available")) OtaRelease.from(o.obj("available")) else null, o.bool("up_to_date"))
+            "ota_progress" -> OtaProgress(OtaStatus.from(o.obj("status")))
             else -> Unknown
         }
     }
