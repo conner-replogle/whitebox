@@ -1,0 +1,357 @@
+//! Motion-gated on-camera object detection (person / pet / vehicle).
+//!
+//! Runs `detect::Detector` (`FastestDet` over MXU2-accelerated ncnn) on a
+//! dedicated low-priority thread (`wb_os::lower_thread_priority`) so live
+//! 30 fps H.264/Opus streaming is never disturbed.
+//!
+//! Idle (0% CPU) until IVS motion starts. While motion is active, the media
+//! loop snaps a 640×360 NV12 frame from FrameSource 1 every [`SNAP_EVERY`]
+//! (only if the worker is idle) via a 1-slot bounded channel.
+//!
+//! Temporal confirmation: a class is confirmed for the current motion event
+//! once it is seen with high confidence (`>= HIGH_CONF`) on any frame OR on
+//! at least two frames at normal confidence. This eliminates occasional
+//! single-frame false positives while still reacting on the very first frame
+//! for clear subjects.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::time::{Duration, Instant};
+
+use wb_device_t31::PanV3;
+use wb_proto::{DetectClass, MotionBox};
+
+/// How often to snap a frame while motion is active (never overlaps in-flight work).
+const SNAP_EVERY: Duration = Duration::from_millis(750);
+/// Keep showing the last detected boxes for this long before falling back to motion boxes.
+const BOX_TTL: Duration = Duration::from_millis(1800);
+/// Single-frame confidence high enough to confirm immediately (no 2nd frame needed).
+const HIGH_CONF: f32 = 0.72;
+
+struct Job {
+    event_at_ms: u64,
+    width: u32,
+    height: u32,
+    nv12: Vec<u8>,
+}
+
+struct Output {
+    event_at_ms: u64,
+    dets: Vec<detect::Detection>,
+    elapsed: Duration,
+    /// Return the NV12 buffer to avoid reallocating 345 KB every frame.
+    nv12: Vec<u8>,
+}
+
+/// What happened on one [`DetectorCtl::tick`].
+#[derive(Default)]
+pub struct DetectTick {
+    /// Classes newly confirmed on this tick for the active motion event.
+    pub newly_confirmed: Vec<DetectClass>,
+    /// All classes confirmed so far for the active motion event.
+    pub confirmed: Vec<DetectClass>,
+    /// Active motion event timestamp (`at_ms`), when `newly_confirmed` is non-empty.
+    pub event_at_ms: Option<u64>,
+    /// Fresh labeled boxes to show live viewers (or `None` if unchanged / expired).
+    pub boxes: Option<Vec<MotionBox>>,
+}
+
+/// Pure per-event class confirmation state (host unit-tested).
+#[derive(Default)]
+struct EventTracker {
+    event_at_ms: Option<u64>,
+    seen_frames: BTreeMap<DetectClass, u32>,
+    confirmed: BTreeSet<DetectClass>,
+}
+
+impl EventTracker {
+    fn start(&mut self, at_ms: u64) {
+        self.event_at_ms = Some(at_ms);
+        self.seen_frames.clear();
+        self.confirmed.clear();
+    }
+
+    fn end(&mut self) -> Vec<DetectClass> {
+        self.event_at_ms = None;
+        self.seen_frames.clear();
+        std::mem::take(&mut self.confirmed).into_iter().collect()
+    }
+
+    /// Incorporate one frame's detections for `event_at_ms`. Returns any
+    /// classes that became confirmed on this frame.
+    fn ingest(&mut self, event_at_ms: u64, dets: &[detect::Detection]) -> Vec<DetectClass> {
+        if self.event_at_ms != Some(event_at_ms) {
+            return Vec::new();
+        }
+        // Best score per class in this frame.
+        let mut best: BTreeMap<DetectClass, f32> = BTreeMap::new();
+        for d in dets {
+            let c = map_class(d.class);
+            let e = best.entry(c).or_insert(0.0);
+            if d.score > *e {
+                *e = d.score;
+            }
+        }
+        let mut newly = Vec::new();
+        for (c, score) in best {
+            let n = self.seen_frames.entry(c).or_insert(0);
+            *n = n.saturating_add(1);
+            if (*n >= 2 || score >= HIGH_CONF) && self.confirmed.insert(c) {
+                newly.push(c);
+            }
+        }
+        newly
+    }
+
+    fn confirmed(&self) -> Vec<DetectClass> {
+        self.confirmed.iter().copied().collect()
+    }
+}
+
+fn map_class(c: detect::Class) -> DetectClass {
+    match c {
+        detect::Class::Person => DetectClass::Person,
+        detect::Class::Pet => DetectClass::Pet,
+        detect::Class::Vehicle => DetectClass::Vehicle,
+    }
+}
+
+fn to_motion_boxes(dets: &[detect::Detection]) -> Vec<MotionBox> {
+    dets.iter()
+        .map(|d| MotionBox {
+            x: d.x,
+            y: d.y,
+            w: d.w,
+            h: d.h,
+            label: Some(map_class(d.class)),
+            score: Some(d.score),
+        })
+        .collect()
+}
+
+pub struct DetectorCtl {
+    jobs: SyncSender<Job>,
+    results: Receiver<Output>,
+    /// Reusable NV12 scratch buffer (swapped with worker).
+    buf: Vec<u8>,
+    in_flight: bool,
+    next_snap: Instant,
+    tracker: EventTracker,
+    last_boxes: Vec<MotionBox>,
+    last_boxes_at: Option<Instant>,
+}
+
+impl DetectorCtl {
+    /// Load the model from `dir` (`fastestdet.param` + `fastestdet.bin`) and
+    /// spawn the low-priority worker thread. Returns `None` if disabled or
+    /// unavailable (camera runs motion-only).
+    pub fn spawn(dir: &Path) -> Option<Self> {
+        let param = dir.join("fastestdet.param");
+        let bin = dir.join("fastestdet.bin");
+        if !param.exists() || !bin.exists() {
+            log::info!(
+                "detect: model files not found in {} (running motion-only)",
+                dir.display()
+            );
+            return None;
+        }
+        let mut det = match detect::Detector::open(&param, &bin, detect::Config::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                log::warn!("detect: unavailable ({e}); running motion-only");
+                return None;
+            }
+        };
+        let (jobs, job_rx) = mpsc::sync_channel::<Job>(1);
+        let (res_tx, results) = mpsc::channel::<Output>();
+        if let Err(e) = std::thread::Builder::new().name("detect".into()).spawn(move || {
+            wb_os::lower_thread_priority();
+            for job in job_rx {
+                let t0 = Instant::now();
+                let dets = match det.detect_nv12(&job.nv12, job.width, job.height) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        log::warn!("detect: inference failed: {e}");
+                        Vec::new()
+                    }
+                };
+                let elapsed = t0.elapsed();
+                if res_tx
+                    .send(Output {
+                        event_at_ms: job.event_at_ms,
+                        dets,
+                        elapsed,
+                        nv12: job.nv12,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }) {
+            log::warn!("detect: spawn worker failed: {e}");
+            return None;
+        }
+        Some(Self {
+            jobs,
+            results,
+            buf: Vec::new(),
+            in_flight: false,
+            next_snap: Instant::now(),
+            tracker: EventTracker::default(),
+            last_boxes: Vec::new(),
+            last_boxes_at: None,
+        })
+    }
+
+    pub fn on_motion_started(&mut self, now: Instant, at_ms: u64) {
+        self.tracker.start(at_ms);
+        self.next_snap = now;
+        self.last_boxes.clear();
+        self.last_boxes_at = None;
+    }
+
+    pub fn on_motion_ended(&mut self) -> Vec<DetectClass> {
+        self.last_boxes.clear();
+        self.last_boxes_at = None;
+        self.tracker.end()
+    }
+
+    /// Classes confirmed so far for the active motion event.
+    pub fn confirmed(&self) -> Vec<DetectClass> {
+        self.tracker.confirmed()
+    }
+
+    /// Whether we currently have fresh labeled object boxes (so callers can
+    /// prefer them over generic motion highlight boxes).
+    pub fn has_fresh_boxes(&self, now: Instant) -> bool {
+        !self.last_boxes.is_empty()
+            && self
+                .last_boxes_at
+                .is_some_and(|t| now.saturating_duration_since(t) < BOX_TTL)
+    }
+
+    /// Drain worker results and, if motion is active and not blocked (setup /
+    /// privacy), kick off the next NV12 snap when due. Never blocks.
+    pub fn tick(&mut self, now: Instant, cam: &mut PanV3, active: bool, blocked: bool) -> DetectTick {
+        let mut out = DetectTick::default();
+
+        // 1. Collect any finished inference.
+        loop {
+            match self.results.try_recv() {
+                Ok(res) => {
+                    self.in_flight = false;
+                    self.buf = res.nv12;
+                    if !res.dets.is_empty() {
+                        log::debug!(
+                            "detect: {} obj(s) in {:.0} ms: {:?}",
+                            res.dets.len(),
+                            res.elapsed.as_secs_f64() * 1000.0,
+                            res.dets
+                                .iter()
+                                .map(|d| (d.class, (d.score * 100.0) as u32))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    let newly = self.tracker.ingest(res.event_at_ms, &res.dets);
+                    if !newly.is_empty() {
+                        log::info!(
+                            "detect: confirmed {:?} (in {:.0} ms)",
+                            newly,
+                            res.elapsed.as_secs_f64() * 1000.0
+                        );
+                        out.newly_confirmed.extend(newly);
+                        out.event_at_ms = Some(res.event_at_ms);
+                    }
+                    if active && !blocked && self.tracker.event_at_ms == Some(res.event_at_ms) {
+                        let boxes = to_motion_boxes(&res.dets);
+                        if !boxes.is_empty() {
+                            self.last_boxes = boxes.clone();
+                            self.last_boxes_at = Some(now);
+                            out.boxes = Some(boxes);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        out.confirmed = self.tracker.confirmed();
+
+        // Expire stale object boxes if nothing was detected recently.
+        if !self.last_boxes.is_empty()
+            && self
+                .last_boxes_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= BOX_TTL)
+        {
+            self.last_boxes.clear();
+            self.last_boxes_at = None;
+        }
+
+        // 2. Schedule next snap if motion is active and worker is free.
+        let Some(event_at_ms) = self.tracker.event_at_ms else {
+            return out;
+        };
+        if !active || blocked || self.in_flight || now < self.next_snap {
+            return out;
+        }
+        if let Some(m) = cam.motion() {
+            let mut nv12 = std::mem::take(&mut self.buf);
+            match m.snap_nv12(&mut nv12) {
+                Ok((w, h)) => {
+                    match self.jobs.try_send(Job {
+                        event_at_ms,
+                        width: w,
+                        height: h,
+                        nv12,
+                    }) {
+                        Ok(()) => {
+                            self.in_flight = true;
+                            self.next_snap = now + SNAP_EVERY;
+                        }
+                        Err(TrySendError::Full(j)) | Err(TrySendError::Disconnected(j)) => {
+                            self.buf = j.nv12;
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.buf = nv12;
+                    log::warn!("detect: snap_nv12 failed: {e}");
+                    self.next_snap = now + SNAP_EVERY;
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn det(class: detect::Class, score: f32) -> detect::Detection {
+        detect::Detection { class, score, x: 0.1, y: 0.1, w: 0.2, h: 0.3 }
+    }
+
+    #[test]
+    fn high_conf_confirms_on_first_frame_low_conf_needs_two() {
+        let mut tr = EventTracker::default();
+        tr.start(1000);
+        // Low-conf pet (0.55) does not confirm on frame 1; high-conf person (0.82) does.
+        let n1 = tr.ingest(1000, &[det(detect::Class::Person, 0.82), det(detect::Class::Pet, 0.55)]);
+        assert_eq!(n1, vec![DetectClass::Person]);
+        assert_eq!(tr.confirmed(), vec![DetectClass::Person]);
+
+        // Second frame with pet confirms pet, does not re-emit person.
+        let n2 = tr.ingest(1000, &[det(detect::Class::Person, 0.80), det(detect::Class::Pet, 0.58)]);
+        assert_eq!(n2, vec![DetectClass::Pet]);
+        assert_eq!(tr.confirmed(), vec![DetectClass::Person, DetectClass::Pet]);
+
+        // Stale result from an older event is ignored.
+        let stale = tr.ingest(999, &[det(detect::Class::Vehicle, 0.95)]);
+        assert!(stale.is_empty());
+
+        // End returns confirmed set and resets.
+        assert_eq!(tr.end(), vec![DetectClass::Person, DetectClass::Pet]);
+        assert!(tr.confirmed().is_empty());
+    }
+}

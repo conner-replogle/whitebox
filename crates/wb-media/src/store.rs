@@ -65,11 +65,13 @@ pub fn list_segments(dir: &Path) -> Vec<Segment> {
 }
 
 /// A motion event bookmark over the continuous recording (wall ms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MotionBookmark {
     pub start: u64,
     pub end: u64,
     pub peak: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 pub fn append_event(dir: &Path, ev: &MotionBookmark) -> std::io::Result<()> {

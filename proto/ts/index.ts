@@ -6,6 +6,7 @@ export type { CameraPresence } from "./CameraPresence";
 export type { CameraState } from "./CameraState";
 export type { ControlFrame } from "./ControlFrame";
 export type { ControlMsg } from "./ControlMsg";
+export type { DetectClass } from "./DetectClass";
 export type { DeviceInfo } from "./DeviceInfo";
 export type { DeviceRole } from "./DeviceRole";
 export type { DeviceSummary } from "./DeviceSummary";

@@ -5,6 +5,7 @@ members = [
     "crates/imp",
     "crates/t31-hal",
     "crates/opus",
+    "crates/detect",
     "crates/wb-core",
     "crates/wb-device-t31",
     "crates/wb-proto",

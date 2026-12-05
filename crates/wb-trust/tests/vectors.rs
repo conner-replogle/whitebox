@@ -228,6 +228,7 @@ fn push_vector() {
             kind: wb_proto::PushKind::Motion,
             at_ms,
             img: Some(img.clone()),
+            labels: Vec::new(),
         };
         let device = "fW3SC6KxeiuMXl4lGjCsTA".to_string();
         let presence = wb_proto::PresenceNote { home: true, ts: 1_764_547_200_123 };

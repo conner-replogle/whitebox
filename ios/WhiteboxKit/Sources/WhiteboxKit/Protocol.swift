@@ -99,6 +99,8 @@ public struct CameraState: Codable, Sendable, Equatable {
     public var ota: OtaStatus?
     /// Camera supports standby WebRTC connections (Offer.standby / ControlMsg.standby).
     public var standby: Bool
+    /// On-camera object detection (person / pet / vehicle) is active.
+    public var detection: Bool
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -119,6 +121,7 @@ public struct CameraState: Codable, Sendable, Equatable {
         otaRepo = try c.opt("ota_repo")
         ota = try c.opt("ota")
         standby = try c.or("standby", false)
+        detection = try c.or("detection", false)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -140,6 +143,7 @@ public struct CameraState: Codable, Sendable, Equatable {
         try c.put("ota_repo", otaRepo)
         try c.put("ota", ota)
         if standby { try c.put("standby", true) }
+        if detection { try c.put("detection", true) }
     }
 }
 
@@ -226,23 +230,91 @@ public struct RecordingSpan: Codable, Sendable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey { case startMs = "start_ms", endMs = "end_ms" }
 }
 
+public enum DetectClass: String, Codable, Sendable, Equatable, Hashable, CaseIterable, Identifiable {
+    case person, pet, vehicle, unknown
+
+    public var id: String { rawValue }
+    public static let choices: [DetectClass] = [.person, .pet, .vehicle]
+
+    public var title: String {
+        switch self {
+        case .person: "Person"
+        case .pet: "Pet"
+        case .vehicle: "Vehicle"
+        case .unknown: "Object"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .person: "figure.walk"
+        case .pet: "pawprint"
+        case .vehicle: "car"
+        case .unknown: "viewfinder"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self = DetectClass(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+
+    /// Format a push-alert body from detected classes (e.g. "Person detected",
+    /// "Person & Pet detected"), falling back to "Motion detected".
+    public static func alertBody(for labels: [DetectClass], kind: String) -> String {
+        let known = labels.filter { $0 != .unknown }
+        guard !known.isEmpty else {
+            return kind == "motion" ? "Motion detected" : "Something happened"
+        }
+        let names = known.map(\.title)
+        let joined: String
+        switch names.count {
+        case 1: joined = names[0]
+        case 2: joined = "\(names[0]) & \(names[1])"
+        default: joined = names.dropLast().joined(separator: ", ") + " & " + names.last!
+        }
+        return "\(joined) detected"
+    }
+}
+
 public struct MotionSpan: Codable, Sendable, Equatable, Hashable {
     public var startMs: UInt64
     public var endMs: UInt64
     public var peakPermille: UInt32
-    enum CodingKeys: String, CodingKey { case startMs = "start_ms", endMs = "end_ms", peakPermille = "peak_permille" }
+    public var labels: [DetectClass]
+
+    public init(startMs: UInt64, endMs: UInt64, peakPermille: UInt32, labels: [DetectClass] = []) {
+        self.startMs = startMs; self.endMs = endMs; self.peakPermille = peakPermille; self.labels = labels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        startMs = try c.get("start_ms")
+        endMs = try c.get("end_ms")
+        peakPermille = try c.get("peak_permille")
+        labels = try c.or("labels", [])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        try c.put("start_ms", startMs)
+        try c.put("end_ms", endMs)
+        try c.put("peak_permille", peakPermille)
+        if !labels.isEmpty { try c.put("labels", labels) }
+    }
 }
 
-/// A box around something moving, in fractions of the whole picture
-/// (0...1 from the left and top edges).
+/// A box around something moving (or a detected object), in fractions of the
+/// whole picture (0...1 from the left and top edges).
 public struct MotionBox: Codable, Sendable, Equatable, Hashable {
     public var x: Double
     public var y: Double
     public var w: Double
     public var h: Double
+    public var label: DetectClass?
+    public var score: Double?
 
-    public init(x: Double, y: Double, w: Double, h: Double) {
-        self.x = x; self.y = y; self.w = w; self.h = h
+    public init(x: Double, y: Double, w: Double, h: Double, label: DetectClass? = nil, score: Double? = nil) {
+        self.x = x; self.y = y; self.w = w; self.h = h; self.label = label; self.score = score
     }
 }
 
@@ -325,14 +397,14 @@ public struct DeviceSummary: Codable, Sendable, Equatable, Hashable, Identifiabl
 
 public enum CameraEvent: Codable, Sendable, Equatable {
     case motionStarted(atMs: UInt64)
-    case motionEnded(startMs: UInt64, endMs: UInt64, peakPermille: UInt32)
+    case motionEnded(startMs: UInt64, endMs: UInt64, peakPermille: UInt32, labels: [DetectClass])
     case unknown
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         switch try c.get("kind") as String {
         case "motion_started": self = .motionStarted(atMs: try c.get("at_ms"))
-        case "motion_ended": self = .motionEnded(startMs: try c.get("start_ms"), endMs: try c.get("end_ms"), peakPermille: try c.get("peak_permille"))
+        case "motion_ended": self = .motionEnded(startMs: try c.get("start_ms"), endMs: try c.get("end_ms"), peakPermille: try c.get("peak_permille"), labels: try c.or("labels", []))
         default: self = .unknown
         }
     }
@@ -342,8 +414,9 @@ public enum CameraEvent: Codable, Sendable, Equatable {
         switch self {
         case .motionStarted(let at):
             try c.put("kind", "motion_started"); try c.put("at_ms", at)
-        case .motionEnded(let s, let e, let p):
+        case .motionEnded(let s, let e, let p, let labels):
             try c.put("kind", "motion_ended"); try c.put("start_ms", s); try c.put("end_ms", e); try c.put("peak_permille", p)
+            if !labels.isEmpty { try c.put("labels", labels) }
         case .unknown:
             try c.put("kind", "unknown")
         }
@@ -388,9 +461,11 @@ public struct NotifySettings: Codable, Sendable, Equatable {
     public var mode: NotifyMode
     /// Include a picture in alerts.
     public var images: Bool
+    /// Object classes to alert on (empty: any motion).
+    public var classes: [DetectClass]
 
-    public init(token: String, env: PushEnv, key: String, mode: NotifyMode, images: Bool = true) {
-        (self.token, self.env, self.key, self.mode, self.images) = (token, env, key, mode, images)
+    public init(token: String, env: PushEnv, key: String, mode: NotifyMode, images: Bool = true, classes: [DetectClass] = []) {
+        (self.token, self.env, self.key, self.mode, self.images, self.classes) = (token, env, key, mode, images, classes)
     }
 
     public init(from decoder: Decoder) throws {
@@ -400,6 +475,7 @@ public struct NotifySettings: Codable, Sendable, Equatable {
         key = try c.get("key")
         mode = try c.get("mode")
         images = try c.or("images", true)
+        classes = try c.or("classes", [])
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -409,6 +485,7 @@ public struct NotifySettings: Codable, Sendable, Equatable {
         try c.put("key", key)
         try c.put("mode", mode)
         try c.put("images", images)
+        if !classes.isEmpty { try c.put("classes", classes) }
     }
 }
 
@@ -420,7 +497,32 @@ public struct PushNote: Codable, Sendable, Equatable {
     public var atMs: UInt64
     /// The alert's picture, kept (sealed) by the relay.
     public var img: AlertImageRef?
-    enum CodingKeys: String, CodingKey { case camera, name, kind, atMs = "at_ms", img }
+    /// Detected object classes for this alert (empty: generic motion).
+    public var labels: [DetectClass]
+
+    public init(camera: String, name: String, kind: String, atMs: UInt64, img: AlertImageRef? = nil, labels: [DetectClass] = []) {
+        self.camera = camera; self.name = name; self.kind = kind; self.atMs = atMs; self.img = img; self.labels = labels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        camera = try c.get("camera")
+        name = try c.get("name")
+        kind = try c.get("kind")
+        atMs = try c.get("at_ms")
+        img = try c.opt("img")
+        labels = try c.or("labels", [])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        try c.put("camera", camera)
+        try c.put("name", name)
+        try c.put("kind", kind)
+        try c.put("at_ms", atMs)
+        try c.put("img", img)
+        if !labels.isEmpty { try c.put("labels", labels) }
+    }
 }
 
 /// Where an alert's picture is and the key that opens it (only inside a sealed note).

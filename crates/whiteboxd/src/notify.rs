@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use wb_proto::{NotifyMode, NotifySettings};
+use wb_proto::{DetectClass, NotifyMode, NotifySettings};
 
 /// At most one alert per phone this often (a busy scene starts many events).
 pub const COOLDOWN: Duration = Duration::from_secs(60);
@@ -137,12 +137,52 @@ impl Notify {
         self.devices.iter().any(|(id, e)| paired(id) && e.home == Some(true))
     }
 
-    /// Motion started: the paired devices to alert now (and mark them alerted).
+    /// Motion started: the paired devices that want *unfiltered* motion alerts
+    /// now (empty `classes`) and mark them alerted. Devices with a non-empty
+    /// `classes` filter wait for [`Self::detected`] so false motion does not
+    /// burn their cooldown.
     pub fn motion(&mut self, now: Instant, paired: impl Fn(&str) -> bool) -> Vec<(String, Entry)> {
+        self.select(now, None, paired)
+    }
+
+    /// Object classes confirmed during an active motion event: the paired
+    /// devices whose `classes` filter overlaps `labels` and are eligible now
+    /// (marking them alerted).
+    pub fn detected(
+        &mut self,
+        now: Instant,
+        labels: &[DetectClass],
+        paired: impl Fn(&str) -> bool,
+    ) -> Vec<(String, Entry)> {
+        if labels.is_empty() {
+            return Vec::new();
+        }
+        self.select(now, Some(labels), paired)
+    }
+
+    fn select(
+        &mut self,
+        now: Instant,
+        labels: Option<&[DetectClass]>,
+        paired: impl Fn(&str) -> bool,
+    ) -> Vec<(String, Entry)> {
         let anyone_home = self.anyone_home(&paired);
         let mut out = Vec::new();
         for (id, e) in &self.devices {
             if !paired(id) || e.settings.token.is_empty() || !wb_trust::push::valid_key(&e.settings.key) {
+                continue;
+            }
+            let class_match = match labels {
+                None => e.settings.classes.is_empty(),
+                Some(got) => {
+                    !e.settings.classes.is_empty()
+                        && e.settings
+                            .classes
+                            .iter()
+                            .any(|c| *c != DetectClass::Unknown && got.contains(c))
+                }
+            };
+            if !class_match {
                 continue;
             }
             let wanted = match e.settings.mode {
@@ -172,7 +212,14 @@ mod tests {
     use wb_proto::PushEnv;
 
     fn settings(mode: NotifyMode) -> NotifySettings {
-        NotifySettings { token: "ab".repeat(32), env: PushEnv::Sandbox, key: wb_trust::b64u(&[1; 32]), mode, images: true }
+        NotifySettings {
+            token: "ab".repeat(32),
+            env: PushEnv::Sandbox,
+            key: wb_trust::b64u(&[1; 32]),
+            mode,
+            images: true,
+            classes: Vec::new(),
+        }
     }
 
     fn ids(v: &[(String, Entry)]) -> Vec<&str> {
@@ -250,5 +297,43 @@ mod tests {
         assert!(check(&NotifySettings { key: "short".into(), ..settings(NotifyMode::Away) }).is_err());
         // An empty token is allowed: it turns alerts off but keeps presence.
         assert!(check(&NotifySettings { token: String::new(), ..settings(NotifyMode::Away) }).is_ok());
+    }
+
+    #[test]
+    fn filtered_devices_skip_raw_motion_and_preserve_cooldown() {
+        let mut n = Notify::load(None);
+        let mut s_person = settings(NotifyMode::Always);
+        s_person.classes = vec![DetectClass::Person];
+        let mut s_pet = settings(NotifyMode::Always);
+        s_pet.classes = vec![DetectClass::Pet];
+        n.set("all", settings(NotifyMode::Always));
+        n.set("person_only", s_person);
+        n.set("pet_only", s_pet);
+
+        let paired = |_: &str| true;
+        let t0 = Instant::now();
+        // Raw motion only alerts unfiltered devices; filtered devices don't burn cooldown.
+        assert_eq!(ids(&n.motion(t0, paired)), vec!["all"]);
+        // Vehicle confirmed: nobody filtered for Vehicle.
+        assert!(n.detected(t0 + Duration::from_secs(1), &[DetectClass::Vehicle], paired).is_empty());
+        // Person confirmed 5 s later: person_only alerts immediately!
+        assert_eq!(
+            ids(&n.detected(t0 + Duration::from_secs(5), &[DetectClass::Person], paired)),
+            vec!["person_only"]
+        );
+        // Second person detection within 60 s respects cooldown, while pet_only still alerts.
+        assert_eq!(
+            ids(&n.detected(
+                t0 + Duration::from_secs(10),
+                &[DetectClass::Person, DetectClass::Pet],
+                paired
+            )),
+            vec!["pet_only"]
+        );
+        // After cooldown expires, person_only can alert again.
+        assert_eq!(
+            ids(&n.detected(t0 + Duration::from_secs(66), &[DetectClass::Person], paired)),
+            vec!["person_only"]
+        );
     }
 }

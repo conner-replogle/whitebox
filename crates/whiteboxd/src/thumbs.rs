@@ -61,6 +61,18 @@ impl Capture {
         self.motion = Some((now + MOTION_DELAY, at_ms));
     }
 
+    /// Take an alert picture for `at_ms` right away (used when an object class
+    /// is confirmed after the initial `MOTION_DELAY` picture already completed).
+    /// No-op if a motion picture for `at_ms` is already queued or in flight.
+    pub fn motion_now(&mut self, now: Instant, at_ms: u64) {
+        if self.motion.is_some_and(|(_, a)| a == at_ms)
+            || matches!(self.inflight, Some(Shot::Motion(a)) if a == at_ms)
+        {
+            return;
+        }
+        self.motion = Some((now, at_ms));
+    }
+
     /// `allowed`: not in setup mode. `recording`: periodic pictures are wanted.
     pub fn tick(&mut self, now: Instant, cam: Option<&mut PanV3Motion>, allowed: bool, recording: bool, out: &mut Vec<Taken>) {
         let Some(cam) = cam.filter(|c| c.has_thumbnails() && allowed) else {

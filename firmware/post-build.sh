@@ -24,6 +24,12 @@ install -D -m 0755 "$ROOT/deploy/thingino/whitebox-supervise" "$TARGET/usr/sbin/
 install -D -m 0755 "$ROOT/deploy/thingino/whitebox-ota-apply" "$TARGET/usr/sbin/whitebox-ota-apply"
 install -D -m 0755 "$ROOT/deploy/thingino/S95whitebox" "$TARGET/etc/init.d/S95whitebox"
 
+# On-camera object detection model (FastestDet, BSD-3-Clause, fetched by `cargo xtask sdk`).
+MODEL_DIR="$ROOT/.sdk/models"
+[ -s "$MODEL_DIR/fastestdet.param" ] && [ -s "$MODEL_DIR/fastestdet.bin" ] || die "FastestDet model missing in $MODEL_DIR (run cargo xtask sdk)"
+install -D -m 0644 "$MODEL_DIR/fastestdet.param" "$TARGET/usr/share/whitebox/fastestdet.param"
+install -D -m 0644 "$MODEL_DIR/fastestdet.bin" "$TARGET/usr/share/whitebox/fastestdet.bin"
+
 # Defaults; the camera's own files (identity, devices, prefs, token) are
 # created at runtime in the overlay and survive an OTA that keeps /overlay.
 install -d -m 0700 "$TARGET/etc/whitebox"

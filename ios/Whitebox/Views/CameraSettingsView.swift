@@ -61,11 +61,23 @@ struct CameraSettingsView: View {
                             } label: {
                                 Label("Motion Alerts", systemImage: "bell")
                             }
+                            if session.state?.detection == true && alerts.mode(session.id) != .off {
+                                ForEach(DetectClass.choices) { cls in
+                                    Toggle(isOn: Binding(
+                                        get: { alerts.classes(session.id).contains(cls) },
+                                        set: { alerts.setClass(cls, enabled: $0, for: session.id) }
+                                    )) {
+                                        Label("Alert on \(cls.title)", systemImage: cls.symbol)
+                                    }
+                                }
+                            }
                         }
                     } header: {
                         Text("Motion & Alerts")
                     } footer: {
-                        if session.state?.tracking != nil {
+                        if session.state?.detection == true && alertsEnabled && alerts.mode(session.id) != .off {
+                            Text("Turn on specific object types to filter alerts, or leave all off to alert on any motion.")
+                        } else if session.state?.tracking != nil {
                             Text("Motion tracking turns the camera automatically to follow movement.")
                         }
                     }

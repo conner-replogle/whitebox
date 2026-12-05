@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::Message;
 use wb_os::PollFd;
-use wb_proto::{CameraEvent, ErrorCode, HubFrame, HubMsg, PendingJoin, PushKind, PushNote, Role, SealedMsg};
+use wb_proto::{CameraEvent, DetectClass, ErrorCode, HubFrame, HubMsg, PendingJoin, PushKind, PushNote, Role, SealedMsg};
 use wb_trust::{Action, Incoming, Trust};
 
 use crate::notify::Notify;
@@ -95,7 +95,9 @@ pub enum FromMedia {
     Actions(Vec<Action>),
     /// The picture for the alerts about the motion that started at `at_ms`
     /// (`None`: there won't be one). Alerts wait for it, briefly.
-    AlertImage { at_ms: u64, jpeg: Option<Vec<u8>> },
+    AlertImage { at_ms: u64, jpeg: Option<Vec<u8>>, labels: Vec<DetectClass> },
+    /// Object classes confirmed during the motion event that started at `at_ms`.
+    Detected { at_ms: u64, labels: Vec<DetectClass> },
 }
 
 /// Alerts held back for their picture: the media loop takes it a moment
@@ -103,11 +105,21 @@ pub enum FromMedia {
 struct PendingAlert {
     at_ms: u64,
     due: Vec<(String, crate::notify::Entry)>,
+    labels: Vec<DetectClass>,
     deadline: Instant,
 }
 
 /// Alerts go out without a picture if none came by then.
 const ALERT_IMAGE_WAIT: Duration = Duration::from_secs(3);
+
+fn merge_labels(dst: &mut Vec<DetectClass>, src: &[DetectClass]) {
+    for &c in src {
+        if c != DetectClass::Unknown && !dst.contains(&c) {
+            dst.push(c);
+        }
+    }
+    dst.sort();
+}
 
 /// The media loop's end of signaling.
 pub struct Signaling {
@@ -358,9 +370,33 @@ impl Worker {
                         }
                         ids.iter().map(|id| self.to_device(id, SealedMsg::Event { event: event.clone() })).collect()
                     }
-                    Ok(FromMedia::AlertImage { at_ms, jpeg }) => {
-                        if let Some(p) = self.pending_alert.take_if(|p| p.at_ms == at_ms) {
+                    Ok(FromMedia::AlertImage { at_ms, jpeg, labels }) => {
+                        if let Some(mut p) = self.pending_alert.take_if(|p| p.at_ms == at_ms) {
+                            merge_labels(&mut p.labels, &labels);
                             self.send_alerts(&mut ws, p, jpeg)?;
+                        }
+                        vec![]
+                    }
+                    Ok(FromMedia::Detected { at_ms, labels }) => {
+                        let ids: Vec<String> = self.trust().hub_devices().into_iter().map(|d| d.id).collect();
+                        if let Some(p) = self.pending_alert.as_mut().filter(|p| p.at_ms == at_ms) {
+                            merge_labels(&mut p.labels, &labels);
+                        }
+                        let due = self.notify.detected(Instant::now(), &labels, |id| ids.iter().any(|p| p == id));
+                        if !due.is_empty() {
+                            if let Some(p) = self.pending_alert.as_mut().filter(|p| p.at_ms == at_ms) {
+                                p.due.extend(due);
+                            } else {
+                                if let Some(old) = self.pending_alert.take() {
+                                    self.send_alerts(&mut ws, old, None)?;
+                                }
+                                self.pending_alert = Some(PendingAlert {
+                                    at_ms,
+                                    due,
+                                    labels,
+                                    deadline: Instant::now() + ALERT_IMAGE_WAIT,
+                                });
+                            }
                         }
                         vec![]
                     }
@@ -452,7 +488,7 @@ impl Worker {
             }
             return None;
         }
-        Some(PendingAlert { at_ms, due, deadline: Instant::now() + ALERT_IMAGE_WAIT })
+        Some(PendingAlert { at_ms, due, labels: Vec::new(), deadline: Instant::now() + ALERT_IMAGE_WAIT })
     }
 
     fn send_alerts(&mut self, ws: &mut Ws, p: PendingAlert, jpeg: Option<Vec<u8>>) -> Result<(), String> {
@@ -487,10 +523,21 @@ impl Worker {
         for (device, e) in p.due {
             let img = img.clone().filter(|_| e.settings.images);
             let with = if img.is_some() { " with a picture" } else { "" };
-            let note = PushNote { camera: camera.clone(), name: name.clone(), kind: PushKind::Motion, at_ms: p.at_ms, img };
+            let note = PushNote {
+                camera: camera.clone(),
+                name: name.clone(),
+                kind: PushKind::Motion,
+                at_ms: p.at_ms,
+                img,
+                labels: p.labels.clone(),
+            };
             match wb_trust::push::seal_note(&e.settings.key, &note) {
                 Ok(payload) => {
-                    log::info!("notify: alerting {device}{with}");
+                    if p.labels.is_empty() {
+                        log::info!("notify: alerting {device}{with}");
+                    } else {
+                        log::info!("notify: alerting {device}{with} ({:?})", p.labels);
+                    }
                     frames.push(
                         HubFrame::new(HubMsg::Push { token: e.settings.token, env: e.settings.env, camera: camera.clone(), payload }).to(device),
                     )

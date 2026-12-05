@@ -29,7 +29,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
               let note = try? PushBox.open(key: key, camera: camera, payload: payload)
         else { return finish(content) }
         content.title = note.name
-        content.body = note.kind == "motion" ? "Motion detected" : "Something happened"
+        content.body = DetectClass.alertBody(for: note.labels, kind: note.kind)
         content.threadIdentifier = camera
         best = content.copy() as? UNNotificationContent
         guard let img = note.img, let relay = PushRelays.all()[camera] else { return finish(content) }

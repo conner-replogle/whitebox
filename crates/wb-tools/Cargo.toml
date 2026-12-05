@@ -48,11 +48,16 @@ path = "src/bin/bootseq.rs"
 name = "perfbench"
 path = "src/bin/perfbench.rs"
 
+[[bin]]
+name = "detecttest"
+path = "src/bin/detecttest.rs"
+
 [dependencies]
 wb-core = { path = "../wb-core" }
 wb-device-t31 = { path = "../wb-device-t31" }
 t31-hal = { path = "../t31-hal" }
 opus = { path = "../opus" }
+detect = { path = "../detect" }
 wb-media = { path = "../wb-media" }
 wb-os = { path = "../wb-os" }
 str0m = { version = "0.25", default-features = false, features = ["rust-crypto"] }

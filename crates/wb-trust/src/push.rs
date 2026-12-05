@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn round_trip_and_binding() {
         let key = b64u(&[7; 32]);
-        let note = PushNote { camera: "cam-a".into(), name: "Porch".into(), kind: PushKind::Motion, at_ms: 42, img: None };
+        let note = PushNote { camera: "cam-a".into(), name: "Porch".into(), kind: PushKind::Motion, at_ms: 42, img: None, labels: Vec::new() };
         let p = seal_note(&key, &note).unwrap();
         assert_eq!(open_note(&key, "cam-a", &p).unwrap(), note);
         // Another camera's id, another key, a flipped bit: refused.

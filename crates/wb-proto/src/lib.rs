@@ -232,6 +232,8 @@ pub enum CameraEvent {
         #[cfg_attr(feature = "ts", ts(type = "number"))]
         end_ms: u64,
         peak_permille: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<DetectClass>,
     },
     #[serde(other)]
     Unknown,
@@ -387,6 +389,10 @@ pub struct NotifySettings {
     /// notification extension). Absent from older apps: on.
     #[serde(default = "yes")]
     pub images: bool,
+    /// Object classes to alert on (e.g. `[Person, Pet]`). Empty (or absent
+    /// from older apps): alert on any motion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<DetectClass>,
 }
 
 fn yes() -> bool {
@@ -446,6 +452,9 @@ pub struct PushNote {
     /// The alert's picture, kept by the relay ([`HubMsg::AlertImage`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img: Option<AlertImageRef>,
+    /// Detected object classes for this alert (empty: generic motion).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<DetectClass>,
 }
 
 /// Where an alert's picture is and the key that opens it. Only inside a
@@ -466,6 +475,38 @@ pub enum PushKind {
     Motion,
     #[serde(other)]
     Unknown,
+}
+
+/// Coarse object class detected on the camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum DetectClass {
+    Person,
+    Pet,
+    Vehicle,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DetectClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Pet => "pet",
+            Self::Vehicle => "vehicle",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse_known(s: &str) -> Option<Self> {
+        match s {
+            "person" => Some(Self::Person),
+            "pet" => Some(Self::Pet),
+            "vehicle" => Some(Self::Vehicle),
+            _ => None,
+        }
+    }
 }
 
 // ───────────────────────────── control ─────────────────────────────
@@ -708,6 +749,9 @@ pub struct CameraState {
     /// Camera supports standby WebRTC connections (`Offer.standby` / `ControlMsg::Standby`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub standby: bool,
+    /// On-camera object detection (person / pet / vehicle) is active.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detection: bool,
 }
 
 /// A verified GitHub Release ready for the camera to install.
@@ -762,8 +806,9 @@ pub struct RecordingSpan {
     pub end_ms: u64,
 }
 
-/// A box around something moving, in fractions of the picture (0..=1 from
-/// the left and top edges; the whole frame, before any cropping to fit).
+/// A box around something moving (or a detected object), in fractions of the
+/// picture (0..=1 from the left and top edges; the whole frame, before any
+/// cropping to fit).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(TS), ts(export))]
 pub struct MotionBox {
@@ -771,9 +816,13 @@ pub struct MotionBox {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<DetectClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(TS), ts(export))]
 pub struct MotionSpan {
     #[cfg_attr(feature = "ts", ts(type = "number"))]
@@ -781,6 +830,8 @@ pub struct MotionSpan {
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub end_ms: u64,
     pub peak_permille: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<DetectClass>,
 }
 
 // ───────────────────────────── helpers ─────────────────────────────

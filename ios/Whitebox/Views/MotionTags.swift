@@ -17,21 +17,41 @@ struct MotionTags: View {
     /// The camera's picture, 1920x1080.
     var aspect: CGFloat = 16 / 9
 
-    static let color = Color(red: 0.2, green: 0.95, blue: 0.4)
+    static func color(for label: DetectClass?) -> Color {
+        switch label {
+        case .person: Color(red: 0.2, green: 0.95, blue: 0.4)
+        case .pet: .orange
+        case .vehicle: Color(red: 0.3, green: 0.75, blue: 1.0)
+        case .unknown, nil: Color(red: 0.2, green: 0.95, blue: 0.4)
+        }
+    }
 
     var body: some View {
         GeometryReader { g in
             let video = Self.videoRect(in: g.size, aspect: aspect, fill: fill)
             ZStack(alignment: .topLeading) {
                 // By index, so a box that moves glides instead of blinking.
-                ForEach(Array(boxes.prefix(2).enumerated()), id: \.offset) { _, b in
+                ForEach(Array(boxes.prefix(4).enumerated()), id: \.offset) { _, b in
                     let r = Self.rect(b, in: video)
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .stroke(Self.color, lineWidth: 2)
-                        .shadow(color: .black.opacity(0.5), radius: 1.5)
-                        .frame(width: r.width, height: r.height)
-                        .position(x: r.midX, y: r.midY)
-                        .transition(.opacity)
+                    let tint = Self.color(for: b.label)
+                    ZStack(alignment: .topLeading) {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .stroke(tint, lineWidth: 2)
+                            .shadow(color: .black.opacity(0.5), radius: 1.5)
+                        if let label = b.label, label != .unknown {
+                            let pct = b.score.map { " \(Int(($0 * 100).rounded()))%" } ?? ""
+                            Text("\(label.title)\(pct)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(tint, in: .rect(cornerRadius: 3))
+                                .offset(x: 2, y: 2)
+                        }
+                    }
+                    .frame(width: r.width, height: r.height)
+                    .position(x: r.midX, y: r.midY)
+                    .transition(.opacity)
                 }
             }
             .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)

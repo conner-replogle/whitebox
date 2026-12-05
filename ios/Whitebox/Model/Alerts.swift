@@ -43,6 +43,7 @@ final class Alerts: NSObject {
     private(set) var permission: UNAuthorizationStatus = .notDetermined
     private(set) var token: String?
     private(set) var modes: [String: NotifyMode]
+    private(set) var alertClasses: [String: [DetectClass]]
     private(set) var home: HomePlace?
     /// From the geofence; nil when there's no home or it hasn't said yet.
     private(set) var isHome: Bool?
@@ -72,11 +73,14 @@ final class Alerts: NSObject {
         static let device = "alerts.deviceID"
         static let presenceSent = "alerts.presenceSent"
         static let images = "alerts.images"
+        static let classes = "alerts.classes"
     }
 
     override private init() {
         token = defaults.string(forKey: Key.token)
         modes = ((defaults.dictionary(forKey: Key.modes) as? [String: String]) ?? [:]).compactMapValues(NotifyMode.init(rawValue:))
+        alertClasses = ((defaults.dictionary(forKey: Key.classes) as? [String: [String]]) ?? [:])
+            .mapValues { $0.compactMap(DetectClass.init(rawValue:)).filter { $0 != .unknown } }
         let place = defaults.data(forKey: Key.home).flatMap { try? JSONDecoder().decode(HomePlace.self, from: $0) }
         home = place
         isHome = place == nil ? nil : defaults.object(forKey: Key.isHome) as? Bool
@@ -162,13 +166,35 @@ final class Alerts: NSObject {
         onSettingsChanged?()
     }
 
+    /// Object classes to alert on for `camera` (empty: alert on any motion).
+    func classes(_ camera: String) -> [DetectClass] { alertClasses[camera] ?? [] }
+
+    func setClass(_ cls: DetectClass, enabled: Bool, for camera: String) {
+        var list = alertClasses[camera] ?? []
+        if enabled {
+            if !list.contains(cls) { list.append(cls) }
+        } else {
+            list.removeAll { $0 == cls }
+        }
+        alertClasses[camera] = list.isEmpty ? nil : list
+        defaults.set(alertClasses.mapValues { $0.map(\.rawValue) }, forKey: Key.classes)
+        onSettingsChanged?()
+    }
+
     /// What to tell `camera` (nil if this phone can't make a push key).
     func settings(for camera: String) -> NotifySettings? {
         guard let key = try? PushKeys.keyOrCreate(camera: camera) else { return nil }
         // Without permission (or a token yet) the camera gets no token: it
         // sends nothing, but still learns the push key for presence.
         let token = allowed ? (self.token ?? "") : ""
-        return NotifySettings(token: token, env: .current, key: key.base64URL, mode: mode(camera), images: images)
+        return NotifySettings(
+            token: token,
+            env: .current,
+            key: key.base64URL,
+            mode: mode(camera),
+            images: images,
+            classes: classes(camera)
+        )
     }
 
     /// A camera just got our settings: it can now read our presence.
@@ -192,6 +218,10 @@ final class Alerts: NSObject {
         if modes.keys.contains(where: { !ids.contains($0) }) {
             modes = modes.filter { ids.contains($0.key) }
             defaults.set(modes.mapValues(\.rawValue), forKey: Key.modes)
+        }
+        if alertClasses.keys.contains(where: { !ids.contains($0) }) {
+            alertClasses = alertClasses.filter { ids.contains($0.key) }
+            defaults.set(alertClasses.mapValues { $0.map(\.rawValue) }, forKey: Key.classes)
         }
         for camera in PushKeys.all().keys where !ids.contains(camera) {
             PushKeys.remove(camera: camera)
@@ -359,15 +389,18 @@ extension Alerts: CLLocationManagerDelegate {
 
 extension Alerts: UNUserNotificationCenterDelegate {
     /// In the foreground: show it, unless that camera's live view is on screen.
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+    @MainActor
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let camera = notification.request.content.userInfo["c"] as? String
-        let watching = await MainActor.run { self.watching }
-        return camera != nil && camera == watching ? [] : [.banner, .list, .sound]
+        completionHandler(camera != nil && camera == watching ? [] : [.banner, .list, .sound])
     }
 
     /// Tapped: open that camera.
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard let camera = response.notification.request.content.userInfo["c"] as? String else { return }
-        await MainActor.run { self.onOpenCamera?(camera) }
+    @MainActor
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        if let camera = response.notification.request.content.userInfo["c"] as? String {
+            onOpenCamera?(camera)
+        }
+        completionHandler()
     }
 }

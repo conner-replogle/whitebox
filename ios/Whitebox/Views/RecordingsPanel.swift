@@ -513,7 +513,17 @@ struct MotionList: View {
                             }
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(Fmt.time(m.startMs)).font(.body.monospacedDigit())
-                                Text(relative(m.startMs)).font(.caption).foregroundStyle(.secondary)
+                                HStack(spacing: 6) {
+                                    Text(relative(m.startMs)).font(.caption).foregroundStyle(.secondary)
+                                    ForEach(m.labels.filter { $0 != .unknown }, id: \.self) { cls in
+                                        Label(cls.title, systemImage: cls.symbol)
+                                            .font(.caption2.weight(.medium))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(.secondary.opacity(0.18), in: .capsule)
+                                            .foregroundStyle(.primary)
+                                    }
+                                }
                             }
                             Spacer()
                             Text(Fmt.duration(m.endMs - m.startMs))

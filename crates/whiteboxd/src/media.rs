@@ -23,10 +23,11 @@ use wb_device_t31::PanV3;
 use wb_media::{now_ms, MediaFrame, MotionBookmark, Recorder};
 use wb_os::PollFd;
 use wb_proto::{
-    CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, MotionSpan, NightMode, OtaStatus, PtzState,
-    RecordingSpan,
+    CameraEvent, CameraState, ControlFrame, ControlMsg, DetectClass, ErrorCode, MotionSpan, NightMode, OtaStatus,
+    PtzState, RecordingSpan,
 };
 
+use crate::detect::DetectorCtl;
 use crate::motion::MotionCtl;
 use crate::ota::OtaConfig;
 use crate::peer::{Peer, PeerEvent};
@@ -56,6 +57,8 @@ pub struct Options {
     pub prefs: PathBuf,
     /// A recording thumbnail this often (`None`: no thumbnails).
     pub thumbs_every: Option<Duration>,
+    /// Directory containing `fastestdet.{param,bin}` (`None`: detection disabled).
+    pub detect_dir: Option<PathBuf>,
     /// GitHub Releases OTA configuration (`None`: OTA disabled).
     pub ota: Option<OtaConfig>,
 }
@@ -205,6 +208,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut sent_viewers = ViewerCounts::default();
 
     let mut motion = MotionCtl::new(started, prefs.prefs.tracking);
+    let mut detector = opts.detect_dir.as_deref().and_then(DetectorCtl::spawn);
+    let detection_enabled = detector.is_some();
     let mut capture = opts.thumbs_every.map(Capture::new);
     let mut taken = Vec::new();
     // Thumbnails for viewers, read off the card on their own thread.
@@ -313,6 +318,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                                 ota_status: ota_status.as_ref(),
                                 active_streams: peers.iter().filter(|p| p.is_streaming()).count(),
                                 max_viewers: opts.max_viewers,
+                                detection: detection_enabled,
                             };
                             let state = build_state(&mut cam, night_mode, &motion, &prefs, &ctx, &trust);
                             peers[i].send_control(&ControlFrame::new(ControlMsg::State { state }));
@@ -332,6 +338,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                                 ota_status: ota_status.as_ref(),
                                 active_streams: peers.iter().filter(|p| p.is_streaming()).count(),
                                 max_viewers: opts.max_viewers,
+                                detection: detection_enabled,
                             };
                             let was_playing = peers[i].playback.is_some();
                             let was_watching = peers[i].watching;
@@ -693,15 +700,53 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         let need_boxes = !private && peers.iter().any(|p| p.wants_live());
         let tick = or_fatal!(fatal, 'main, "motion", motion.tick(now, &mut cam, setup.active(), private, need_boxes));
         if let Some(tr) = tick.transition {
-            if let (MotionTransition::Started { .. }, Some(c)) = (&tr, capture.as_mut()) {
-                c.motion_started(now, now_ms());
-            }
-            on_motion(tr, &sig, &rec, &mut peers, capture.is_some());
+            let wall_now = now_ms();
+            let labels = match &tr {
+                MotionTransition::Started { .. } => {
+                    if let Some(c) = capture.as_mut() {
+                        c.motion_started(now, wall_now);
+                    }
+                    if let Some(d) = detector.as_mut() {
+                        d.on_motion_started(now, wall_now);
+                    }
+                    Vec::new()
+                }
+                MotionTransition::Ended(_) => {
+                    detector.as_mut().map_or_else(Vec::new, |d| d.on_motion_ended())
+                }
+            };
+            on_motion(tr, wall_now, labels, &sig, &rec, &mut peers, capture.is_some());
         }
-        if let Some(boxes) = tick.boxes {
-            let msg = ControlFrame::new(ControlMsg::MotionBoxes { boxes });
-            for p in peers.iter_mut().filter(|p| p.wants_live()) {
-                p.send_control(&msg);
+        // 9b. Object detection (motion-gated, off-loop MXU2 worker thread).
+        let det_tick = detector
+            .as_mut()
+            .map(|d| d.tick(now, &mut cam, motion.is_active(), setup.active() || private))
+            .unwrap_or_default();
+        if !det_tick.newly_confirmed.is_empty() {
+            if let Some(at_ms) = det_tick.event_at_ms {
+                sig.send(FromMedia::Detected { at_ms, labels: det_tick.confirmed.clone() });
+                if let Some(c) = capture.as_mut() {
+                    c.motion_now(now, at_ms);
+                } else {
+                    sig.send(FromMedia::AlertImage { at_ms, jpeg: None, labels: det_tick.confirmed.clone() });
+                }
+            }
+        }
+        let det_boxes_fresh = detector.as_ref().is_some_and(|d| d.has_fresh_boxes(now));
+        if let Some(boxes) = det_tick.boxes {
+            if need_boxes {
+                let msg = ControlFrame::new(ControlMsg::MotionBoxes { boxes });
+                for p in peers.iter_mut().filter(|p| p.wants_live()) {
+                    p.send_control(&msg);
+                }
+            }
+        } else if let Some(boxes) = tick.boxes {
+            // Prefer labeled object boxes while fresh; clear boxes always go through.
+            if boxes.is_empty() || !det_boxes_fresh {
+                let msg = ControlFrame::new(ControlMsg::MotionBoxes { boxes });
+                for p in peers.iter_mut().filter(|p| p.wants_live()) {
+                    p.send_control(&msg);
+                }
             }
         }
 
@@ -720,7 +765,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         if let (Some(r), Some(j)) = (rec_now, jpeg.as_ref()) {
                             r.thumbnail(now_ms(), wb_media::thumbs::MOTION, j.clone());
                         }
-                        sig.send(FromMedia::AlertImage { at_ms, jpeg });
+                        let labels = detector.as_ref().map_or_else(Vec::new, |d| d.confirmed());
+                        sig.send(FromMedia::AlertImage { at_ms, jpeg, labels });
                     }
                 }
             }
@@ -924,14 +970,21 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
 
 /// Wall time of a motion transition, from the loop's monotonic offset.
 /// `picture`: a picture for the alert will follow (FromMedia::AlertImage).
-fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peers: &mut [Peer], picture: bool) {
-    let wall_now = now_ms();
+fn on_motion(
+    tr: MotionTransition,
+    wall_now: u64,
+    labels: Vec<DetectClass>,
+    sig: &Signaling,
+    rec: &Option<Recorder>,
+    peers: &mut [Peer],
+    picture: bool,
+) {
     match tr {
         MotionTransition::Started { .. } => {
             log::info!("motion: started");
             sig.send(FromMedia::Event(CameraEvent::MotionStarted { at_ms: wall_now }));
             if !picture {
-                sig.send(FromMedia::AlertImage { at_ms: wall_now, jpeg: None });
+                sig.send(FromMedia::AlertImage { at_ms: wall_now, jpeg: None, labels: Vec::new() });
             }
             for p in peers.iter_mut() {
                 p.send_control(&ControlFrame::new(ControlMsg::Motion { active: true }));
@@ -940,11 +993,25 @@ fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peer
         MotionTransition::Ended(ev) => {
             let len_ms = ev.end.saturating_sub(ev.start).as_millis() as u64;
             let (start_ms, end_ms) = (wall_now.saturating_sub(len_ms), wall_now);
-            log::info!("motion: ended after {len_ms} ms (peak {}‰)", ev.peak_permille);
-            if let Some(r) = rec {
-                r.bookmark(MotionBookmark { start: start_ms, end: end_ms, peak: ev.peak_permille });
+            if labels.is_empty() {
+                log::info!("motion: ended after {len_ms} ms (peak {}‰)", ev.peak_permille);
+            } else {
+                log::info!("motion: ended after {len_ms} ms (peak {}‰, detected {:?})", ev.peak_permille, labels);
             }
-            sig.send(FromMedia::Event(CameraEvent::MotionEnded { start_ms, end_ms, peak_permille: ev.peak_permille }));
+            if let Some(r) = rec {
+                r.bookmark(MotionBookmark {
+                    start: start_ms,
+                    end: end_ms,
+                    peak: ev.peak_permille,
+                    labels: labels.iter().map(|c| c.as_str().to_string()).collect(),
+                });
+            }
+            sig.send(FromMedia::Event(CameraEvent::MotionEnded {
+                start_ms,
+                end_ms,
+                peak_permille: ev.peak_permille,
+                labels,
+            }));
             for p in peers.iter_mut() {
                 p.send_control(&ControlFrame::new(ControlMsg::Motion { active: false }));
             }
@@ -1001,6 +1068,8 @@ struct Ctx<'a> {
     active_streams: usize,
     /// Configured cap on simultaneous streaming viewers.
     max_viewers: usize,
+    /// On-camera object detection is active.
+    detection: bool,
 }
 
 /// Sent back to the media loop by work a control message started elsewhere.
@@ -1072,6 +1141,7 @@ fn build_state(
         ota_repo: ctx.ota.filter(|_| crate::ota::is_supported()).map(|c| c.repo.clone()),
         ota: ctx.ota_status.cloned(),
         standby: true,
+        detection: ctx.detection,
     }
 }
 
@@ -1166,7 +1236,16 @@ fn control(
                 let motion = wb_media::list_events(&dir)
                     .into_iter()
                     .filter(|e| e.end >= lo && e.start <= hi)
-                    .map(|e| MotionSpan { start_ms: e.start, end_ms: e.end, peak_permille: e.peak })
+                    .map(|e| MotionSpan {
+                        start_ms: e.start,
+                        end_ms: e.end,
+                        peak_permille: e.peak,
+                        labels: e
+                            .labels
+                            .iter()
+                            .filter_map(|s| DetectClass::parse_known(s))
+                            .collect(),
+                    })
                     .collect();
                 let frame = ControlFrame::reply_to(id, ControlMsg::Recordings { spans, motion, now_ms: now_ms() });
                 let _ = late.send(Late::Reply { session, frame: Box::new(frame) });

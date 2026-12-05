@@ -64,6 +64,8 @@ pub struct PanV3Motion {
     det: imp::MotionDetector,
     _grp: imp::IvsGroup,
     fs: imp::FrameSource,
+    width: u32,
+    height: u32,
 }
 
 impl PanV3Motion {
@@ -133,6 +135,8 @@ impl PanV3Motion {
             det,
             _grp: grp,
             fs,
+            width: m.width,
+            height: m.height,
         })
     }
 
@@ -151,6 +155,14 @@ impl PanV3Motion {
     /// Whether thumbnails can be taken.
     pub fn has_thumbnails(&self) -> bool {
         self.thumb.is_some()
+    }
+
+    /// Copy the current scaled picture (640×360 by default) as NV12 into `buf`,
+    /// returning `(width, height)`. Uses FrameSource 1 so callers don't pay
+    /// for a 1080p copy.
+    pub fn snap_nv12(&self, buf: &mut Vec<u8>) -> Result<(u32, u32)> {
+        self.fs.snap_nv12(self.width, self.height, buf).map_err(error::imp)?;
+        Ok((self.width, self.height))
     }
 
     /// Ask for a thumbnail of the current picture; collect it with

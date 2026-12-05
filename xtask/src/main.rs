@@ -36,6 +36,8 @@ const THINGINO_CAMERA: &str = "wyze_campan3_t31x_gc2053_atbm6031";
 const ROOTFS_PARTITION_KB: u32 = 10240;
 const OTA_REPO: &str = "conner-replogle/whitebox-wyze";
 const HEADERS_REPO: &str = "https://github.com/gtxaspec/ingenic-headers.git";
+const NCNN_REPO: &str = "https://github.com/Tencent/ncnn.git";
+const FASTESTDET_REPO: &str = "https://github.com/dog-qiuqiu/FastestDet.git";
 
 fn main() {
     let root = workspace_root();
@@ -196,7 +198,150 @@ fn sdk(host: &str) {
         let _ = std::fs::remove_file(&p);
         std::os::unix::fs::symlink(&libc0, &p).expect("symlink");
     }
+    // 5. Minimal MXU2-accelerated ncnn static library for on-camera object detection.
+    if !Path::new(".sdk/ncnn/lib/libncnn_mxu2.a").exists() {
+        build_ncnn_mxu2();
+    }
+    // 6. FastestDet model weights (BSD-3-Clause, ~492 KB total).
+    if !Path::new(".sdk/models/fastestdet.bin").exists()
+        || !Path::new(".sdk/models/fastestdet.param").exists()
+    {
+        println!("[xtask] fetching FastestDet model weights");
+        let tmp = ".sdk/.fastestdet";
+        run("rm", &["-rf", tmp]);
+        run("git", &["clone", "-q", "--depth", "1", FASTESTDET_REPO, tmp]);
+        run("mkdir", &["-p", ".sdk/models"]);
+        std::fs::copy(
+            format!("{tmp}/example/ncnn/FastestDet.param"),
+            ".sdk/models/fastestdet.param",
+        )
+        .expect("copy fastestdet.param");
+        std::fs::copy(
+            format!("{tmp}/example/ncnn/FastestDet.bin"),
+            ".sdk/models/fastestdet.bin",
+        )
+        .expect("copy fastestdet.bin");
+        run("rm", &["-rf", tmp]);
+    }
     println!("[xtask] sdk ready");
+}
+
+fn build_ncnn_mxu2() {
+    println!("[xtask] building minimal MXU2-accelerated ncnn");
+    let root = workspace_root();
+    let tc = root.join(TOOLCHAIN_DIR);
+    let src = root.join(".sdk/.ncnn-src");
+    let bld = root.join(".sdk/.ncnn-build");
+    let shim_dir = root.join(".sdk/.mxu2-inc");
+    let dst = root.join(".sdk/ncnn");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&bld);
+    let _ = std::fs::remove_dir_all(&shim_dir);
+    run("git", &["clone", "-q", "--depth", "1", NCNN_REPO, src.to_str().unwrap()]);
+    // Guard raw MSA CSR inline asm in mips_usability.h (stubbed in mxu2_msa_shim.h).
+    let usab = src.join("src/layer/mips/mips_usability.h");
+    let text = std::fs::read_to_string(&usab).expect("read mips_usability.h");
+    let patched = text
+        .replace(
+            "static NCNN_FORCEINLINE int __msa_cfcmsa_msacsr()",
+            "#if !defined(__mips_mxu2)\nstatic NCNN_FORCEINLINE int __msa_cfcmsa_msacsr()",
+        )
+        .replace(
+            "#endif // __mips_msa\n\nstatic NCNN_FORCEINLINE signed char float2int8",
+            "#endif // !__mips_mxu2\n#endif // __mips_msa\n\nstatic NCNN_FORCEINLINE signed char float2int8",
+        );
+    assert_ne!(text, patched, "mips_usability.h patch did not match");
+    std::fs::write(&usab, patched).expect("write patched mips_usability.h");
+
+    std::fs::create_dir_all(&shim_dir).expect("mkdir .mxu2-inc");
+    std::fs::copy(root.join("crates/detect/csrc/mxu2_msa_shim.h"), shim_dir.join("msa.h"))
+        .expect("copy msa.h shim");
+
+    // First configure once to discover all WITH_LAYER_* options, then disable unused ones.
+    let flags = format!(
+        "-march=mips32r2 -mmxu2 -D__mips_msa=1 -I{} -O3 -ffunction-sections -fdata-sections",
+        shim_dir.display()
+    );
+    let keep_layers = [
+        "binaryop", "cast", "concat", "convolution", "convolutiondepthwise", "input",
+        "interp", "packing", "padding", "permute", "pooling", "relu", "scale",
+        "shufflechannel", "sigmoid", "slice", "softmax", "split",
+    ];
+    let base_args = |extra: &[String]| {
+        let mut a = vec![
+            "-S".into(), src.display().to_string(),
+            "-B".into(), bld.display().to_string(),
+            "-G".into(), "Ninja".into(),
+            "-DCMAKE_SYSTEM_NAME=Linux".into(),
+            "-DCMAKE_SYSTEM_PROCESSOR=mips".into(),
+            format!("-DCMAKE_C_COMPILER={}/bin/mipsel-thingino-linux-uclibc-gcc", tc.display()),
+            format!("-DCMAKE_CXX_COMPILER={}/bin/mipsel-thingino-linux-uclibc-g++", tc.display()),
+            format!("-DCMAKE_C_FLAGS={flags}"),
+            format!("-DCMAKE_CXX_FLAGS={flags}"),
+            "-DCMAKE_BUILD_TYPE=Release".into(),
+            "-DNCNN_OPENMP=OFF".into(),
+            "-DNCNN_THREADS=OFF".into(),
+            "-DNCNN_MSA=OFF".into(),
+            "-DNCNN_MMI=OFF".into(),
+            "-DNCNN_GNU_INLINE_ASM=OFF".into(),
+            "-DNCNN_VULKAN=OFF".into(),
+            "-DNCNN_BUILD_BENCHMARK=OFF".into(),
+            "-DNCNN_BUILD_TOOLS=OFF".into(),
+            "-DNCNN_BUILD_EXAMPLES=OFF".into(),
+            "-DNCNN_BUILD_TESTS=OFF".into(),
+            "-DNCNN_SIMPLEOCV=OFF".into(),
+            "-DNCNN_PIXEL=ON".into(),
+            "-DNCNN_PIXEL_ROTATE=OFF".into(),
+            "-DNCNN_PIXEL_AFFINE=OFF".into(),
+            "-DNCNN_PIXEL_DRAWING=OFF".into(),
+            "-DNCNN_DISABLE_RTTI=ON".into(),
+            "-DNCNN_DISABLE_EXCEPTION=ON".into(),
+            "-DNCNN_BF16=OFF".into(),
+            "-DNCNN_INT8=OFF".into(),
+            "-DNCNN_RUNTIME_CPU=OFF".into(),
+        ];
+        a.extend_from_slice(extra);
+        a
+    };
+    let a1 = base_args(&[]);
+    let refs1: Vec<&str> = a1.iter().map(String::as_str).collect();
+    run("cmake", &refs1);
+    let cache = std::fs::read_to_string(bld.join("CMakeCache.txt")).expect("CMakeCache.txt");
+    let off: Vec<String> = cache
+        .lines()
+        .filter_map(|l| l.strip_prefix("WITH_LAYER_"))
+        .filter_map(|l| l.split(':').next())
+        .filter(|name| !keep_layers.contains(name))
+        .map(|name| format!("-DWITH_LAYER_{name}=OFF"))
+        .collect();
+    let a2 = base_args(&off);
+    let refs2: Vec<&str> = a2.iter().map(String::as_str).collect();
+    run("cmake", &refs2);
+    run("ninja", &["-C", bld.to_str().unwrap(), "ncnn"]);
+
+    std::fs::create_dir_all(dst.join("lib")).expect("mkdir .sdk/ncnn/lib");
+    std::fs::create_dir_all(dst.join("include")).expect("mkdir .sdk/ncnn/include");
+    std::fs::copy(bld.join("src/libncnn.a"), dst.join("lib/libncnn_mxu2.a")).expect("copy libncnn_mxu2.a");
+    for h in [
+        "allocator.h", "benchmark.h", "blob.h", "c_api.h", "command.h", "cpu.h",
+        "datareader.h", "expression.h", "gpu.h", "layer.h", "layer_type.h", "mat.h",
+        "modelbin.h", "net.h", "option.h", "paramdict.h", "pipeline.h",
+        "pipelinecache.h", "simplemath.h", "simpleomp.h", "simplestl.h", "simplevk.h",
+    ] {
+        let p = src.join("src").join(h);
+        if p.exists() {
+            std::fs::copy(&p, dst.join("include").join(h)).expect("copy ncnn header");
+        }
+    }
+    for h in ["ncnn_export.h", "platform.h", "layer_type_enum.h"] {
+        let p = bld.join("src").join(h);
+        if p.exists() {
+            std::fs::copy(&p, dst.join("include").join(h)).expect("copy generated ncnn header");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&bld);
+    let _ = std::fs::remove_dir_all(&shim_dir);
 }
 
 fn build(bins: &[String]) {
@@ -681,6 +826,14 @@ fn install(host: &str) {
     install_binary(&bin, "/usr/bin/whiteboxd", host);
     upload(scripts.join("whitebox-supervise").to_str().unwrap(), "/usr/sbin/whitebox-supervise", host);
     upload(scripts.join("S95whitebox").to_str().unwrap(), "/etc/init.d/S95whitebox", host);
+    let models = root.join(".sdk/models");
+    if models.join("fastestdet.param").exists() && models.join("fastestdet.bin").exists() {
+        ssh_status(host, "mkdir -p /usr/share/whitebox");
+        upload_data(models.join("fastestdet.param").to_str().unwrap(), "/usr/share/whitebox/fastestdet.param", host);
+        upload_data(models.join("fastestdet.bin").to_str().unwrap(), "/usr/share/whitebox/fastestdet.bin", host);
+    } else {
+        eprintln!("[xtask] warning: .sdk/models/fastestdet.{{param,bin}} missing (run `cargo xtask sdk`)");
+    }
     ssh_status(
         host,
         "set -e; [ -s /etc/whitebox/env ] || { echo 'no /etc/whitebox/env: create it first (see docs/architecture.md)'; exit 1; }; \
@@ -773,6 +926,14 @@ fn install_binary(local: &str, remote: &str, host: &str) {
 /// and executable. Writing beside the target then renaming is safe while the
 /// old binary is running.
 fn upload(local: &str, remote: &str, host: &str) {
+    upload_mode(local, remote, host, "755");
+}
+
+fn upload_data(local: &str, remote: &str, host: &str) {
+    upload_mode(local, remote, host, "644");
+}
+
+fn upload_mode(local: &str, remote: &str, host: &str, mode: &str) {
     let f = std::fs::File::open(local).unwrap_or_else(|e| {
         eprintln!("[xtask] open {local}: {e}");
         exit(1)
@@ -782,7 +943,7 @@ fn upload(local: &str, remote: &str, host: &str) {
             "-o",
             "BatchMode=yes",
             &format!("root@{host}"),
-            &format!("cat > {remote}.new && chmod 755 {remote}.new && mv {remote}.new {remote} || {{ rm -f {remote}.new; exit 1; }}"),
+            &format!("cat > {remote}.new && chmod {mode} {remote}.new && mv {remote}.new {remote} || {{ rm -f {remote}.new; exit 1; }}"),
         ])
         .stdin(Stdio::from(f))
         .status()

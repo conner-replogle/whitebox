@@ -71,6 +71,10 @@ impl MotionCtl {
         self.tracker.enabled()
     }
 
+    pub fn is_active(&self) -> bool {
+        self.events.is_active()
+    }
+
     /// Turn tracking on or off (the caller remembers it).
     pub fn set_tracking(&mut self, on: bool) {
         self.tracker.set_enabled(on);
@@ -195,5 +199,5 @@ impl MotionCtl {
 fn to_wire(r: &Rect) -> MotionBox {
     // Four decimals is far finer than the detector's 8-pixel blocks.
     let q = |v: f32| (v.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
-    MotionBox { x: q(r.x), y: q(r.y), w: q(r.w), h: q(r.h) }
+    MotionBox { x: q(r.x), y: q(r.y), w: q(r.w), h: q(r.h), label: None, score: None }
 }

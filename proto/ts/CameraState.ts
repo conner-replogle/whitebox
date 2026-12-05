@@ -56,4 +56,8 @@ ota?: OtaStatus | null,
 /**
  * Camera supports standby WebRTC connections (`Offer.standby` / `ControlMsg::Standby`).
  */
-standby?: boolean, };
+standby?: boolean, 
+/**
+ * On-camera object detection (person / pet / vehicle) is active.
+ */
+detection?: boolean, };
