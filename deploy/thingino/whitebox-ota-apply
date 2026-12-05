@@ -30,9 +30,21 @@ if [ "${WB_OTA_DETACHED:-0}" != "1" ]; then
 	chmod 755 "$STAGE/apply.sh"
 
 	# Detach completely from whiteboxd's process group and stdio so stopping
-	# S95whitebox cannot kill us.
+	# S95whitebox cannot kill us. Confirm the detached copy actually started
+	# before returning 0 so whiteboxd surfaces any launch error immediately.
+	rm -f "$STAGE/started"
 	WB_OTA_DETACHED=1 PATH="$STAGE/bin" LD_LIBRARY_PATH="$STAGE/lib" \
-		nohup "$STAGE/bin/busybox" sh "$STAGE/apply.sh" "$@" </dev/null >"$LOG" 2>&1 &
+		"$STAGE/bin/nohup" "$STAGE/bin/busybox" sh "$STAGE/apply.sh" "$@" </dev/null >"$LOG" 2>&1 &
+	i=0
+	while [ ! -f "$STAGE/started" ] && [ "$i" -lt 20 ]; do
+		i=$((i + 1))
+		sleep 0.1
+	done
+	if [ ! -f "$STAGE/started" ]; then
+		echo "detached flasher failed to start:" >&2
+		cat "$LOG" >&2 2>/dev/null || true
+		exit 1
+	fi
 	exit 0
 fi
 
@@ -40,6 +52,7 @@ fi
 trap '' HUP INT TERM
 export PATH="$STAGE/bin"
 export LD_LIBRARY_PATH="$STAGE/lib"
+: >"$STAGE/started"
 
 log() {
 	echo "[whitebox-ota] $*"
