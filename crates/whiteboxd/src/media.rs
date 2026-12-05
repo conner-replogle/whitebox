@@ -223,9 +223,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut claim_wait: Option<Instant> = None;
     let mut next_claim_check = Instant::now();
     let mut rec_paused = false;
-    // Talk-back audio arriving (for the log: start / stop).
+    // Talk-back audio arriving (for the log: start / stop / peak).
     let mut talk_since: Option<Instant> = None;
     let mut talk_last = Instant::now();
+    let mut talk_peak: i32 = 0;
 
     let mut peers: Vec<Peer> = Vec::new();
     let mut events = Vec::new();
@@ -378,6 +379,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             talk_last = now;
                             if let (Some(dec), Some(spk)) = (talk.as_mut(), cam.speaker()) {
                                 if let Ok(n) = dec.decode(Some(&packet), &mut pcm_buf) {
+                                    for &s in &pcm_buf[..n] {
+                                        talk_peak = talk_peak.max((s as i32).abs());
+                                    }
                                     // Never block the loop on the speaker; drop if it's full.
                                     let _ = spk.write(&pcm_buf[..n], false);
                                 }
@@ -764,8 +768,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         }
         stats.maybe_report(now, &peers, rec.as_ref());
         if let Some(t) = talk_since.filter(|_| now.duration_since(talk_last) > Duration::from_secs(1)) {
-            log::info!("talk: audio stopped after {:.1} s", talk_last.duration_since(t).as_secs_f32());
+            log::info!("talk: audio stopped after {:.1} s (peak {talk_peak}/32767)", talk_last.duration_since(t).as_secs_f32());
             talk_since = None;
+            talk_peak = 0;
         }
 
         // A code was read but no phone has claimed the camera: give up after

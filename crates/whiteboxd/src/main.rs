@@ -51,6 +51,9 @@ struct Settings {
     /// Mic input volume (-30..=120, vendor scale) and analog gain (0..=31).
     mic_volume: i32,
     mic_gain: i32,
+    /// Speaker output volume (-30..=120, 60 = unity, 0.5 dB/step) and analog gain (0..=31, 26 = 0 dB, 1.5 dB/step).
+    speaker_volume: i32,
+    speaker_gain: i32,
     rec: Option<RecorderConfig>,
     options: Options,
 }
@@ -124,6 +127,10 @@ impl Settings {
             // these are thingino's (prudynt) for this camera.
             mic_volume: env("WB_MIC_VOLUME").and_then(|v| v.parse().ok()).unwrap_or(80),
             mic_gain: env("WB_MIC_GAIN").and_then(|v| v.parse().ok()).unwrap_or(20),
+            // Driver's default AO volume/gain is very quiet for voice talk-back;
+            // 90 (+15 dB digital) and 28 (+3 dB analog) give clear room-level speech.
+            speaker_volume: env("WB_SPEAKER_VOLUME").and_then(|v| v.parse().ok()).unwrap_or(90),
+            speaker_gain: env("WB_SPEAKER_GAIN").and_then(|v| v.parse().ok()).unwrap_or(28),
             options: Options {
                 audio: on("WB_AUDIO", true),
                 // Complexity 0 with Opus LowDelay: 2.5% CPU (0.5 ms/frame) on T31 MIPS32
@@ -185,7 +192,7 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = Config {
         video: Some(VideoSettings::h264_1080p(s.fps, s.bitrate_kbps)),
         mic: s.options.audio.then(|| AudioSettings { volume: Some(s.mic_volume), gain: Some(s.mic_gain), ..AudioSettings::default() }),
-        speaker: s.talkback.then(AudioSettings::default),
+        speaker: s.talkback.then(|| AudioSettings { volume: Some(s.speaker_volume), gain: Some(s.speaker_gain), ..AudioSettings::default() }),
         motion: s.motion.then(|| MotionSettings {
             thumb_quality: s.options.thumbs_every.map(|_| wb_device_t31::THUMB_QUALITY),
             ..MotionSettings::default()

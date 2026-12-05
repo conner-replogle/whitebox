@@ -103,7 +103,7 @@ impl PanV3Speaker {
         if let Some(g) = s.gain {
             ao.set_gain(g).map_err(error::imp)?;
         }
-        log::info!("pan-v3: speaker {} Hz", s.sample_rate);
+        log::info!("pan-v3: speaker {} Hz (vol {:?}, gain {:?})", s.sample_rate, s.volume, s.gain);
         Ok(Self {
             ao,
             format: s.format(),
