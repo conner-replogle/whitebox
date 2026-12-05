@@ -66,8 +66,11 @@ final class CameraSession: Identifiable {
     private(set) var recordings: Recordings?
     private(set) var playback: Playback?
     private(set) var talking = false
-    var soundOn = true {
-        didSet { if !peerStandby { peer?.setSoundOn(soundOn) } }
+    var soundOn = false {
+        didSet {
+            AudioDevice.shared.setWatching(id, wantsStream && soundOn)
+            if !peerStandby { peer?.setSoundOn(soundOn) }
+        }
     }
     private(set) var stats: StreamStats?
     private(set) var viewers: Viewers?
@@ -203,7 +206,7 @@ final class CameraSession: Identifiable {
     /// The camera screen appeared / disappeared.
     func setWantsStream(_ on: Bool) {
         wantsStream = on
-        AudioDevice.shared.setWatching(id, on)
+        AudioDevice.shared.setWatching(id, on && soundOn)
         // Its alerts aren't shown as banners while its live view is.
         if on { Alerts.shared.watching = id } else if Alerts.shared.watching == id { Alerts.shared.watching = nil }
         if on {
@@ -708,7 +711,13 @@ final class CameraSession: Identifiable {
             cachedHasPTZ = hasPtz
             UserDefaults.standard.set(hasPtz, forKey: Self.ptzCacheKey(paired.id))
         }
-        if let o = s.ota { otaStatus = o }
+        if let o = s.ota {
+            otaStatus = o
+        } else if case .checking = otaStatus {
+            // Keep optimistic `.checking` while `startUpdate` is in flight.
+        } else {
+            otaStatus = nil
+        }
         if let n = s.name, pendingName == nil { applyName(n) }
         viewers = Viewers(live: Int(s.viewers) - Int(s.playbackViewers), playback: Int(s.playbackViewers))
         // Older camera firmware ignores `Offer.standby` and streams live media at once:
@@ -838,7 +847,12 @@ final class CameraSession: Identifiable {
     /// the caller asks for Face ID first). Progress arrives via `otaStatus`.
     func startUpdate(tag: String? = nil) async throws {
         otaStatus = .checking
-        _ = try await request(.startUpdate(tag: tag), timeout: 15)
+        do {
+            _ = try await request(.startUpdate(tag: tag), timeout: 15)
+        } catch {
+            if case .checking = otaStatus { otaStatus = nil }
+            throw error
+        }
     }
 
     /// Motion tracking: the camera turns to follow what moves.

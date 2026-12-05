@@ -15,7 +15,7 @@ struct UpdateView: View {
     @State private var done = 0
 
     private var currentVersion: String {
-        info?.current ?? session.state?.firmware ?? session.state?.version ?? "Unknown"
+        session.state?.firmware ?? info?.current ?? session.state?.version ?? "Unknown"
     }
 
     private var isUpdating: Bool {
@@ -137,6 +137,10 @@ struct UpdateView: View {
             case .failed:
                 waitingForReboot = false
                 sawOffline = false
+            case nil:
+                if waitingForReboot, sawOffline {
+                    finishReboot()
+                }
             default:
                 break
             }
@@ -146,14 +150,12 @@ struct UpdateView: View {
             if !ready {
                 sawOffline = true
             } else if sawOffline {
-                waitingForReboot = false
-                sawOffline = false
-                Task {
-                    await session.refreshState()
-                    installedVersion = session.state?.firmware ?? session.state?.version
-                    done += 1
-                    await check()
-                }
+                finishReboot()
+            }
+        }
+        .onChange(of: session.online) { _, online in
+            if waitingForReboot, online == false {
+                sawOffline = true
             }
         }
     }
@@ -195,6 +197,17 @@ struct UpdateView: View {
                 ProgressView()
                 Text("Waiting for \(session.name) to finish updating…")
             }
+        }
+    }
+
+    private func finishReboot() {
+        waitingForReboot = false
+        sawOffline = false
+        Task {
+            await session.refreshState()
+            installedVersion = session.state?.firmware ?? session.state?.version
+            done += 1
+            await check()
         }
     }
 
