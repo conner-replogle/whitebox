@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The whitebox.sh cube (ios/Whitebox/Assets.xcassets/Logo.imageset/Logo.svg). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="36dp"
+    android:height="44dp"
+    android:viewportWidth="36"
+    android:viewportHeight="44">
+    <group>
+        <path android:fillColor="#FFFFFFFF" android:pathData="M20.0341,26.705L35.0117,18.0576V35.3524L20.0341,43.9996V26.705Z" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M14.9892,26.7054L0.0116396,18.058V35.3528L14.9892,43.9999V26.7054Z" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M17.5022,22.3302L32.4798,13.683L17.5021,5.03561L2.52463,13.683L17.5022,22.3302Z" />
+    </group>
+</vector>

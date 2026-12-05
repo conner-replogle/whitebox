@@ -489,11 +489,26 @@ media loop.
 * Approving a join and revoking a device require Face ID / passcode
   (LocalAuthentication).
 
+## On Android
+
+* Keys in the Android Keystore: an ECDSA P-256 key and an ECDH P-256 key
+  (`PURPOSE_AGREE_KEY`), hardware-backed where the phone has a TEE or
+  StrongBox. HPKE runs on the JCA with its DH step inside the Keystore. A
+  phone whose Keystore can't do ECDH keeps software keys, sealed with a
+  Keystore AES key. Unlike iOS, the keys are usable while the phone is locked:
+  motion alerts come over the app's own hub connection, which signs in and
+  opens the camera's `event` boxes in the background (android/README.md).
+* Pairings and push keys are files sealed with a Keystore AES key, in
+  storage that is never backed up or transferred.
+* Approving or declining a join, removing a device and developer mode require
+  biometrics or the screen lock (BiometricPrompt).
+
 ## Test vectors
 
 `proto/fixtures/crypto/` holds fixed keys and sealed boxes produced by Rust
-(`wb-trust`) and by Swift (`WhiteboxKit`), and `push.json`: a push note and a
-presence blob with a fixed nonce, which Swift opens and reproduces byte for
-byte. Each side's tests open the other
-side's boxes and verify its signatures and safety codes, so the two
-implementations cannot drift apart.
+(`wb-trust`), by Swift (`WhiteboxKit`) and by Kotlin (`android/kit`), and
+`push.json`: a push note and a presence blob with a fixed nonce, which Swift
+and Kotlin open and reproduce byte for byte. Rust's tests open Swift's and
+Kotlin's boxes, Swift's open Rust's, and Kotlin's open both, each verifying
+the signatures and safety codes, so the three implementations cannot drift
+apart.

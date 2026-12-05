@@ -176,6 +176,17 @@ fn swift_vectors() {
     check(&serde_json::from_str(&text).unwrap(), "swift");
 }
 
+/// Written by the Android app's kit tests (`android/`: `./gradlew :kit:test`).
+#[test]
+fn kotlin_vectors() {
+    let path = dir().join("kotlin-vectors.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        eprintln!("no {}: run `./gradlew :kit:test` in android/", path.display());
+        return;
+    };
+    check(&serde_json::from_str(&text).unwrap(), "kotlin");
+}
+
 /// Push notes (`push.json`): a fixed key, nonce and note. AES-GCM is
 /// deterministic given the nonce, so Swift both opens `payload` and seals
 /// `note` (these exact bytes) to the same `payload`.
