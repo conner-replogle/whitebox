@@ -62,8 +62,7 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
     private var playoutBlock: RTCAudioDeviceGetPlayoutDataBlock?
     private var recordBlock: RTCAudioDeviceDeliverRecordedDataBlock?
     private var converter: AVAudioConverter?
-    /// Reused conversion buffer on the mic tap (avoids 100 heap allocs/s while talking).
-    private var micOutBuffer: AVAudioPCMBuffer?
+    private var loggedMicFailure = false
     private var observers: [NSObjectProtocol] = []
     private var builds = 0
     /// Forced restarts in the current 10 s window: stops a rebuild loop.
@@ -202,7 +201,7 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
         playoutBlock = nil
         recordBlock = nil
         converter = nil
-        micOutBuffer = nil
+        loggedMicFailure = false
         built = (false, false)
         let session = AVAudioSession.sharedInstance()
         guard wantPlay || wantRecord, let delegate else {
@@ -228,10 +227,14 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
         let e = AVAudioEngine()
         if wantRecord {
             let input = e.inputNode
-            do {
-                try input.setVoiceProcessingEnabled(true)
-            } catch {
-                print("whitebox: voice processing: \(error)")
+            // Voice processing (AEC) only applies when playout is also running;
+            // enabling it without an output node on iOS can fail to start or stall.
+            if wantPlay {
+                do {
+                    try input.setVoiceProcessingEnabled(true)
+                } catch {
+                    print("whitebox: voice processing: \(error)")
+                }
             }
             let hw = input.outputFormat(forBus: 0)
             print("whitebox: mic format \(hw)")
@@ -266,7 +269,8 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
                 latencyIn = inLat + io
                 latencyOut = outLat + io
             }
-            print("whitebox: audio engine #\(builds): \(wantRecord ? "play+record" : "play"), io \(Int(io * 1000)) ms, out latency \(Int(outLat * 1000)) ms, \(Int(rate)) Hz")
+            let mode = wantRecord ? (wantPlay ? "play+record" : "record") : "play"
+            print("whitebox: audio engine #\(builds): \(mode), io \(Int(io * 1000)) ms, out latency \(Int(outLat * 1000)) ms, \(Int(rate)) Hz")
             startWatchdog()
         } catch {
             print("whitebox: audio engine: \(error)")
@@ -299,16 +303,9 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
         guard let converter, let block = recordBlock else { return }
         let ratio = Self.rate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
-        let out: AVAudioPCMBuffer
-        if let cached = micOutBuffer, cached.frameCapacity >= capacity {
-            cached.frameLength = 0
-            out = cached
-        } else if let fresh = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) {
-            micOutBuffer = fresh
-            out = fresh
-        } else {
-            return
-        }
+        // Fresh buffer per tap: resetting `frameLength = 0` on a reused AVAudioPCMBuffer
+        // zeroes `mDataByteSize` in its AudioBufferList, making AVAudioConverter emit 0 frames.
+        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
         var given = false
         var error: NSError?
         converter.convert(to: out, error: &error) { _, status in
@@ -320,9 +317,19 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
             status.pointee = .haveData
             return buffer
         }
-        guard error == nil, out.frameLength > 0 else { return }
+        guard error == nil, out.frameLength > 0 else {
+            if !loggedMicFailure {
+                loggedMicFailure = true
+                print("whitebox: mic conversion failed: \(error.map { "\($0)" } ?? "0 frames") from \(buffer.format) (\(buffer.frameLength) frames)")
+            }
+            return
+        }
         var flags = AudioUnitRenderActionFlags()
         var ts = time.audioTimeStamp
-        _ = block(&flags, &ts, 1, out.frameLength, out.audioBufferList, nil, nil)
+        let status = block(&flags, &ts, 1, out.frameLength, out.audioBufferList, nil, nil)
+        if status != noErr, !loggedMicFailure {
+            loggedMicFailure = true
+            print("whitebox: deliverRecordedData status \(status) (\(out.frameLength) frames)")
+        }
     }
 }
