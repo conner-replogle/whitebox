@@ -10,11 +10,9 @@ struct CameraScreen: View {
     @State private var fullscreen = false
     @State private var showDevices = false
     @State private var showPhotos = false
-    @State private var showSettings = false
-    @State private var showDevMode = false
+    @State private var showCameraSettings = false
     @State private var flash = false
     @State private var saved = 0
-    @AppStorage(Prefs.motionTagging) private var tagging = true
 
     enum Tab: String, CaseIterable {
         case live = "Live", recordings = "Recordings"
@@ -46,29 +44,21 @@ struct CameraScreen: View {
         .toolbarBackground(.black, for: .navigationBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { showDevices = true } label: {
-                    Image(systemName: session.pendingJoins.isEmpty ? "person.2" : "person.2.badge.plus")
-                        .symbolRenderingMode(.multicolor)
-                }
-                .accessibilityLabel(session.pendingJoins.isEmpty ? "Devices" : "Devices, \(session.pendingJoins.count) waiting")
-                Menu {
-                    Toggle(isOn: $tagging) { Label("Motion Tagging", systemImage: "rectangle.dashed") }
-                    if let tracking = session.state?.tracking {
-                        Toggle(isOn: Binding(get: { tracking }, set: { session.setTracking($0) })) {
-                            Label("Motion Tracking", systemImage: "dot.viewfinder")
-                        }
+                if !session.pendingJoins.isEmpty {
+                    Button { showDevices = true } label: {
+                        Image(systemName: "person.2.badge.plus")
+                            .symbolRenderingMode(.multicolor)
                     }
-                    Button { showPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
-                    Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-                    if session.isOwner {
-                        Button { showDevMode = true } label: {
-                            Label("Developer Mode", systemImage: session.state?.devMode == true ? "terminal.fill" : "terminal")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
+                    .accessibilityLabel("Devices, \(session.pendingJoins.count) waiting")
                 }
-                .accessibilityLabel("More")
+                Button { showPhotos = true } label: {
+                    Image(systemName: "photo.on.rectangle")
+                }
+                .accessibilityLabel("Photos")
+                Button { showCameraSettings = true } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel("Camera Settings")
             }
         }
         .onAppear { session.setWantsStream(true) }
@@ -84,40 +74,53 @@ struct CameraScreen: View {
         }
         .sheet(isPresented: $showDevices) { DevicesView(session: session) }
         .sheet(isPresented: $showPhotos) { PhotosView() }
-        .sheet(isPresented: $showSettings) { SettingsView() }
-        .sheet(isPresented: $showDevMode) { DeveloperModeView(session: session) }
+        .sheet(isPresented: $showCameraSettings) { CameraSettingsView(session: session) }
         .noticeToast(session: session)
         .sensoryFeedback(.success, trigger: saved)
     }
 
     private func takePhoto() {
-        guard let image = session.snapshot() else {
-            session.notice = .init(text: "No picture yet. Try again once video is showing.", isError: true)
-            return
-        }
-        withAnimation(.easeOut(duration: 0.08)) { flash = true }
         Task {
-            try? await Task.sleep(for: .milliseconds(120))
-            withAnimation(.easeIn(duration: 0.25)) { flash = false }
+            guard let image = await session.snapshotAsync() else {
+                session.notice = .init(text: "No picture yet. Try again once video is showing.", isError: true)
+                return
+            }
+            withAnimation(.easeOut(duration: 0.08)) { flash = true }
+            Task {
+                try? await Task.sleep(for: .milliseconds(120))
+                withAnimation(.easeIn(duration: 0.25)) { flash = false }
+            }
+            if await photos.saveAsync(image, camera: session.name) != nil {
+                saved += 1
+                session.notice = .init(text: "Photo saved in Whitebox.", isError: false)
+            } else {
+                session.notice = .init(text: "Could not save photo.", isError: true)
+            }
         }
-        photos.save(image, camera: session.name)
-        saved += 1
-        session.notice = .init(text: "Photo saved in Whitebox.", isError: false)
     }
 }
 
 /// The picture nearest the time under a finger scrubbing the filmstrip.
+/// Shows the already-decoded tile immediately while the full 640x360 frame
+/// decodes off the main thread, keeping 60–120 Hz scrubbing smooth.
 struct ScrubPreview: View {
     let session: CameraSession
     let timeMs: Double
     let within: Double
     let fill: Bool
+    @State private var fullImage: (wallMs: UInt64, image: UIImage)?
 
     var body: some View {
         let _ = session.thumbsVersion
+        let th = session.thumbs.nearest(UInt64(max(0, timeMs)), within: UInt64(within))
+        let display: UIImage? = if let th {
+            session.thumbs.cachedFull(th.wallMs) ?? (fullImage?.wallMs == th.wallMs ? fullImage?.image : nil) ?? th.small
+        } else {
+            nil
+        }
         ZStack(alignment: .bottom) {
             Color.black
-            if let th = session.thumbs.nearest(UInt64(max(0, timeMs)), within: UInt64(within)), let img = session.thumbs.full(th) {
+            if let img = display {
                 Image(uiImage: img)
                     .resizable()
                     .aspectRatio(contentMode: fill ? .fill : .fit)
@@ -131,6 +134,13 @@ struct ScrubPreview: View {
                 .padding(.horizontal, 10).padding(.vertical, 4)
                 .background(.black.opacity(0.6), in: .capsule)
                 .padding(.bottom, 10)
+        }
+        .task(id: th?.wallMs) {
+            guard let th, session.thumbs.cachedFull(th.wallMs) == nil else { return }
+            if let img = await ThumbStore.decodeFull(th.jpeg), !Task.isCancelled {
+                session.thumbs.cacheFull(th.wallMs, image: img)
+                fullImage = (th.wallMs, img)
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)

@@ -6,7 +6,8 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var lock
     @Environment(\.dismiss) private var dismiss
-    @State private var forgetting: PairedCamera?
+    @State private var renaming: PairedCamera?
+    @State private var removing: PairedCamera?
     @AppStorage(Prefs.motionTagging) private var tagging = true
 
     var body: some View {
@@ -33,7 +34,7 @@ struct SettingsView: View {
                 Section {
                     Toggle("Motion Tagging", isOn: $tagging)
                 } footer: {
-                    Text("Draw a box around anything moving in the live picture. Motion tracking, which turns the camera to follow, is on each camera's live controls.")
+                    Text("Draw a box around anything moving in the live picture. Motion tracking, which turns the camera to follow, is in each camera's settings.")
                 }
                 AlertsSection()
                 HomeSection()
@@ -41,7 +42,10 @@ struct SettingsView: View {
                     ForEach(model.cameras) { c in
                         LabeledContent(c.camera.name, value: c.role == .owner ? "Owner" : "Member")
                             .swipeActions {
-                                Button("Forget", role: .destructive) { forgetting = c }
+                                Button("Remove", role: .destructive) { removing = c }
+                                if c.role == .owner {
+                                    Button("Rename") { renaming = c }.tint(.blue)
+                                }
                             }
                     }
                 }
@@ -56,13 +60,7 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .confirmationDialog("Forget \(forgetting?.camera.name ?? "")?", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }), titleVisibility: .visible) {
-                Button("Forget Camera", role: .destructive) {
-                    if let c = forgetting { model.forget(c.id) }
-                }
-            } message: {
-                Text("This only removes it from this iPhone. To stop this iPhone from connecting, remove it in the camera's Devices.")
-            }
+            .cameraManagement(renaming: $renaming, removing: $removing)
         }
     }
 }

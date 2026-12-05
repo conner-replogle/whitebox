@@ -538,6 +538,20 @@ pub enum ControlMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
     },
+    /// Owner only: the camera's name, as every device shows it (see
+    /// [`check_camera_name`]). Kept across restarts; every connected viewer
+    /// is told with [`ControlMsg::Name`].
+    SetName { name: String },
+    /// Owner only: check GitHub Releases for a signed firmware update
+    /// (answered with [`ControlMsg::UpdateInfo`]).
+    CheckUpdate,
+    /// Owner only: download, verify, flash and reboot into a signed GitHub
+    /// Release (`tag`, or the latest release when omitted). Acknowledged once
+    /// started; progress follows as [`ControlMsg::OtaProgress`] to every viewer.
+    StartUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
     /// Recording thumbnails near these wall times (ms; at most
     /// [`MAX_THUMBS`]). Acknowledged at once; one [`ThumbReply`] per time then
     /// follows on the `thumbs` data channel, in order. A newer request from
@@ -578,6 +592,8 @@ pub enum ControlMsg {
     Motion { active: bool },
     /// Privacy mode changed (pushed to every connected viewer).
     Privacy { on: bool },
+    /// The camera was renamed (pushed to every connected viewer).
+    Name { name: String },
     /// Where things are moving, for drawing boxes over the live picture.
     /// Pushed a few times a second while motion is active and something
     /// moved; an empty list clears the boxes. Largest first.
@@ -600,6 +616,15 @@ pub enum ControlMsg {
     },
     /// Pushed to connected owners when a device asks to join.
     JoinRequest { request: PendingJoin },
+    /// Answer to [`ControlMsg::CheckUpdate`].
+    UpdateInfo {
+        current: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        available: Option<OtaRelease>,
+        up_to_date: bool,
+    },
+    /// Pushed to every connected viewer as an OTA update progresses.
+    OtaProgress { status: OtaStatus },
 
     #[serde(other)]
     Unknown,
@@ -653,6 +678,52 @@ pub struct CameraState {
     /// `ssh root@<address>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_address: Option<String>,
+    /// The camera's name ([`ControlMsg::SetName`]); absent from older cameras.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Installed firmware version/tag (from `/etc/whitebox-version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<String>,
+    /// GitHub `owner/repo` used for signed OTA updates; absent if OTA is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ota_repo: Option<String>,
+    /// Current OTA update status, when an update is running or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ota: Option<OtaStatus>,
+}
+
+/// A verified GitHub Release ready for the camera to install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct OtaRelease {
+    pub tag: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub size: u64,
+    /// True when the camera's current rootfs partition is smaller than the
+    /// release's squashfs, so it will perform a config-preserving full flash.
+    #[serde(default)]
+    pub layout_migration: bool,
+}
+
+/// Progress of an OTA firmware update on the camera.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum OtaStatus {
+    Idle,
+    Checking,
+    Downloading { tag: String, percent: u8 },
+    Verifying { tag: String },
+    Flashing { tag: String },
+    Rebooting { tag: String },
+    Failed { message: String },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,6 +821,25 @@ pub const MAX_THUMBS: usize = 64;
 /// Length limits for the developer-mode SSH password, in characters.
 pub const DEV_PASSWORD_MIN: usize = 12;
 pub const DEV_PASSWORD_MAX: usize = 128;
+
+/// Longest camera name, in characters ([`ControlMsg::SetName`]).
+pub const CAMERA_NAME_MAX: usize = 32;
+
+/// A camera name as it is kept: trimmed, 1 to [`CAMERA_NAME_MAX`]
+/// characters, no control characters.
+pub fn check_camera_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("the name can't be empty".into());
+    }
+    if name.chars().count() > CAMERA_NAME_MAX {
+        return Err(format!("the name can be at most {CAMERA_NAME_MAX} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name can't contain control characters".into());
+    }
+    Ok(name.to_string())
+}
 /// Largest `tolerance_ms` honoured (larger ones are clamped).
 pub const MAX_THUMB_TOLERANCE_MS: u64 = 10 * 60 * 1000;
 
@@ -844,6 +934,16 @@ mod tests {
         assert_eq!(ThumbReply::decode(&none.encode()), Some(none));
         assert_eq!(ThumbReply::decode(&[1, 0, 0]), None);
         assert_eq!(ThumbReply::decode(&[9; 24]), None);
+    }
+
+    #[test]
+    fn camera_names() {
+        assert_eq!(check_camera_name("  Front Door ").as_deref(), Ok("Front Door"));
+        assert!(check_camera_name("   ").is_err());
+        assert!(check_camera_name("a\nb").is_err());
+        assert!(check_camera_name(&"x".repeat(CAMERA_NAME_MAX)).is_ok());
+        assert!(check_camera_name(&"x".repeat(CAMERA_NAME_MAX + 1)).is_err());
+        assert!(check_camera_name(&"é".repeat(CAMERA_NAME_MAX)).is_ok());
     }
 
     /// Every golden fixture parses and re-serialises to the same JSON value.

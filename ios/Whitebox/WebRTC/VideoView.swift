@@ -14,6 +14,7 @@ struct VideoView: UIViewRepresentable {
     final class Coordinator {
         var track: RTCVideoTrack?
         var grabber: FrameGrabber?
+        var fill: Bool?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -26,8 +27,11 @@ struct VideoView: UIViewRepresentable {
     }
 
     func updateUIView(_ v: RTCMTLVideoView, context: Context) {
-        v.videoContentMode = fill ? .scaleAspectFill : .scaleAspectFit
         let c = context.coordinator
+        if c.fill != fill {
+            v.videoContentMode = fill ? .scaleAspectFill : .scaleAspectFit
+            c.fill = fill
+        }
         if c.track !== track {
             c.track?.remove(v)
             if let g = c.grabber { c.track?.remove(g) }
@@ -44,12 +48,17 @@ struct VideoView: UIViewRepresentable {
 
     static func dismantleUIView(_ v: RTCMTLVideoView, coordinator c: Coordinator) {
         c.track?.remove(v)
-        if let g = c.grabber { c.track?.remove(g) }
+        if let g = c.grabber {
+            c.track?.remove(g)
+            g.clear()
+        }
     }
 }
 
 /// Keeps the most recent frame of a track (decoded, on the phone).
 nonisolated final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
+    /// Reused GPU/CoreImage context (constructing one per photo stalls ~100 ms).
+    private static let ciContext = CIContext(options: [.cacheIntermediates: false])
     private let lock = NSLock()
     private var frame: RTCVideoFrame?
 
@@ -59,7 +68,12 @@ nonisolated final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sen
         lock.withLock { self.frame = frame }
     }
 
-    /// The latest frame as an image, upright.
+    /// Release the retained CVPixelBuffer back to VideoToolbox's hardware pool.
+    nonisolated func clear() {
+        lock.withLock { self.frame = nil }
+    }
+
+    /// The latest frame as an image, upright. Safe to call off the main thread.
     nonisolated func snapshot() -> UIImage? {
         guard let frame = lock.withLock({ self.frame }) else { return nil }
         let ci: CIImage
@@ -76,7 +90,7 @@ nonisolated final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sen
         case ._270: ci.oriented(.left)
         default: ci
         }
-        guard let cg = CIContext().createCGImage(oriented, from: oriented.extent) else { return nil }
+        guard let cg = Self.ciContext.createCGImage(oriented, from: oriented.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
 

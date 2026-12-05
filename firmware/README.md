@@ -2,11 +2,13 @@
 
 thingino for the Pan v3 with whiteboxd baked into the rootfs as the camera's
 only service, ready to be set up from the iPhone app: no Wi-Fi, no owner, no
-identity, no root password.
+identity, no root password. SSH is on (for now: `WB_SSH=1` in `whitebox.env`),
+with your key baked in.
 
 ```sh
-cargo xtask firmware                                  # release image
-WHITEBOX_SSH_KEY=~/.ssh/id_ed25519.pub cargo xtask firmware   # dev image: SSH with this key
+cargo xtask firmware                                  # SSH with ~/.ssh/id_ed25519.pub baked in
+WHITEBOX_SSH_KEY=other.pub cargo xtask firmware       # another key
+WHITEBOX_SSH_KEY=none cargo xtask firmware            # no key
 ```
 
 Needs a thingino checkout in `$THINGINO_DIR` (default `../thingino-firmware`)
@@ -26,7 +28,9 @@ Output: `<thingino>/output/master/wyze_campan3_t31x_gc2053_atbm6031-3.10.14-ucli
   48 MHz breaks this slot).
 * `post-build.sh`: installs whiteboxd, its supervisor and boot script, the
   default env, the button actions (5 s: setup mode; 20 s: factory reset),
-  turns off thingino's Wi-Fi portal (the setup code brings Wi-Fi), clears
+  keeps thingino's Wi-Fi setup hotspot (THINGINO-xxxx, open, 10 minutes
+  after boot while there is no Wi-Fi; its httpd runs only then) beside the
+  setup code, clears
   root's password (developer mode sets one: docs/security.md) and deletes
   what thingino's hard-selected web UI and ONVIF install. Every edit is
   checked; an upstream change fails the build.
@@ -46,9 +50,28 @@ still has the symbols it needs, and the image suits wyze-v3-ota.
   writes `autoupdate-full.done`), or `sysupgrade -x <image>` on the camera.
   Both write the whole flash: identity, pairing and Wi-Fi are erased.
 
+## OTA updates (GitHub Releases)
+
+* `cargo xtask firmware` fixes `ROOTFS_PARTITION_KB=10240` (10 MiB rootfs,
+  4 MiB `/overlay` data), so normal OTA updates flash only `rootfs` (and
+  `kernel` if changed) in place without touching the bootloader or `/overlay`
+  (Wi-Fi, identity, paired devices, prefs and recording key stay intact).
+* Older cameras with a dynamic rootfs layout automatically perform a
+  config-preserving full migration (`cfg-backup` saves `/etc/whitebox` +
+  Wi-Fi to the 64 KiB `backup` partition and restores on first boot).
+* Releases are signed offline with ECDSA P-256 (`firmware/ota-signing.pub`
+  is baked into `whiteboxd`; private key in `~/.config/whitebox/ota-signing.key`):
+
+```sh
+cargo xtask ota-keygen                           # once: create keypair
+cargo xtask release v0.2.0 --notes "Release..."  # build, sign, publish to GitHub Releases
+```
+
+* In the iOS app, owners can open **••• → Software Update** on a camera to
+  check GitHub Releases and install updates (behind Face ID) with live
+  download, verification and flash progress.
+
 ## Not done yet
 
 * The relay must run a Worker with identity sign-in (web/) for a fresh camera
   to reach it.
-* OTA updates that keep `/overlay` need a fixed partition layout
-  (`ROOTFS_PARTITION_KB`); today the rootfs partition is sized to the build.

@@ -72,6 +72,12 @@ struct TimelineBar: View {
         case pan(startEnd: Double)
     }
 
+    private struct FetchKey: Equatable {
+        let slot: Int
+        let bucket: Int
+        let ready: Bool
+    }
+
     private func nowMs(_ date: Date) -> Double { Double(recordings.nowMs) + date.timeIntervalSince(fetched) * 1000 }
 
     var body: some View {
@@ -98,7 +104,7 @@ struct TimelineBar: View {
                         .gesture(drag(width: w, window: win, head: head, slot: slot))
                         .simultaneousGesture(pinch(width: w, window: win, head: head))
                         .onTapGesture { p in tap(x: p.x, width: w, window: win, now: now) }
-                        .task(id: [Int(slot), Int((win.from / slot).rounded(.down)), session.thumbnailsReady ? 1 : 0]) {
+                        .task(id: FetchKey(slot: Int(slot), bucket: Int((win.from / slot).rounded(.down)), ready: session.thumbnailsReady)) {
                             try? await Task.sleep(for: .milliseconds(150))
                             guard !Task.isCancelled else { return }
                             fetch(window: win, head: head, slot: slot, now: now)
@@ -176,8 +182,15 @@ struct TimelineBar: View {
         window.from + Double(x / max(width, 1)) * (window.to - window.from)
     }
 
+    /// Binary search over sorted spans (O(log N) instead of O(N) per tile at 30 fps).
     private func recorded(_ t: Double, slack: Double) -> Bool {
-        recordings.spans.contains { Double($0.startMs) - slack <= t && t <= Double($0.endMs) + slack }
+        let spans = recordings.spans
+        var lo = 0, hi = spans.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if Double(spans[mid].endMs) + slack < t { lo = mid + 1 } else { hi = mid }
+        }
+        return lo < spans.count && Double(spans[lo].startMs) - slack <= t
     }
 
     // MARK: pictures
@@ -268,8 +281,18 @@ struct TimelineBar: View {
     /// points' time had motion; and, where events are sparse enough to tell
     /// apart, a thin mark at each start across the pictures.
     private func drawMotion(_ g: inout GraphicsContext, tiles: inout GraphicsContext, size: CGSize, window: Window) {
-        let visible = recordings.motion.filter { Double($0.endMs) >= window.from && Double($0.startMs) <= window.to }
-        guard !visible.isEmpty else { return }
+        let all = recordings.motion
+        guard !all.isEmpty else { return }
+        // Binary search to the first motion event that could overlap `window.from`.
+        var lo = 0, hi = all.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if Double(all[mid].endMs) < window.from { lo = mid + 1 } else { hi = mid }
+        }
+        var endIdx = lo
+        while endIdx < all.count, Double(all[endIdx].startMs) <= window.to { endIdx += 1 }
+        guard endIdx > lo else { return }
+        let visible = all[lo..<endIdx]
         let bucket: CGFloat = 3
         let n = Int((size.width / bucket).rounded(.up))
         let msPerBucket = span / Double(n)

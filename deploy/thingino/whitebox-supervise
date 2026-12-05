@@ -22,7 +22,11 @@ STOP_GRACE=15
 CLOCK_WAIT=180
 
 log() { logger -t whitebox-supervise "$*"; }
-uptime_s() { cut -d. -f1 /proc/uptime; }
+# Pure shell builtin read (avoids fork/exec of `cut` every loop tick on single-core MIPS).
+uptime_s() {
+	IFS=. read -r _up _ < /proc/uptime
+	echo "$_up"
+}
 
 # Wait (bounded) for a process to exit; returns 1 if it is still there.
 wait_gone() {
@@ -55,7 +59,7 @@ stop_motors_daemon() {
 # 1970), so "is the year plausible" proves nothing, and neither does the
 # binary's mtime (in a firmware image that is the build date too): wait for
 # thingino's ntpd callback, which touches /run/sync_success on its first real
-# sync. NTP takes ~100 s after boot here; TLS cannot work before it anyway.
+# sync (or the one-shot query below). TLS cannot work before it anyway.
 # With no Wi-Fi configured there is nothing to wait for: start at once so a
 # new camera is in setup mode, reading the code that brings the network.
 clock_ok() { [ -f /run/sync_success ]; }
@@ -65,13 +69,27 @@ wait_clock() {
 		log "no Wi-Fi configured: starting now, for setup"
 		return
 	fi
+	# thingino's ntpd starts before Wi-Fi has an address; its first sync then
+	# backs off for about a minute. A one-shot query once the network is up
+	# takes a second. `ntpd -q` exits 0 only once it has set the clock, and
+	# runs no callback then: mark the sync here.
 	i=0
 	while ! clock_ok && [ "$i" -lt "$CLOCK_WAIT" ]; do
+		if [ $((i % 5)) -eq 0 ] && ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
+			# Name the servers: /etc/ntp.conf can be rewritten (DHCP's
+			# NTP option on stock thingino) to a single dead one.
+			servers=$(awk '/^server /{printf " -p %s", $2}' /etc/default/ntp.conf 2>/dev/null)
+			# shellcheck disable=SC2086
+			if timeout 4 ntpd -n -q ${servers:--p time.cloudflare.com} >/dev/null 2>&1; then
+				touch /run/sync_success
+				break
+			fi
+		fi
 		sleep 1
 		i=$((i + 1))
 	done
 	if clock_ok; then
-		[ "$i" -gt 0 ] && log "clock set after ${i}s"
+		log "clock set after waiting ${i}s ($(uptime_s)s after boot)"
 	else
 		log "clock still not set after ${CLOCK_WAIT}s ($(date)); starting anyway"
 	fi
@@ -100,13 +118,14 @@ while [ ! -f "$RUN/stop" ]; do
 	beat_at=$started
 
 	while [ -d "/proc/$pid" ]; do
-		sleep 2
+		sleep 5
 		if [ -f "$RUN/stop" ]; then
 			stop_child "$pid"
 			break
 		fi
-		beat=$(cat "$HEARTBEAT" 2>/dev/null)
-		now=$(uptime_s)
+		beat=""
+		[ -r "$HEARTBEAT" ] && read -r beat < "$HEARTBEAT"
+		IFS=. read -r now _ < /proc/uptime
 		if [ "$beat" != "$last_beat" ]; then
 			last_beat=$beat
 			beat_at=$now

@@ -89,6 +89,14 @@ public struct CameraState: Codable, Sendable, Equatable {
     public var devMode: Bool
     /// While developer mode is on: where to `ssh root@`.
     public var sshAddress: String?
+    /// The camera's name (`ControlMsg.setName`); nil from older cameras.
+    public var name: String?
+    /// Installed firmware version/tag (from `/etc/whitebox-version`).
+    public var firmware: String?
+    /// GitHub `owner/repo` used for signed OTA updates; nil if OTA is unavailable.
+    public var otaRepo: String?
+    /// Current OTA update status, if running or failed.
+    public var ota: OtaStatus?
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -104,6 +112,10 @@ public struct CameraState: Codable, Sendable, Equatable {
         privacy = try c.or("privacy", false)
         devMode = try c.or("dev_mode", false)
         sshAddress = try c.opt("ssh_address")
+        name = try c.opt("name")
+        firmware = try c.opt("firmware")
+        otaRepo = try c.opt("ota_repo")
+        ota = try c.opt("ota")
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -120,6 +132,87 @@ public struct CameraState: Codable, Sendable, Equatable {
         try c.put("privacy", privacy)
         try c.put("dev_mode", devMode)
         try c.put("ssh_address", sshAddress)
+        try c.put("name", name)
+        try c.put("firmware", firmware)
+        try c.put("ota_repo", otaRepo)
+        try c.put("ota", ota)
+    }
+}
+
+public struct OtaRelease: Codable, Sendable, Equatable {
+    public var tag: String
+    public var version: String
+    public var publishedAt: String?
+    public var notes: String?
+    public var size: UInt64
+    public var layoutMigration: Bool
+
+    public init(tag: String, version: String, publishedAt: String? = nil, notes: String? = nil, size: UInt64, layoutMigration: Bool = false) {
+        self.tag = tag
+        self.version = version
+        self.publishedAt = publishedAt
+        self.notes = notes
+        self.size = size
+        self.layoutMigration = layoutMigration
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        tag = try c.get("tag")
+        version = try c.get("version")
+        publishedAt = try c.opt("published_at")
+        notes = try c.opt("notes")
+        size = try c.get("size")
+        layoutMigration = try c.or("layout_migration", false)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        try c.put("tag", tag)
+        try c.put("version", version)
+        try c.put("published_at", publishedAt)
+        try c.put("notes", notes)
+        try c.put("size", size)
+        try c.put("layout_migration", layoutMigration)
+    }
+}
+
+public enum OtaStatus: Codable, Sendable, Equatable {
+    case idle
+    case checking
+    case downloading(tag: String, percent: UInt8)
+    case verifying(tag: String)
+    case flashing(tag: String)
+    case rebooting(tag: String)
+    case failed(message: String)
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        switch try c.get("stage") as String {
+        case "idle": self = .idle
+        case "checking": self = .checking
+        case "downloading": self = .downloading(tag: try c.get("tag"), percent: try c.get("percent"))
+        case "verifying": self = .verifying(tag: try c.get("tag"))
+        case "flashing": self = .flashing(tag: try c.get("tag"))
+        case "rebooting": self = .rebooting(tag: try c.get("tag"))
+        case "failed": self = .failed(message: try c.get("message"))
+        default: self = .unknown
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        switch self {
+        case .idle: try c.put("stage", "idle")
+        case .checking: try c.put("stage", "checking")
+        case .downloading(let tag, let pct): try c.put("stage", "downloading"); try c.put("tag", tag); try c.put("percent", pct)
+        case .verifying(let tag): try c.put("stage", "verifying"); try c.put("tag", tag)
+        case .flashing(let tag): try c.put("stage", "flashing"); try c.put("tag", tag)
+        case .rebooting(let tag): try c.put("stage", "rebooting"); try c.put("tag", tag)
+        case .failed(let msg): try c.put("stage", "failed"); try c.put("message", msg)
+        case .unknown: try c.put("stage", "unknown")
+        }
     }
 }
 
@@ -564,6 +657,12 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     /// Owner only: developer mode (SSH as root). On needs a password
     /// (`DevMode.passwordLength` characters, no `:`). Never log it.
     case setDevMode(on: Bool, password: String?)
+    /// Owner only: rename the camera (`CameraName.isValid`); every viewer then gets `.name`.
+    case setName(String)
+    /// Owner only: check GitHub Releases for a signed firmware update.
+    case checkUpdate
+    /// Owner only: download, verify, flash and reboot into a signed GitHub Release.
+    case startUpdate(tag: String?)
     /// Thumbnails near these times; one `ThumbReply` each follows on the thumbs channel.
     case thumbs(req: UInt32, timesMs: [UInt64], toleranceMs: UInt64)
     // camera → device
@@ -574,11 +673,15 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     case playbackEnded
     case motion(active: Bool)
     case privacy(on: Bool)
+    /// The camera was renamed.
+    case name(String)
     case motionBoxes([MotionBox])
     case viewers(live: UInt8, playback: UInt8)
     case devices(devices: [DeviceSummary], pending: [PendingJoin], you: String)
     case invite(secret: String, expiresMs: UInt64)
     case joinRequest(PendingJoin)
+    case updateInfo(current: String, available: OtaRelease?, upToDate: Bool)
+    case otaProgress(OtaStatus)
     case unknown
 
     public init(from decoder: Decoder) throws {
@@ -603,6 +706,10 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case "set_privacy": self = .setPrivacy(on: try c.get("on"))
         case "set_dev_mode": self = .setDevMode(on: try c.get("on"), password: try c.opt("password"))
         case "privacy": self = .privacy(on: try c.get("on"))
+        case "set_name": self = .setName(try c.get("name"))
+        case "check_update": self = .checkUpdate
+        case "start_update": self = .startUpdate(tag: try c.opt("tag"))
+        case "name": self = .name(try c.get("name"))
         case "thumbs": self = .thumbs(req: try c.get("req"), timesMs: try c.get("times_ms"), toleranceMs: try c.get("tolerance_ms"))
         case "ack": self = .ack(ok: try c.get("ok"), code: try c.opt("code"), message: try c.opt("message"))
         case "state": self = .state(try c.get("state"))
@@ -615,6 +722,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case "devices": self = .devices(devices: try c.get("devices"), pending: try c.get("pending"), you: try c.get("you"))
         case "invite": self = .invite(secret: try c.get("secret"), expiresMs: try c.get("expires_ms"))
         case "join_request": self = .joinRequest(try c.get("request"))
+        case "update_info": self = .updateInfo(current: try c.get("current"), available: try c.opt("available"), upToDate: try c.get("up_to_date"))
+        case "ota_progress": self = .otaProgress(try c.get("status"))
         default: self = .unknown
         }
     }
@@ -641,6 +750,10 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case .setPrivacy(let on): try c.put("type", "set_privacy"); try c.put("on", on)
         case .setDevMode(let on, let password): try c.put("type", "set_dev_mode"); try c.put("on", on); try c.put("password", password)
         case .privacy(let on): try c.put("type", "privacy"); try c.put("on", on)
+        case .setName(let n): try c.put("type", "set_name"); try c.put("name", n)
+        case .checkUpdate: try c.put("type", "check_update")
+        case .startUpdate(let tag): try c.put("type", "start_update"); try c.put("tag", tag)
+        case .name(let n): try c.put("type", "name"); try c.put("name", n)
         case .thumbs(let r, let t, let tol): try c.put("type", "thumbs"); try c.put("req", r); try c.put("times_ms", t); try c.put("tolerance_ms", tol)
         case .ack(let ok, let code, let m): try c.put("type", "ack"); try c.put("ok", ok); try c.put("code", code); try c.put("message", m)
         case .state(let s): try c.put("type", "state"); try c.put("state", s)
@@ -654,6 +767,9 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case .devices(let d, let p, let you): try c.put("type", "devices"); try c.put("devices", d); try c.put("pending", p); try c.put("you", you)
         case .invite(let s, let e): try c.put("type", "invite"); try c.put("secret", s); try c.put("expires_ms", e)
         case .joinRequest(let r): try c.put("type", "join_request"); try c.put("request", r)
+        case .updateInfo(let current, let available, let upToDate):
+            try c.put("type", "update_info"); try c.put("current", current); try c.put("available", available); try c.put("up_to_date", upToDate)
+        case .otaProgress(let s): try c.put("type", "ota_progress"); try c.put("status", s)
         case .unknown: try c.put("type", "unknown")
         }
     }
@@ -674,14 +790,40 @@ public struct ThumbReply: Sendable, Equatable {
     public var jpeg: Data?
 
     public init?(_ data: Data) {
-        let b = [UInt8](data)
-        guard b.count >= 24, b[0] == 1, b[1] <= 1 else { return nil }
-        func le(_ at: Int, _ n: Int) -> UInt64 { (0..<n).reduce(0) { $0 | UInt64(b[at + $1]) << (8 * $1) } }
-        req = UInt32(le(4, 4))
-        askedMs = le(8, 8)
-        wallMs = le(16, 8)
-        motion = b[2] & 1 != 0
-        jpeg = b[1] == 0 ? Data(b[24...]) : nil
+        guard data.count >= 24 else { return nil }
+        let header: (ver: UInt8, status: UInt8, flags: UInt8, req: UInt32, askedMs: UInt64, wallMs: UInt64) = data.withUnsafeBytes { raw in
+            func le64(_ off: Int) -> UInt64 {
+                var v: UInt64 = 0
+                for i in 0..<8 { v |= UInt64(raw[off + i]) << (8 * i) }
+                return v
+            }
+            func le32(_ off: Int) -> UInt32 {
+                var v: UInt32 = 0
+                for i in 0..<4 { v |= UInt32(raw[off + i]) << (8 * i) }
+                return v
+            }
+            return (raw[0], raw[1], raw[2], le32(4), le64(8), le64(16))
+        }
+        guard header.ver == 1, header.status <= 1 else { return nil }
+        req = header.req
+        askedMs = header.askedMs
+        wallMs = header.wallMs
+        motion = header.flags & 1 != 0
+        jpeg = header.status == 0 ? data.subdata(in: (data.startIndex + 24)..<data.endIndex) : nil
+    }
+}
+
+/// Camera names (`ControlMsg.setName`), as the camera checks them
+/// (wb-proto `check_camera_name`).
+public enum CameraName {
+    public static let maxLength = 32
+
+    /// Trimmed, or nil if the camera would refuse it.
+    public static func clean(_ name: String) -> String? {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty, n.unicodeScalars.count <= maxLength,
+              !n.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return n
     }
 }
 

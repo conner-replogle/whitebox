@@ -27,7 +27,10 @@ impl Default for MotionSettings {
         Self {
             width: 640,
             height: 360,
-            fps: 15,
+            // 10 fps with skip 3 (zone) / skip 1 (block) keeps the same 2.5 fps /
+            // 5.0 fps analysis rates as 15 fps with skip 5 / skip 2 while cutting
+            // FrameSource 1 scaling and libimp group_update overhead by a third.
+            fps: 10,
             cols: 4,
             rows: 4,
             sensitivity: 3,
@@ -75,11 +78,18 @@ impl PanV3Motion {
         let bind = imp::Binding::new(&fs, &grp).map_err(error::imp)?;
         let mut cfg = imp::MotionConfig::grid(m.width, m.height, m.cols, m.rows);
         cfg.sensitivity = m.sensitivity;
+        // FrameSource 1 delivers frames at the sensor rate (~30 fps on T31);
+        // skip 11 analyses ~2.5 Hz (1 sample / 400 ms), matching the 5 s motion debouncer
+        // while keeping IVS(0) CPU around ~1.4%.
+        cfg.skip_frames = 11;
         let det = imp::MotionDetector::new(&grp, 0, &cfg).map_err(error::imp)?;
         det.start().map_err(error::imp)?;
         // The block map is an extra: without it motion events still work.
         let blocks = if m.blocks {
-            match imp::BlockMotionDetector::new(&grp, 1, &imp::BlockMotionConfig::new(m.width, m.height))
+            let mut bcfg = imp::BlockMotionConfig::new(m.width, m.height);
+            // ~5 Hz block analysis on the 30 fps source when active.
+            bcfg.skip_frames = 5;
+            match imp::BlockMotionDetector::new(&grp, 1, &bcfg)
                 .and_then(|b| b.start().map(|_| b))
             {
                 Ok(b) => Some(b),
@@ -189,6 +199,26 @@ impl PanV3Motion {
                 r.map(Some)
             }
         }
+    }
+
+    /// Pause or resume the block motion channel (IVS chn 1). Stopping it when
+    /// neither tracking nor live-viewer motion boxes are needed saves ~5% CPU
+    /// on the single-core T31 without disturbing zone events or thumbnails.
+    pub fn set_blocks_active(&mut self, active: bool) -> Result<()> {
+        let Some(b) = self.blocks.as_ref() else { return Ok(()) };
+        if active {
+            b.start().map_err(error::imp)?;
+        } else {
+            b.stop();
+            // Drain any stale results queued before stop.
+            for _ in 0..8 {
+                match b.poll(0) {
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The raw block map with libimp's diagnostics (probing tools).

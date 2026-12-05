@@ -35,6 +35,8 @@ pub struct MotionCtl {
     events: MotionEvents,
     highlighter: Highlighter,
     tracker: Tracker,
+    /// Last applied active state of the IVS block detector channel.
+    blocks_active: Option<bool>,
     boxes: Vec<Rect>,
     sent: Vec<MotionBox>,
     last_sent: Instant,
@@ -52,6 +54,7 @@ impl MotionCtl {
             events: MotionEvents::new(MotionEventsConfig::default()),
             highlighter: Highlighter::new(HighlightConfig::default()),
             tracker: Tracker::new(TrackerConfig::default(), tracking),
+            blocks_active: None,
             boxes: Vec::new(),
             sent: Vec::new(),
             last_sent: started,
@@ -81,22 +84,43 @@ impl MotionCtl {
 
     /// `hold_still`: don't move the camera now (setup mode: a phone is held up
     /// to the lens). `blind`: see nothing (privacy mode; a motion event in
-    /// progress ends as if everything stopped moving).
-    pub fn tick(&mut self, now: Instant, cam: &mut PanV3, hold_still: bool, blind: bool) -> Result<Tick> {
+    /// progress ends as if everything stopped moving). `need_boxes`: at least
+    /// one live viewer is watching and wants motion highlight boxes.
+    pub fn tick(&mut self, now: Instant, cam: &mut PanV3, hold_still: bool, blind: bool, need_boxes: bool) -> Result<Tick> {
         if now < self.next {
             return Ok(Tick::default());
         }
         self.next = now + PERIOD;
         let rel = self.rel(now);
+        let want_blocks = !blind && (self.tracker.enabled() || need_boxes);
         let Some(m) = cam.motion() else { return Ok(Tick::default()) };
+        if self.blocks_active != Some(want_blocks) {
+            if let Err(e) = m.set_blocks_active(want_blocks) {
+                log::warn!("motion: set_blocks_active({want_blocks}): {e}");
+            } else {
+                self.blocks_active = Some(want_blocks);
+                self.highlighter.reset();
+                self.boxes.clear();
+            }
+        }
         let t = Instant::now();
-        let sample = m.poll(1)?;
-        // Every analysed map since the last tick (about one per 100 ms), in order.
-        let mut maps = Vec::new();
-        while maps.len() < 8 {
-            match m.poll_map(0)? {
-                Some(map) => maps.push(map),
+        // Non-blocking drain (timeout 0): IVS zone results arrive every ~400 ms,
+        // so passing timeout 1 slept ~10 ms on the 3 out of 4 ticks with no result.
+        let mut max_permille = 0u32;
+        for _ in 0..4 {
+            match m.poll(0)? {
+                Some(s) => max_permille = max_permille.max(s.permille()),
                 None => break,
+            }
+        }
+        // Every analysed block map since the last tick, only when block detector is active.
+        let mut maps = Vec::new();
+        if want_blocks {
+            while maps.len() < 8 {
+                match m.poll_map(0)? {
+                    Some(map) => maps.push(map),
+                    None => break,
+                }
             }
         }
         if t.elapsed() > Duration::from_millis(20) {
@@ -106,7 +130,7 @@ impl MotionCtl {
         let pos = cam.ptz().and_then(|p| p.position().ok());
         let moving = pos.is_some_and(|p| p.moving);
         let suppressed = self.tracker.suppressed(rel, moving) || rel < WARMUP || blind;
-        if suppressed {
+        if suppressed || !want_blocks {
             self.highlighter.reset();
             self.boxes.clear();
         } else {
@@ -114,7 +138,7 @@ impl MotionCtl {
                 self.boxes = self.highlighter.update(map);
             }
         }
-        let permille = if suppressed { 0 } else { sample.map_or(0, |s| s.permille()) };
+        let permille = if suppressed { 0 } else { max_permille };
         let transition = self.events.update(rel, permille);
         let active = self.events.is_active();
 

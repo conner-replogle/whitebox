@@ -43,6 +43,36 @@ panic = "abort"
 strip = false
 debug = "line-tables-only"
 
+# Hot per-packet / per-frame crypto and media loops: opt-level = "s" suppresses
+# loop unrolling and critical inlining on MIPS32 (no AES/SIMD instructions),
+# making software SRTP and ChaCha20-Poly1305 recording several times slower.
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.aes-gcm]
+opt-level = 3
+[profile.release.package.ghash]
+opt-level = 3
+[profile.release.package.polyval]
+opt-level = 3
+[profile.release.package.ctr]
+opt-level = 3
+[profile.release.package.chacha20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.sha1]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.hmac]
+opt-level = 3
+[profile.release.package.str0m-rust-crypto]
+opt-level = 3
+[profile.release.package.wb-media]
+opt-level = 3
+
 # str0m's RustCrypto backend without aws-lc (see vendor/str0m-rust-crypto/README.md).
 [patch.crates-io]
 str0m-rust-crypto = { path = "vendor/str0m-rust-crypto" }

@@ -123,7 +123,7 @@ pub fn build_missing_indexes(dir: &Path) -> usize {
 }
 
 /// Delete a segment, its index and its thumbnails; drop its hour bucket once empty.
-fn remove_segment(dir: &Path, s: &Segment) -> bool {
+pub fn remove_segment(dir: &Path, s: &Segment) -> bool {
     if fs::remove_file(&s.path).is_err() {
         return false;
     }

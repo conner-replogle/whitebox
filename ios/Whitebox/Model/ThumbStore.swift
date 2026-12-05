@@ -1,6 +1,7 @@
 // Recording thumbnails from one camera, kept in memory only while its
 // session lives (never written to disk). The camera sends them over the
 // DTLS "thumbs" channel; they are decoded here, off the main thread.
+import ImageIO
 import UIKit
 import WhiteboxKit
 
@@ -16,8 +17,10 @@ final class ThumbStore {
 
     /// At most this many (~25 KB of JPEG plus a ~130 KB tile each).
     static let capacity = 300
-    /// Tile size in pixels.
-    nonisolated static let tile = CGSize(width: 240, height: 135)
+    /// Bound the negative/answered lookup set so long sessions never leak memory.
+    private static let maxAnswered = 2000
+    /// Tile max pixel dimension (240x135 for 16:9).
+    nonisolated static let tileMaxPx: CGFloat = 240
 
     /// By time.
     private(set) var sorted: [Thumb] = []
@@ -31,6 +34,7 @@ final class ThumbStore {
     /// time in the last two minutes isn't remembered: a picture may still come.
     func add(_ reply: ThumbReply, small: UIImage?, nowMs: UInt64) {
         if reply.jpeg != nil || reply.askedMs + 120_000 < nowMs {
+            if answered.count >= Self.maxAnswered { answered.removeAll(keepingCapacity: true) }
             answered.insert(reply.askedMs)
         }
         guard let jpeg = reply.jpeg, let small else { return }
@@ -61,19 +65,45 @@ final class ThumbStore {
         return best.wallMs.distance(to: t).magnitude <= within ? best : nil
     }
 
-    /// The full picture (640x360), decoded on demand; a few are kept.
-    func full(_ th: Thumb) -> UIImage? {
-        if let hit = large.first(where: { $0.0 == th.wallMs }) { return hit.1 }
-        guard let img = UIImage(data: th.jpeg) else { return nil }
-        large.append((th.wallMs, img))
-        if large.count > 4 { large.removeFirst() }
-        return img
+    /// Cached full picture (640x360) if already decoded, never blocking the main thread.
+    func cachedFull(_ wallMs: UInt64) -> UIImage? {
+        large.first(where: { $0.0 == wallMs })?.1
     }
 
-    /// Decode a picture into a tile (off the main thread).
+    /// Store a full picture decoded off the main thread.
+    func cacheFull(_ wallMs: UInt64, image: UIImage) {
+        if let idx = large.firstIndex(where: { $0.0 == wallMs }) {
+            large.remove(at: idx)
+        }
+        large.append((wallMs, image))
+        if large.count > 6 { large.removeFirst() }
+    }
+
+    /// Decode a picture directly to a filmstrip tile using ImageIO DCT
+    /// subsampling (avoids allocating a full 640x360 RGBA bitmap first).
     nonisolated static func decode(_ jpeg: Data) async -> UIImage? {
         await Task.detached(priority: .userInitiated) {
-            UIImage(data: jpeg)?.preparingThumbnail(of: tile)
+            let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let src = CGImageSourceCreateWithData(jpeg as CFData, opts as CFDictionary) else { return nil }
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: tileMaxPx,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
+    }
+
+    /// Decode a full 640x360 scrubbing preview off the main thread.
+    nonisolated static func decodeFull(_ jpeg: Data) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let src = CGImageSourceCreateWithData(jpeg as CFData, opts as CFDictionary) else { return nil }
+            let imgOpts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+            guard let cg = CGImageSourceCreateImageAtIndex(src, 0, imgOpts as CFDictionary) else { return nil }
+            return UIImage(cgImage: cg)
         }.value
     }
 }

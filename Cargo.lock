@@ -1986,6 +1986,8 @@ dependencies = [
  "libc",
  "log",
  "opus",
+ "ring",
+ "str0m",
  "t31-hal",
  "wb-core",
  "wb-device-t31",
@@ -2227,6 +2229,10 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "wb-trust",
+]
 
 [[package]]
 name = "zerocopy"

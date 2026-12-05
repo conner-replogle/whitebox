@@ -9,8 +9,8 @@
 //! pairing and join policy (`wb_trust::Trust`, shared with the media loop for
 //! the owner commands on the control channel), and decides which phones get
 //! a push alert when motion starts (notify.rs).
-use std::io::{ErrorKind, Write};
-use std::net::TcpStream;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
 use tungstenite::Message;
+use wb_os::PollFd;
 use wb_proto::{CameraEvent, ErrorCode, HubFrame, HubMsg, PendingJoin, PushKind, PushNote, Role, SealedMsg};
 use wb_trust::{Action, Incoming, Trust};
 
@@ -111,11 +112,27 @@ const ALERT_IMAGE_WAIT: Duration = Duration::from_secs(3);
 /// The media loop's end of signaling.
 pub struct Signaling {
     pub rx: Receiver<ToMedia>,
-    pub tx: Sender<FromMedia>,
+    tx: Sender<FromMedia>,
     wake: UnixStream,
+    /// Signals the signaling thread's poll() immediately on outbound messages.
+    sig_wake: UnixStream,
 }
 
 impl Signaling {
+    /// Queue a message for the signaling thread and wake its poll() immediately
+    /// (zero 100 ms read-timeout delay on SDP answers and alerts).
+    pub fn send(&self, msg: FromMedia) {
+        if self.tx.send(msg).is_ok() {
+            self.wake();
+        }
+    }
+
+    /// Wake the signaling thread's poll() (e.g. after `Trust` state changed on
+    /// the media loop: a new invite or setup code).
+    pub fn wake(&self) {
+        let _ = (&self.sig_wake).write(&[1]);
+    }
+
     /// Poll this for readability; then call [`Signaling::drain_wake`].
     pub fn wake_fd(&self) -> RawFd {
         self.wake.as_raw_fd()
@@ -123,7 +140,7 @@ impl Signaling {
 
     pub fn drain_wake(&self) {
         let mut buf = [0u8; 64];
-        while let Ok(n) = std::io::Read::read(&mut &self.wake, &mut buf) {
+        while let Ok(n) = Read::read(&mut &self.wake, &mut buf) {
             if n == 0 {
                 break;
             }
@@ -137,11 +154,15 @@ pub fn spawn(server: &str, token: Option<String>, capabilities: Vec<String>, tru
     let (wake_rx, wake_tx) = UnixStream::pair()?;
     wake_rx.set_nonblocking(true)?;
     wake_tx.set_nonblocking(true)?;
+    let (sig_wake_rx, sig_wake_tx) = UnixStream::pair()?;
+    sig_wake_rx.set_nonblocking(true)?;
+    sig_wake_tx.set_nonblocking(true)?;
     let url = format!(
         "{}/api/ws",
         server.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1)
     );
     thread::Builder::new().name("signaling".into()).spawn(move || {
+        wb_os::set_thread_nice(5);
         let mut s = Worker {
             trust,
             url,
@@ -152,6 +173,7 @@ pub fn spawn(server: &str, token: Option<String>, capabilities: Vec<String>, tru
             to_media: to_media_tx,
             from_media: from_media_rx,
             wake: wake_tx,
+            sig_wake: sig_wake_rx,
             guests: Bucket::new(GUEST_BURST, GUEST_REFILL),
             paired: Bucket::new(PAIRED_BURST, PAIRED_REFILL),
             guests_open: None,
@@ -160,7 +182,7 @@ pub fn spawn(server: &str, token: Option<String>, capabilities: Vec<String>, tru
         };
         s.run();
     })?;
-    Ok(Signaling { rx: to_media_rx, tx: from_media_tx, wake: wake_rx })
+    Ok(Signaling { rx: to_media_rx, tx: from_media_tx, wake: wake_rx, sig_wake: sig_wake_tx })
 }
 
 struct Worker {
@@ -175,6 +197,7 @@ struct Worker {
     to_media: Sender<ToMedia>,
     from_media: Receiver<FromMedia>,
     wake: UnixStream,
+    sig_wake: UnixStream,
     /// Budget for boxes from senders that aren't paired devices.
     guests: Bucket,
     /// Budget for boxes from (what the hub says are) paired devices.
@@ -218,8 +241,25 @@ impl Worker {
         h.insert("Authorization", auth.parse().map_err(|_| "bad token header")?);
         h.insert("Sec-WebSocket-Protocol", wb_proto::SUBPROTOCOL.parse().expect("static header"));
 
-        let tcp = TcpStream::connect((host.as_str(), port)).map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        let addrs: Vec<_> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+            .collect();
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = connected.ok_or_else(|| format!("connect {host}:{port}: {}", last_err.map(|e| e.to_string()).unwrap_or_else(|| "no addresses".into())))?;
         tcp.set_nodelay(true).ok();
+        tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
+        tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| format!("tls name: {e}"))?;
         let conn = rustls::ClientConnection::new(self.tls.clone(), name).map_err(|e| format!("tls: {e}"))?;
         let config = tungstenite::protocol::WebSocketConfig::default()
@@ -228,8 +268,6 @@ impl Worker {
         let (mut ws, resp) = tungstenite::client::client_with_config(req, rustls::StreamOwned::new(conn, tcp), Some(config))
             .map_err(|e| format!("websocket: {e}"))?;
         log::info!("signaling: connected to {} ({})", self.url, resp.status());
-        // Short read timeout: lets one thread interleave reads with outbound sends.
-        ws.get_ref().sock.set_read_timeout(Some(Duration::from_millis(100))).ok();
         let hello = HubFrame::new(HubMsg::Hello {
             role: Role::Camera,
             client: format!("whiteboxd/{}", env!("CARGO_PKG_VERSION")),
@@ -237,6 +275,24 @@ impl Worker {
         });
         ws.send(Message::text(hello.encode())).map_err(|e| format!("hello: {e}"))?;
         Ok(ws)
+    }
+
+    /// Send a WebSocket text message in blocking mode (with write timeout),
+    /// then restore non-blocking mode for the event-driven poll loop.
+    fn send_text(ws: &mut Ws, text: String) -> Result<(), String> {
+        let _ = ws.get_ref().sock.set_nonblocking(false);
+        let r = ws.send(Message::text(text)).map_err(|e| format!("send: {e}"));
+        let _ = ws.get_ref().sock.set_nonblocking(true);
+        r
+    }
+
+    fn drain_sig_wake(&self) {
+        let mut buf = [0u8; 64];
+        while let Ok(n) = Read::read(&mut &self.sig_wake, &mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
     }
 
     fn session(&mut self, mut ws: Ws) -> Result<(), String> {
@@ -253,6 +309,10 @@ impl Worker {
         // DEEP_TIMEOUT also means reconnect.
         const DEEP_EVERY: Duration = Duration::from_secs(60);
         const DEEP_TIMEOUT: Duration = Duration::from_secs(15);
+        const GUEST_CHECK_EVERY: Duration = Duration::from_secs(5);
+        ws.get_ref().sock.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
+        let tcp_fd = ws.get_ref().sock.as_raw_fd();
+        let wake_fd = self.sig_wake.as_raw_fd();
         let mut last_ping = Instant::now();
         let mut last_rx = Instant::now();
         let mut last_deep = Instant::now();
@@ -264,18 +324,21 @@ impl Worker {
         loop {
             // Tell the hub when guests become (un)welcome, so it can turn
             // strangers away before their boxes reach us.
-            let open = self.trust().accepting_guests(wb_media::now_ms());
+            let (open, setup_pending) = {
+                let mut t = self.trust();
+                (t.accepting_guests(wb_media::now_ms()), t.setup_pending())
+            };
             if self.guests_open != Some(open) {
-                ws.send(Message::text(HubFrame::new(HubMsg::Guests { open }).encode())).map_err(|e| format!("send: {e}"))?;
+                Self::send_text(&mut ws, HubFrame::new(HubMsg::Guests { open }).encode())?;
                 self.guests_open = Some(open);
             }
             // After reading a setup code: hello at its rendezvous until the phone claims us.
-            if last_announce.elapsed() > Duration::from_secs(2) {
+            if setup_pending && last_announce.elapsed() >= Duration::from_secs(2) {
                 last_announce = Instant::now();
                 let hello = self.trust().setup_hello();
                 if let Some((to, hello)) = hello {
                     let f = HubFrame::new(HubMsg::SetupHello { hello }).to(to);
-                    ws.send(Message::text(f.encode())).map_err(|e| format!("send: {e}"))?;
+                    Self::send_text(&mut ws, f.encode())?;
                 }
             }
             loop {
@@ -309,47 +372,73 @@ impl Worker {
                     self.act(&mut ws, a)?;
                 }
             }
-            if let Some(p) = self.pending_alert.take_if(|p| Instant::now() >= p.deadline) {
+            let now = Instant::now();
+            if let Some(p) = self.pending_alert.take_if(|p| now >= p.deadline) {
                 log::info!("notify: no picture in time; alerting without one");
                 self.send_alerts(&mut ws, p, None)?;
             }
-            if last_rx.elapsed() > DEAD_AFTER {
-                return Err(format!("no traffic from the hub for {:?}; reconnecting", last_rx.elapsed()));
+            if now.duration_since(last_rx) > DEAD_AFTER {
+                return Err(format!("no traffic from the hub for {:?}; reconnecting", now.duration_since(last_rx)));
             }
             if let Some((_, sent)) = deep_pending {
-                if sent.elapsed() > DEEP_TIMEOUT {
+                if now.duration_since(sent) > DEEP_TIMEOUT {
                     return Err("hub object stopped answering (orphaned socket?); reconnecting".into());
                 }
-            } else if last_deep.elapsed() > DEEP_EVERY {
+            } else if now.duration_since(last_deep) >= DEEP_EVERY {
                 deep_id = deep_id.wrapping_add(1);
                 let mut f = HubFrame::new(HubMsg::Ping);
                 f.id = Some(deep_id);
-                ws.send(Message::text(f.encode())).map_err(|e| format!("deep ping: {e}"))?;
-                deep_pending = Some((deep_id, Instant::now()));
-                last_deep = Instant::now();
+                Self::send_text(&mut ws, f.encode()).map_err(|e| format!("deep {e}"))?;
+                deep_pending = Some((deep_id, now));
+                last_deep = now;
             }
-            if last_ping.elapsed() > PING_EVERY {
+            if now.duration_since(last_ping) >= PING_EVERY {
                 // Exact text: the hub answers it at the edge without waking.
-                ws.send(Message::text(wb_proto::PING_TEXT)).map_err(|e| format!("ping: {e}"))?;
-                last_ping = Instant::now();
+                Self::send_text(&mut ws, wb_proto::PING_TEXT.to_string()).map_err(|e| format!("ping {e}"))?;
+                last_ping = now;
             }
-            match ws.read() {
-                Ok(Message::Text(t)) => {
-                    last_rx = Instant::now();
-                    if let (Some((want, _)), Ok(f)) = (deep_pending, HubFrame::decode(t.as_str())) {
-                        if f.msg == HubMsg::Pong && f.id == Some(want) {
-                            deep_pending = None;
-                            continue;
+            // Drain every frame already buffered in TLS/WebSocket or the kernel socket
+            // before sleeping in poll().
+            loop {
+                match ws.read() {
+                    Ok(Message::Text(t)) => {
+                        last_rx = Instant::now();
+                        if let (Some((want, _)), Ok(f)) = (deep_pending, HubFrame::decode(t.as_str())) {
+                            if f.msg == HubMsg::Pong && f.id == Some(want) {
+                                deep_pending = None;
+                                continue;
+                            }
+                        }
+                        for a in self.handle(t.as_str()) {
+                            self.act(&mut ws, a)?;
                         }
                     }
-                    for a in self.handle(t.as_str()) {
-                        self.act(&mut ws, a)?;
-                    }
+                    Ok(Message::Close(_)) => return Ok(()),
+                    Ok(_) => last_rx = Instant::now(),
+                    Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                    Err(e) => return Err(format!("read: {e}")),
                 }
-                Ok(Message::Close(_)) => return Ok(()),
-                Ok(_) => last_rx = Instant::now(),
-                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                Err(e) => return Err(format!("read: {e}")),
+            }
+            // Compute the earliest timer deadline so poll() sleeps cleanly at 0% CPU
+            // while still waking instantly on TCP data or an outbound message.
+            let now = Instant::now();
+            let mut wake_at = (last_ping + PING_EVERY)
+                .min(last_rx + DEAD_AFTER)
+                .min(deep_pending.map(|(_, s)| s + DEEP_TIMEOUT).unwrap_or(last_deep + DEEP_EVERY));
+            if let Some(p) = &self.pending_alert {
+                wake_at = wake_at.min(p.deadline);
+            }
+            if setup_pending {
+                wake_at = wake_at.min(last_announce + Duration::from_secs(2));
+            } else if open {
+                wake_at = wake_at.min(now + GUEST_CHECK_EVERY);
+            }
+            let wait_dur = wake_at.saturating_duration_since(now);
+            let wait_ms = if wait_dur.is_zero() { 0 } else { wait_dur.as_millis().clamp(1, 20_000) as i32 };
+            let mut fds = [PollFd::new(tcp_fd), PollFd::new(wake_fd)];
+            wb_os::poll_readable(&mut fds, wait_ms).map_err(|e| format!("poll: {e}"))?;
+            if fds[1].readable {
+                self.drain_sig_wake();
             }
         }
     }
@@ -368,7 +457,7 @@ impl Worker {
 
     fn send_alerts(&mut self, ws: &mut Ws, p: PendingAlert, jpeg: Option<Vec<u8>>) -> Result<(), String> {
         for f in self.alert_frames(p, jpeg) {
-            ws.send(Message::text(f.encode())).map_err(|e| format!("send: {e}"))?;
+            Self::send_text(ws, f.encode())?;
         }
         Ok(())
     }
@@ -471,7 +560,7 @@ impl Worker {
                 return Ok(());
             }
         };
-        ws.send(Message::text(frame.encode())).map_err(|e| format!("send: {e}"))
+        Self::send_text(ws, frame.encode())
     }
 
     fn handle(&mut self, text: &str) -> Vec<Action> {

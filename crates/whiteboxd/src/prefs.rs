@@ -19,6 +19,9 @@ pub struct Prefs {
     /// Developer mode: SSH as root with a password (devmode.rs).
     #[serde(default)]
     pub dev_mode: bool,
+    /// The camera's name, set from the app (`set_name`); overrides `WB_NAME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A pan/tilt position, in motor steps.

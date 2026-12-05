@@ -9,12 +9,26 @@ struct HomeView: View {
     @State private var pasting = false
     @State private var showPhotos = false
     @State private var showSettings = false
+    @State private var renaming: PairedCamera?
+    @State private var removing: PairedCamera?
 
     var body: some View {
         List {
             ForEach(model.cameras) { cam in
                 if let s = model.session(cam.id) {
                     NavigationLink(value: cam.id) { CameraRow(session: s) }
+                        .swipeActions {
+                            Button("Remove", role: .destructive) { removing = cam }
+                            if cam.role == .owner {
+                                Button("Rename") { renaming = cam }.tint(.blue)
+                            }
+                        }
+                        .contextMenu {
+                            if cam.role == .owner {
+                                Button { renaming = cam } label: { Label("Rename", systemImage: "pencil") }
+                            }
+                            Button(role: .destructive) { removing = cam } label: { Label("Remove Camera", systemImage: "trash") }
+                        }
                 }
             }
         }
@@ -43,6 +57,7 @@ struct HomeView: View {
         .sheet(isPresented: $pasting) { PasteLinkSheet() }
         .sheet(isPresented: $showPhotos) { PhotosView() }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .cameraManagement(renaming: $renaming, removing: $removing)
     }
 }
 

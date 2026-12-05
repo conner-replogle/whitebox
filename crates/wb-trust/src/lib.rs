@@ -18,6 +18,7 @@
 
 pub mod hubauth;
 mod keys;
+pub mod ota;
 pub mod push;
 mod registry;
 pub mod sealed;

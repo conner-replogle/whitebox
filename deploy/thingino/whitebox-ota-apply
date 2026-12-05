@@ -1,0 +1,212 @@
+#!/bin/sh
+# whitebox-ota-apply: detached tmpfs flasher for Whitebox OTA updates.
+#
+# Invoked by whiteboxd after the firmware payload(s) have been downloaded,
+# signature-verified, and SHA-256-checked. Runs 100% out of tmpfs so erasing
+# rootfs cannot disrupt the flash or leave the camera half-written.
+#
+# Usage:
+#   whitebox-ota-apply partial <stage_dir> <rootfs_mtd> <rootfs_file> [kernel_mtd kernel_file]
+#   whitebox-ota-apply full    <stage_dir> <full_image_file>
+set -eu
+
+MODE="${1:?mode required (partial|full)}"
+STAGE="${2:?stage dir required}"
+LOG="/tmp/whitebox-ota-apply.log"
+
+if [ "${WB_OTA_DETACHED:-0}" != "1" ]; then
+	mkdir -p "$STAGE/bin" "$STAGE/lib"
+	cp /bin/busybox "$STAGE/bin/busybox"
+	chmod 755 "$STAGE/bin/busybox"
+	# Copy libc alongside busybox so nothing on rootfs needs to be read once
+	# flashing starts (applets below all invoke the tmpfs busybox).
+	for lib in /lib/libc.so.0 /lib/libuClibc-*.so /lib/ld-uClibc.so.0 /lib/ld-uClibc.so.1 /lib/ld-uClibc-*.so; do
+		[ -e "$lib" ] && cp -P "$lib" "$STAGE/lib/" 2>/dev/null || true
+	done
+	for a in sh dd echo flashcp flash_eraseall killall nohup pidof reboot rm setsid sleep sync tail watchdog wc cat awk; do
+		ln -sf "$STAGE/bin/busybox" "$STAGE/bin/$a"
+	done
+	cp "$0" "$STAGE/apply.sh"
+	chmod 755 "$STAGE/apply.sh"
+
+	# Detach completely from whiteboxd's process group and stdio so stopping
+	# S95whitebox cannot kill us. Confirm the detached copy actually started
+	# before returning 0 so whiteboxd surfaces any launch error immediately.
+	rm -f "$STAGE/started"
+	WB_OTA_DETACHED=1 PATH="$STAGE/bin" LD_LIBRARY_PATH="$STAGE/lib" \
+		"$STAGE/bin/nohup" "$STAGE/bin/busybox" sh "$STAGE/apply.sh" "$@" </dev/null >"$LOG" 2>&1 &
+	i=0
+	while [ ! -f "$STAGE/started" ] && [ "$i" -lt 20 ]; do
+		i=$((i + 1))
+		sleep 0.1
+	done
+	if [ ! -f "$STAGE/started" ]; then
+		echo "detached flasher failed to start:" >&2
+		cat "$LOG" >&2 2>/dev/null || true
+		exit 1
+	fi
+	exit 0
+fi
+
+# Detached execution inside tmpfs from here on.
+trap '' HUP INT TERM
+export PATH="$STAGE/bin"
+export LD_LIBRARY_PATH="$STAGE/lib"
+: >"$STAGE/started"
+
+log() {
+	echo "[whitebox-ota] $*"
+}
+
+takeover_watchdog() {
+	[ -c /dev/watchdog ] || return 0
+	if pidof watchdog >/dev/null 2>&1; then
+		killall watchdog 2>/dev/null || true
+		i=0
+		while pidof watchdog >/dev/null 2>&1 && [ "$i" -lt 10 ]; do
+			i=$((i + 1))
+			sleep 1
+		done
+	fi
+	watchdog -T 30 -t 10 -F /dev/watchdog &
+	WD_PID=$!
+	log "watchdog taken over from tmpfs (pid=$WD_PID)"
+}
+
+disarm_watchdog() {
+	if [ -n "${WD_PID:-}" ]; then
+		kill "$WD_PID" 2>/dev/null || true
+		sleep 1
+	fi
+}
+
+stop_whitebox() {
+	# Brief pause so whiteboxd's "flashing" WebRTC frame can flush to the app.
+	sleep 1
+	log "stopping whiteboxd and supervisor"
+	killall whitebox-supervise 2>/dev/null || true
+	killall whiteboxd 2>/dev/null || true
+	i=0
+	while pidof whiteboxd >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+		i=$((i + 1))
+		sleep 0.5
+	done
+	if pidof whiteboxd >/dev/null 2>&1; then
+		killall -9 whiteboxd 2>/dev/null || true
+		sleep 1
+	fi
+}
+
+flash_mtd() {
+	mtd="$1"
+	file="$2"
+	tries=0
+	while [ "$tries" -lt 3 ]; do
+		tries=$((tries + 1))
+		log "flashing $file -> $mtd (attempt $tries)"
+		if flashcp -v "$file" "$mtd"; then
+			sync
+			return 0
+		fi
+		log "flashcp failed on $mtd (attempt $tries), trying erase+write"
+		flash_eraseall "$mtd" 2>/dev/null || true
+		if flashcp -v "$file" "$mtd"; then
+			sync
+			return 0
+		fi
+		sleep 2
+	done
+	return 1
+}
+
+do_reboot() {
+	log "syncing and rebooting..."
+	sync
+	sleep 2
+	if [ -w /proc/jz/reset/reset ]; then
+		echo wdt >/proc/jz/reset/reset
+	fi
+	sleep 2
+	reboot -f
+}
+
+log "started mode=$MODE stage=$STAGE"
+stop_whitebox
+takeover_watchdog
+
+case "$MODE" in
+	partial)
+		ROOTFS_MTD="${3:?rootfs mtd required}"
+		ROOTFS_FILE="${4:?rootfs file required}"
+		KERNEL_MTD="${5:-}"
+		KERNEL_FILE="${6:-}"
+
+		if [ -n "$KERNEL_MTD" ] && [ -n "$KERNEL_FILE" ]; then
+			flash_mtd "$KERNEL_MTD" "$KERNEL_FILE" || {
+				log "ERROR: kernel flash failed"
+				disarm_watchdog
+				exit 1
+			}
+		fi
+		flash_mtd "$ROOTFS_MTD" "$ROOTFS_FILE" || {
+			log "ERROR: rootfs flash failed"
+			disarm_watchdog
+			exit 1
+		}
+		log "partial OTA complete"
+		do_reboot
+		;;
+	full)
+		FULL_FILE="${3:?full image required}"
+		# Full layout migration: cfg-backup already wrote /etc/whitebox + Wi-Fi
+		# into the `backup` MTD partition before invoking us. Flash every real
+		# partition EXCEPT `backup` (same invariant as sysupgrade-stage2).
+		fw_size=$(wc -c <"$FULL_FILE")
+		align_block=32768
+		needle=0
+		tail -n +2 /proc/mtd >"$STAGE/mtd.txt"
+		while read -r mtd sz _ name; do
+			mtd="${mtd%:}"
+			name="${name#\"}"
+			name="${name%\"}"
+			[ "$name" = "all" ] && continue
+			[ "$name" = "upgrade" ] && continue
+			[ "$needle" -ge "$fw_size" ] && break
+			sz_dec=$((0x$sz))
+			if [ "$name" = "backup" ]; then
+				log "preserving backup partition (/dev/$mtd)"
+				needle=$((needle + sz_dec))
+				continue
+			fi
+			log "flashing $name -> /dev/$mtd ($sz_dec bytes at offset $needle)"
+			bs=$align_block
+			if [ $((needle % align_block)) -ne 0 ] || [ $((sz_dec % align_block)) -ne 0 ]; then
+				bs=1
+			fi
+			ok=0
+			for tries in 1 2 3; do
+				flash_eraseall "/dev/$mtd" 2>/dev/null || true
+				if dd if="$FULL_FILE" of="/dev/$mtd" bs=$bs skip=$((needle / bs)) count=$((sz_dec / bs)); then
+					sync
+					ok=1
+					break
+				fi
+				log "dd failed on $name (attempt $tries)"
+				sleep 2
+			done
+			if [ "$ok" -ne 1 ]; then
+				log "ERROR: full flash failed on $name"
+				disarm_watchdog
+				exit 1
+			fi
+			needle=$((needle + sz_dec))
+		done <"$STAGE/mtd.txt"
+		log "full OTA migration complete"
+		do_reboot
+		;;
+	*)
+		log "ERROR: unknown mode $MODE"
+		disarm_watchdog
+		exit 1
+		;;
+esac

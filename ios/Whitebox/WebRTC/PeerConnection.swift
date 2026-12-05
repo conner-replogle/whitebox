@@ -19,7 +19,7 @@ enum PeerEvent: Sendable {
     case thumbsOpen
     /// A binary `ThumbReply` from the thumbs channel.
     case thumb(Data)
-    case candidate(useful: Bool)
+    case candidate(srflx: Bool, relay: Bool)
     case gatheringComplete
 }
 
@@ -44,8 +44,10 @@ final class PeerConnection {
     private var lastBytes: Double = 0
     private var lastTs: Double = 0
 
-    private var usefulCandidate = false
-    private var lastCandidate = Date.distantPast
+    private var hasSrflx = false
+    private var hasRelay = false
+    private var firstUseful: Date?
+    private var lastUseful = Date.distantPast
     private var gatheringDone = false
 
     init(iceServers: [ICE.Server], relayOnly: Bool = false, onEvent: @escaping @MainActor (PeerEvent) -> Void) throws {
@@ -77,8 +79,11 @@ final class PeerConnection {
             throw CameraError.webrtc("could not open the control channel")
         }
         dc.delegate = observer
-        // Its own channel: a burst of pictures never queues ahead of control replies.
-        let thumbsDC = pc.dataChannel(forLabel: Wire.thumbsChannel, configuration: dcConfig)
+        // Its own unordered channel: a burst of pictures never queues ahead of
+        // control replies, and one lost packet won't head-of-line block later thumbs.
+        let thumbsConfig = RTCDataChannelConfiguration()
+        thumbsConfig.isOrdered = false
+        let thumbsDC = pc.dataChannel(forLabel: Wire.thumbsChannel, configuration: thumbsConfig)
         thumbsDC?.delegate = observer
         self.thumbsDC = thumbsDC
         self.pc = pc
@@ -111,16 +116,25 @@ final class PeerConnection {
         let started = Date()
         while Date().timeIntervalSince(started) < 1.5 {
             if gatheringDone { break }
-            if usefulCandidate, Date().timeIntervalSince(lastCandidate) > 0.15 { break }
-            try await Task.sleep(for: .milliseconds(25))
+            let now = Date()
+            if hasSrflx, hasRelay, now.timeIntervalSince(lastUseful) > 0.08 { break }
+            if let first = firstUseful {
+                if now.timeIntervalSince(lastUseful) > 0.12 { break }
+                if now.timeIntervalSince(first) > 0.35 { break }
+            }
+            try await Task.sleep(for: .milliseconds(15))
         }
         guard let sdp = pc.localDescription?.sdp else { throw CameraError.webrtc("no local description") }
         return sdp
     }
 
-    func noteCandidate(useful: Bool) {
-        lastCandidate = Date()
-        usefulCandidate = usefulCandidate || useful
+    func noteCandidate(srflx: Bool, relay: Bool) {
+        guard srflx || relay else { return }
+        let now = Date()
+        if firstUseful == nil { firstUseful = now }
+        lastUseful = now
+        hasSrflx = hasSrflx || srflx
+        hasRelay = hasRelay || relay
     }
 
     func noteGatheringComplete() {
@@ -167,10 +181,13 @@ final class PeerConnection {
 
     /// Video stats of the shown track (index 0 live, 2 recorded).
     func videoStats(playback: Bool) async -> StreamStats? {
+        let transceivers = pc.transceivers
+        let idx = playback ? 2 : 0
+        guard idx < transceivers.count else { return nil }
+        let mid = transceivers[idx].mid
         let report: RTCStatisticsReport = await withCheckedContinuation { c in
             pc.statistics { c.resume(returning: $0) }
         }
-        let mid = pc.transceivers[playback ? 2 : 0].mid
         for s in report.statistics.values where s.type == "inbound-rtp" {
             let v = s.values
             guard (v["kind"] as? String) == "video", (v["mid"] as? String) == mid,
@@ -218,7 +235,9 @@ final class PeerConnection {
         }
 
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
-            emit(.candidate(useful: candidate.sdp.contains(" typ srflx") || candidate.sdp.contains(" typ relay")))
+            let srflx = candidate.sdp.contains(" typ srflx")
+            let relay = candidate.sdp.contains(" typ relay")
+            if srflx || relay { emit(.candidate(srflx: srflx, relay: relay)) }
         }
 
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didChange newState: RTCIceGatheringState) {

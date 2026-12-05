@@ -32,18 +32,29 @@ final class PhotoStore {
         }.sorted { $0.date > $1.date }
     }
 
-    @discardableResult
-    func save(_ image: UIImage, camera: String) -> Photo? {
-        guard let data = image.jpegData(compressionQuality: 0.92) else { return nil }
-        let name = (camera.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "camera") + "__" + UUID().uuidString + ".jpg"
-        let url = dir.appending(path: name)
-        guard (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil else { return nil }
-        reload()
-        return photos.first { $0.url == url }
+    /// Encode and write a photo off the main thread so taking a picture never
+    /// stutters live video, then prepend it without rescanning the directory.
+    func saveAsync(_ image: UIImage, camera: String) async -> Photo? {
+        let dir = self.dir
+        let date = Date()
+        let url: URL? = await Task.detached(priority: .userInitiated) {
+            guard let data = image.jpegData(compressionQuality: 0.92) else { return nil }
+            let name = (camera.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "camera") + "__" + UUID().uuidString + ".jpg"
+            let url = dir.appending(path: name)
+            guard (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil else { return nil }
+            return url
+        }.value
+        guard let url else { return nil }
+        let photo = Photo(url: url, date: date, camera: camera)
+        photos.insert(photo, at: 0)
+        return photo
     }
 
     func delete(_ p: Photo) {
-        try? FileManager.default.removeItem(at: p.url)
-        reload()
+        photos.removeAll { $0.url == p.url }
+        let url = p.url
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

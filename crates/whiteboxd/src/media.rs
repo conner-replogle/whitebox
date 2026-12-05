@@ -22,9 +22,13 @@ use wb_core::{
 use wb_device_t31::PanV3;
 use wb_media::{now_ms, MediaFrame, MotionBookmark, Recorder};
 use wb_os::PollFd;
-use wb_proto::{CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, MotionSpan, NightMode, PtzState, RecordingSpan};
+use wb_proto::{
+    CameraEvent, CameraState, ControlFrame, ControlMsg, ErrorCode, MotionSpan, NightMode, OtaStatus, PtzState,
+    RecordingSpan,
+};
 
 use crate::motion::MotionCtl;
+use crate::ota::OtaConfig;
 use crate::peer::{Peer, PeerEvent};
 use crate::prefs::PrefsFile;
 use crate::playback::{Cmd, Feed, Item};
@@ -52,6 +56,8 @@ pub struct Options {
     pub prefs: PathBuf,
     /// A recording thumbnail this often (`None`: no thumbnails).
     pub thumbs_every: Option<Duration>,
+    /// GitHub Releases OTA configuration (`None`: OTA disabled).
+    pub ota: Option<OtaConfig>,
 }
 
 /// Describe an error without trusting its string fields. A loop error once
@@ -106,12 +112,22 @@ const FAKE_STALL_FILE: &str = "/run/whitebox/fake-stall";
 /// restarts us if it stops changing (a hung loop never reaches the stall check).
 const HEARTBEAT_FILE: &str = "/run/whitebox/heartbeat";
 
+/// How long a read setup code waits for its phone before the camera listens again.
+const CLAIM_WAIT: Duration = Duration::from_secs(15 * 60);
+
 pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recorder>, opts: Options, stop: &AtomicBool) -> Result<()> {
+    // Win the single MIPS core over recording, signaling, playback, thumbs, and IVS.
+    wb_os::raise_thread_priority();
+
     let udp = UdpSocket::bind("0.0.0.0:0")?;
     udp.set_nonblocking(true)?;
     match wb_os::set_send_buffer(udp.as_raw_fd(), 1 << 20) {
         Ok(n) => log::info!("media: udp send buffer {} KB", n / 1024),
         Err(e) => log::warn!("media: udp send buffer: {e}"),
+    }
+    match wb_os::set_recv_buffer(udp.as_raw_fd(), 256 << 10) {
+        Ok(n) => log::info!("media: udp recv buffer {} KB", n / 1024),
+        Err(e) => log::warn!("media: udp recv buffer: {e}"),
     }
     let host = SocketAddr::new(local_ip(), udp.local_addr()?.port());
     log::info!(
@@ -145,7 +161,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
 
     let mut stun = Stun::new();
     let mut stun_addr: Option<SocketAddr> = None;
+    let mut stun_resolving = false;
     let mut next_stun = Instant::now();
+    let mut next_mic = Instant::now();
 
     let mut opus = if opts.audio {
         Some(opus::Encoder::new(&opus::EncoderConfig::voice_16k(opts.opus_complexity)).map_err(|e| {
@@ -155,16 +173,21 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     } else {
         None
     };
+    let mut opus_fec = true;
     let mut talk = if cam.speaker().is_some() { opus::Decoder::new(16_000, 1).ok() } else { None };
     let mut opus_buf = vec![0u8; 1500];
     let mut pcm_buf = vec![0i16; 16_000 / 50 * 6]; // up to 120 ms
 
     let started = Instant::now();
     let mut prefs = PrefsFile::load(&opts.prefs);
+    if let Some(name) = prefs.prefs.name.as_deref().and_then(|n| wb_proto::check_camera_name(n).ok()) {
+        trust.lock().unwrap_or_else(|p| p.into_inner()).set_name(name);
+    }
     crate::privacy::startup(&mut cam, &mut prefs);
     crate::devmode::startup(prefs.prefs.dev_mode);
     // Results of work a control message started on another thread.
     let (late_tx, late_rx) = std::sync::mpsc::channel::<Late>();
+    let mut ota_status: Option<OtaStatus> = None;
     let mut night_mode = opts.night;
     let mut auto = AutoDayNight::new(AutoDayNightConfig::default(), DayNight::Day);
     if let Some(n) = cam.night() {
@@ -192,6 +215,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut setup = Setup::spawn()?;
     let mut tones = Tones::default();
     let mut next_tick = Instant::now();
+    // When the camera started waiting for a phone to claim it (setup.rs).
+    let mut claim_wait: Option<Instant> = None;
+    let mut next_claim_check = Instant::now();
     let mut rec_paused = false;
     // Talk-back audio arriving (for the log: start / stop).
     let mut talk_since: Option<Instant> = None;
@@ -226,50 +252,79 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         p.send_control(&frame);
                     }
                 }
+                Late::Ota(status) => {
+                    let frame = ControlFrame::new(ControlMsg::OtaProgress { status: status.clone() });
+                    ota_status = Some(status);
+                    for p in peers.iter_mut() {
+                        p.send_control(&frame);
+                    }
+                }
+                Late::StunAddr(addr) => {
+                    stun_resolving = false;
+                    stun_addr = addr;
+                    if let Some(a) = stun_addr {
+                        let _ = udp.send_to(&stun.request(), a);
+                    }
+                }
             }
         }
 
-        // 1. Drain every viewer: transmits, events, next timeout.
+        // 1. Drain every viewer: transmits (bounded per pass), events, next timeout.
         let mut next_wake = now + Duration::from_millis(500);
+        let mut more_tx = false;
+        let mut replied = false;
         let mut gone = Vec::new();
         let mut revoked: Vec<String> = Vec::new();
         let mut want_idr = false;
+        let mut wake_sig = false;
         for i in 0..peers.len() {
             events.clear();
-            if let Some(t) = peers[i].poll(&mut events) {
+            let (t, more) = peers[i].poll(&udp, &mut stats.tx_bytes, &mut stats.tx_errors, &mut events);
+            if let Some(t) = t {
                 next_wake = next_wake.min(t);
             }
+            more_tx |= more;
             for ev in events.drain(..) {
                 match ev {
-                    PeerEvent::Transmit { dest, data } => {
-                        stats.tx_bytes += data.len() as u64;
-                        if udp.send_to(&data, dest).is_err() {
-                            // Full send buffer (EAGAIN/ENOBUFS): the packet is lost. Counted, never silent.
-                            stats.tx_errors += 1;
-                        }
+                    PeerEvent::KeyframeRequest => {
+                        want_idr = true;
+                        stats.plis += 1;
                     }
-                    PeerEvent::KeyframeRequest => want_idr = true,
                     PeerEvent::Control(data) => {
                         let ctx = Ctx {
                             rec_dir: opts.rec_dir.as_deref(),
                             rec_key: opts.rec_key.as_ref(),
+                            rec: rec.as_ref(),
                             viewers: ViewerCounts::of(&peers),
                             recording: rec.is_some(),
                             thumbs: thumb_server.as_ref().filter(|_| thumbnails),
                             late: &late_tx,
+                            host_ip: host.ip(),
+                            ota: opts.ota.as_ref(),
+                            ota_status: ota_status.as_ref(),
                         };
                         let was_playing = peers[i].playback.is_some();
                         let was_private = prefs.prefs.privacy;
+                        let was_named = prefs.prefs.name.clone();
                         let mut actions = Vec::new();
                         let replies =
-                            control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &mut motion, &mut prefs, &ctx, &trust, &mut actions, &data);
+                            control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &mut motion, &mut prefs, &ctx, &trust, &mut actions, &mut wake_sig, &data);
                         for r in replies {
                             peers[i].send_control(&r);
+                            replied = true;
                         }
                         if prefs.prefs.privacy != was_private {
                             privacy_changed(prefs.prefs.privacy, &mut cam, night_mode, &mut auto, &mut motion, &mut peers);
                             // Live viewers and the next segment start on a keyframe.
                             want_idr |= !prefs.prefs.privacy;
+                        }
+                        if prefs.prefs.name != was_named {
+                            if let Some(name) = prefs.prefs.name.clone() {
+                                let msg = ControlFrame::new(ControlMsg::Name { name });
+                                for p in peers.iter_mut() {
+                                    p.send_control(&msg);
+                                }
+                            }
                         }
                         for a in &actions {
                             if let Action::Revoked(id) = a {
@@ -278,7 +333,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         }
                         actions.retain(|a| !matches!(a, Action::Revoked(_) | Action::JoinRequested(_)));
                         if !actions.is_empty() {
-                            let _ = sig.tx.send(FromMedia::Actions(actions));
+                            sig.send(FromMedia::Actions(actions));
                         }
                         // A viewer back from playback needs a keyframe to resume live. Only
                         // then: forcing one on every control message (state polls, PTZ
@@ -302,6 +357,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 }
             }
         }
+        if wake_sig {
+            sig.wake();
+        }
         // A viewer can report Gone more than once in one poll (ICE Disconnected,
         // then Closed or an rtc error): removing its index twice panicked.
         // Indices were pushed in ascending order, so duplicates are adjacent.
@@ -316,18 +374,44 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 let _ = v.request_keyframe();
             }
         }
+        // If control handlers queued replies, flush them out to UDP immediately
+        // before sleeping in poll() so control RTT doesn't wait a full tick.
+        if replied {
+            for p in peers.iter_mut() {
+                events.clear();
+                let (t, more) = p.poll(&udp, &mut stats.tx_bytes, &mut stats.tx_errors, &mut events);
+                if let Some(t) = t {
+                    next_wake = next_wake.min(t);
+                }
+                more_tx |= more;
+            }
+        }
         // Playback threads pace their own frames; drain them at least every 10 ms.
         if peers.iter().any(|p| p.playback.is_some()) {
             next_wake = next_wake.min(now + Duration::from_millis(10));
         }
 
-        // 2. Wait for I/O. The mic and IVS have no fd: cap the wait while they're live.
+        // 2. Wait for I/O. The mic and IVS have no fd: align wakeups to the next
+        //    20 ms mic frame instead of polling blindly at 100 Hz. When a keyframe
+        //    burst hit the per-pass TX cap, pace the next 32-pkt chunk by 1 ms to
+        //    keep control/UDP responsive and avoid overflowing the Wi-Fi SDIO queue.
         let video_fd = cam.video().and_then(|v| v.ready_fd()).unwrap_or(-1);
         let mut fds = [PollFd::new(udp.as_raw_fd()), PollFd::new(video_fd), PollFd::new(sig.wake_fd())];
-        let mut wait = next_wake.saturating_duration_since(Instant::now()).as_millis() as i32;
         if opus.is_some() {
-            wait = wait.min(10);
+            next_wake = next_wake.min(next_mic);
         }
+        // Round sub-millisecond waits UP to 1 ms so poll() never busy-spins
+        // with timeout 0 while waiting for a future timer (e.g. next_mic).
+        // When pacing a multi-chunk keyframe (more_tx), give the 2.4 GHz Wi-Fi
+        // TX queue 2 ms to drain between 16-packet chunks.
+        let wait_dur = next_wake.saturating_duration_since(Instant::now());
+        let mut wait = if more_tx {
+            2
+        } else if wait_dur.is_zero() {
+            0
+        } else {
+            wait_dur.as_millis().max(1) as i32
+        };
         if tones.pending() || capture.as_ref().is_some_and(|c| c.busy()) {
             wait = wait.min(20);
         }
@@ -362,7 +446,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             "The camera is already streaming to {} viewers, its limit. It will connect when someone leaves.",
                             opts.max_viewers
                         );
-                        let _ = sig.tx.send(FromMedia::Error { device, session, code: ErrorCode::Busy, message });
+                        sig.send(FromMedia::Error { device, session, code: ErrorCode::Busy, message });
                         continue;
                     }
                     let t = Instant::now();
@@ -378,11 +462,11 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                                 if pooled { "pooled rtc" } else { "rtc built inline" }
                             );
                             peers.push(peer);
-                            let _ = sig.tx.send(FromMedia::Answer { device, session, sdp: answer });
+                            sig.send(FromMedia::Answer { device, session, sdp: answer });
                         }
                         Err(message) => {
                             log::warn!("media: offer {session} rejected: {message}");
-                            let _ = sig.tx.send(FromMedia::Error { device, session, code: ErrorCode::BadRequest, message });
+                            sig.send(FromMedia::Error { device, session, code: ErrorCode::BadRequest, message });
                         }
                     }
                 }
@@ -431,61 +515,77 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
 
-        // 5. Video: always drain the encoder (a full stream buffer stalls it);
-        //    fan each frame out live (zero-copy until str0m) and to the recorder.
-        if let Some(video) = cam.video().filter(|_| !fake_stall) {
-            for _ in 0..8 {
-                let Some(frame) = or_fatal!(fatal, 'main, "video", video.next_frame(false)) else { break };
-                stats.frames += 1;
-                last_video = now;
-                let live = !private && peers.iter().any(|p| p.wants_live());
-                if !live && rec_now.is_none() {
-                    continue;
-                }
-                let pts_us = frame.pts_us().max(0) as u64;
-                let data: &[u8] = match frame.as_contiguous() {
-                    Some(d) => d,
-                    None => {
-                        scratch.clear();
-                        frame.copy_to(&mut scratch);
-                        &scratch
+        // 5. Video: drain the encoder whenever its eventfd signaled ready (or when
+        //    no fd is available); fan each frame out live and to the recorder.
+        if fds[1].readable || video_fd < 0 {
+            if let Some(video) = cam.video().filter(|_| !fake_stall) {
+                for _ in 0..8 {
+                    let Some(frame) = or_fatal!(fatal, 'main, "video", video.next_frame(false)) else { break };
+                    stats.frames += 1;
+                    last_video = now;
+                    let live = !private && peers.iter().any(|p| p.wants_live());
+                    if !live && rec_now.is_none() {
+                        continue;
                     }
-                };
-                if live {
-                    let ts = MediaTime::new(pts_us * 9 / 100, Frequency::NINETY_KHZ);
-                    for p in peers.iter_mut() {
-                        p.write_live_video(now, ts, data);
+                    let pts_us = frame.pts_us().max(0) as u64;
+                    let data: &[u8] = match frame.as_contiguous() {
+                        Some(d) => d,
+                        None => {
+                            scratch.clear();
+                            frame.copy_to(&mut scratch);
+                            &scratch
+                        }
+                    };
+                    if frame.is_keyframe() {
+                        stats.max_kf_bytes = stats.max_kf_bytes.max(data.len() as u64);
                     }
-                }
-                if let Some(r) = rec_now {
-                    r.send(MediaFrame::video(pts_us, frame.is_keyframe(), data.to_vec()));
+                    if live {
+                        let ts = MediaTime::new(pts_us * 9 / 100, Frequency::NINETY_KHZ);
+                        for p in peers.iter_mut() {
+                            p.write_live_video(now, ts, data);
+                        }
+                    }
+                    if let Some(r) = rec_now {
+                        r.send(MediaFrame::video(pts_us, frame.is_keyframe(), r.buf_from_slice(data)));
+                    }
                 }
             }
         }
 
-        // 6. Audio: drain the mic ring every pass; encode only if someone listens or records.
-        if let (Some(mic), Some(enc)) = (cam.mic(), opus.as_mut()) {
-            for _ in 0..16 {
-                let Some(f) = or_fatal!(fatal, 'main, "mic", mic.read(0)) else { break };
+        // 6. Audio: drain the mic ring on its 20 ms cadence (avoiding redundant
+        //    ioctls on every video/UDP wake); encode only if someone listens or records.
+        if now >= next_mic {
+            if let (Some(mic), Some(enc)) = (cam.mic(), opus.as_mut()) {
                 let listeners = !private && peers.iter().any(|p| p.wants_live_audio());
-                if !listeners && rec_now.is_none() {
-                    continue;
+                // Only run SILK in-band FEC when live WebRTC listeners exist.
+                if listeners != opus_fec {
+                    let _ = enc.set_inband_fec(listeners);
+                    opus_fec = listeners;
                 }
-                let pts_us = f.pts_us().max(0) as u64;
-                match enc.encode(f.samples(), &mut opus_buf) {
-                    Ok(len) => {
-                        if listeners {
-                            let ts = MediaTime::new(pts_us * 48 / 1000, Frequency::FORTY_EIGHT_KHZ);
-                            for p in peers.iter_mut() {
-                                p.write_live_audio(now, ts, &opus_buf[..len]);
+                let mut got_any = false;
+                for _ in 0..16 {
+                    let Some(f) = or_fatal!(fatal, 'main, "mic", mic.read(0)) else { break };
+                    got_any = true;
+                    if !listeners && rec_now.is_none() {
+                        continue;
+                    }
+                    let pts_us = f.pts_us().max(0) as u64;
+                    match enc.encode(f.samples(), &mut opus_buf) {
+                        Ok(len) => {
+                            if listeners {
+                                let ts = MediaTime::new(pts_us * 48 / 1000, Frequency::FORTY_EIGHT_KHZ);
+                                for p in peers.iter_mut() {
+                                    p.write_live_audio(now, ts, &opus_buf[..len]);
+                                }
+                            }
+                            if let Some(r) = rec_now {
+                                r.send(MediaFrame::audio(pts_us, r.buf_from_slice(&opus_buf[..len])));
                             }
                         }
-                        if let Some(r) = rec_now {
-                            r.send(MediaFrame::audio(pts_us, opus_buf[..len].to_vec()));
-                        }
+                        Err(e) => log::debug!("opus: {e}"),
                     }
-                    Err(e) => log::debug!("opus: {e}"),
                 }
+                next_mic = now + Duration::from_millis(if got_any { 20 } else { 4 });
             }
         }
 
@@ -542,7 +642,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         }
 
         // 9. Motion: events, boxes for live viewers, tracking (see motion.rs).
-        let tick = or_fatal!(fatal, 'main, "motion", motion.tick(now, &mut cam, setup.active(), private));
+        let need_boxes = !private && peers.iter().any(|p| p.wants_live());
+        let tick = or_fatal!(fatal, 'main, "motion", motion.tick(now, &mut cam, setup.active(), private, need_boxes));
         if let Some(tr) = tick.transition {
             if let (MotionTransition::Started { .. }, Some(c)) = (&tr, capture.as_mut()) {
                 c.motion_started(now, now_ms());
@@ -571,7 +672,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         if let (Some(r), Some(j)) = (rec_now, jpeg.as_ref()) {
                             r.thumbnail(now_ms(), wb_media::thumbs::MOTION, j.clone());
                         }
-                        let _ = sig.tx.send(FromMedia::AlertImage { at_ms, jpeg });
+                        sig.send(FromMedia::AlertImage { at_ms, jpeg });
                     }
                 }
             }
@@ -588,14 +689,21 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
 
-        // 11. Housekeeping: STUN refresh, auto day/night, stats.
+        // 11. Housekeeping: STUN refresh (DNS resolved off-loop so a DNS outage
+        //     cannot block video or trigger the stall watchdog), auto day/night, stats.
         if now >= next_stun {
             next_stun = now + Duration::from_secs(if stun.mapped.is_some() { 60 } else { 10 });
-            if stun_addr.is_none() {
-                stun_addr = opts.stun_server.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4()));
-            }
             if let Some(a) = stun_addr {
                 let _ = udp.send_to(&stun.request(), a);
+            } else if !stun_resolving {
+                stun_resolving = true;
+                let server = opts.stun_server.clone();
+                let tx = late_tx.clone();
+                let _ = std::thread::Builder::new().name("stun-dns".into()).spawn(move || {
+                    wb_os::lower_thread_priority();
+                    let addr = server.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4()));
+                    let _ = tx.send(Late::StunAddr(addr));
+                });
             }
         }
         // Setup and privacy mode hold day mode; auto switching resumes after.
@@ -614,6 +722,25 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         if let Some(t) = talk_since.filter(|_| now.duration_since(talk_last) > Duration::from_secs(1)) {
             log::info!("talk: audio stopped after {:.1} s", talk_last.duration_since(t).as_secs_f32());
             talk_since = None;
+        }
+
+        // A code was read but no phone has claimed the camera: give up after
+        // a while (wrong Wi-Fi password, the phone gave up), so an unowned
+        // camera is back in setup mode instead of silent for good. Counted
+        // from this start too: the pending code survives restarts.
+        if now >= next_claim_check {
+            next_claim_check = now + Duration::from_secs(5);
+            let mut t = trust.lock().unwrap_or_else(|p| p.into_inner());
+            if t.setup_pending() && !t.has_owner() {
+                let since = *claim_wait.get_or_insert(now);
+                if now.duration_since(since) > CLAIM_WAIT {
+                    log::warn!("setup: no phone claimed the camera in {} min; listening for a new code", CLAIM_WAIT.as_secs() / 60);
+                    t.cancel_setup();
+                    claim_wait = None;
+                }
+            } else {
+                claim_wait = None;
+            }
         }
 
         // Setup mode: read a phone's setup code through the lens.
@@ -649,12 +776,21 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 // Decoded from a frame queued just before setup mode ended.
                 log::info!("setup: ignoring a code read after setup mode ended");
             }
+            Some(crate::setup::Event::Code(code)) if code.wifi.is_none() && !crate::setup::has_wifi() => {
+                // "Camera is already on Wi-Fi" in the app, shown to a camera
+                // that has none: it could never reach the phone. Say so, and
+                // keep looking for a code that brings a network.
+                log::warn!("setup: this code has no Wi-Fi and the camera has no network; make one with the Wi-Fi details");
+                tones.play(Tone::Error);
+            }
             Some(crate::setup::Event::Code(code)) => {
                 // Read it: the phone claims the camera over the hub (signaling
                 // sends hellos at the code's rendezvous until it does).
+                log::info!("setup: code read ({})", if code.wifi.is_some() { "with Wi-Fi" } else { "keeping the current network" });
                 let started = trust.lock().unwrap_or_else(|p| p.into_inner()).start_setup(code.secret.clone());
                 match started {
                     Ok(()) => {
+                        sig.wake();
                         tones.play(Tone::Success);
                         setup.done(&mut cam);
                         if let Some(w) = code.wifi {
@@ -744,9 +880,9 @@ fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peer
     match tr {
         MotionTransition::Started { .. } => {
             log::info!("motion: started");
-            let _ = sig.tx.send(FromMedia::Event(CameraEvent::MotionStarted { at_ms: wall_now }));
+            sig.send(FromMedia::Event(CameraEvent::MotionStarted { at_ms: wall_now }));
             if !picture {
-                let _ = sig.tx.send(FromMedia::AlertImage { at_ms: wall_now, jpeg: None });
+                sig.send(FromMedia::AlertImage { at_ms: wall_now, jpeg: None });
             }
             for p in peers.iter_mut() {
                 p.send_control(&ControlFrame::new(ControlMsg::Motion { active: true }));
@@ -759,7 +895,7 @@ fn on_motion(tr: MotionTransition, sig: &Signaling, rec: &Option<Recorder>, peer
             if let Some(r) = rec {
                 r.bookmark(MotionBookmark { start: start_ms, end: end_ms, peak: ev.peak_permille });
             }
-            let _ = sig.tx.send(FromMedia::Event(CameraEvent::MotionEnded { start_ms, end_ms, peak_permille: ev.peak_permille }));
+            sig.send(FromMedia::Event(CameraEvent::MotionEnded { start_ms, end_ms, peak_permille: ev.peak_permille }));
             for p in peers.iter_mut() {
                 p.send_control(&ControlFrame::new(ControlMsg::Motion { active: false }));
             }
@@ -799,12 +935,19 @@ fn drop_revoked(peers: &mut Vec<Peer>, revoked: &[String]) {
 struct Ctx<'a> {
     rec_dir: Option<&'a std::path::Path>,
     rec_key: Option<&'a wb_media::RecordingKey>,
+    rec: Option<&'a Recorder>,
     viewers: ViewerCounts,
     recording: bool,
     /// Serves thumbnails, when recordings have them.
     thumbs: Option<&'a ThumbServer>,
     /// For results that arrive after the handler returns.
     late: &'a std::sync::mpsc::Sender<Late>,
+    /// Cached local IP address of the camera.
+    host_ip: IpAddr,
+    /// GitHub Releases OTA configuration.
+    ota: Option<&'a OtaConfig>,
+    /// Last reported OTA status, if any.
+    ota_status: Option<&'a OtaStatus>,
 }
 
 /// Sent back to the media loop by work a control message started elsewhere.
@@ -813,6 +956,10 @@ enum Late {
     DevMode(bool),
     /// A reply for the viewer with this session (if it is still connected).
     Reply { session: String, frame: Box<ControlFrame> },
+    /// OTA status changed: store and broadcast to every connected viewer.
+    Ota(OtaStatus),
+    /// Background DNS resolution of the STUN server completed.
+    StunAddr(Option<SocketAddr>),
 }
 
 /// Connected viewer streams, by what they are watching.
@@ -849,6 +996,7 @@ fn control(
     ctx: &Ctx,
     trust: &SharedTrust,
     actions: &mut Vec<Action>,
+    wake_sig: &mut bool,
     data: &[u8],
 ) -> Vec<ControlFrame> {
     let frame = match ControlFrame::decode(data) {
@@ -929,22 +1077,36 @@ fn control(
                 thumbnails: ctx.thumbs.is_some(),
                 privacy: prefs.prefs.privacy,
                 dev_mode: prefs.prefs.dev_mode,
-                ssh_address: prefs.prefs.dev_mode.then(|| local_ip().to_string()),
+                ssh_address: prefs.prefs.dev_mode.then(|| ctx.host_ip.to_string()),
+                name: Some(trust.lock().unwrap_or_else(|p| p.into_inner()).name().to_string()),
+                firmware: Some(crate::ota::installed_version()),
+                ota_repo: ctx.ota.filter(|_| crate::ota::is_supported()).map(|c| c.repo.clone()),
+                ota: ctx.ota_status.cloned(),
             };
             vec![ControlFrame::reply_to(id, ControlMsg::State { state })]
         }
         ControlMsg::ListRecordings { from_ms, to_ms } => {
             let Some(dir) = ctx.rec_dir else { return fail(ErrorCode::Unavailable, "recording is off".into()) };
             let (lo, hi) = (from_ms.unwrap_or(0), to_ms.unwrap_or(u64::MAX));
-            let spans = merge_spans(
-                wb_media::list_segments(dir).iter().filter(|s| s.end_ms >= lo && s.start_ms <= hi).map(|s| (s.start_ms, s.end_ms)),
-            );
-            let motion = wb_media::list_events(dir)
-                .into_iter()
-                .filter(|e| e.end >= lo && e.start <= hi)
-                .map(|e| MotionSpan { start_ms: e.start, end_ms: e.end, peak_permille: e.peak })
-                .collect();
-            vec![ControlFrame::reply_to(id, ControlMsg::Recordings { spans, motion, now_ms: now_ms() })]
+            // Offload SD card reads (events.jsonl, and segment scan if the
+            // recorder cache isn't warm) so opening the timeline never stalls live video.
+            let cached = ctx.rec.and_then(|r| r.cached_segments());
+            let dir = dir.to_path_buf();
+            let late = ctx.late.clone();
+            let session = peer.session.clone();
+            let _ = std::thread::Builder::new().name("list-rec".into()).spawn(move || {
+                wb_os::lower_thread_priority();
+                let segs = cached.unwrap_or_else(|| wb_media::list_segments(&dir));
+                let spans = merge_spans(segs.iter().filter(|s| s.end_ms >= lo && s.start_ms <= hi).map(|s| (s.start_ms, s.end_ms)));
+                let motion = wb_media::list_events(&dir)
+                    .into_iter()
+                    .filter(|e| e.end >= lo && e.start <= hi)
+                    .map(|e| MotionSpan { start_ms: e.start, end_ms: e.end, peak_permille: e.peak })
+                    .collect();
+                let frame = ControlFrame::reply_to(id, ControlMsg::Recordings { spans, motion, now_ms: now_ms() });
+                let _ = late.send(Late::Reply { session, frame: Box::new(frame) });
+            });
+            vec![]
         }
         ControlMsg::Play { start_ms, speed } => {
             let Some(dir) = ctx.rec_dir else { return fail(ErrorCode::Unavailable, "recording is off".into()) };
@@ -994,7 +1156,10 @@ fn control(
         ControlMsg::CreateInvite => {
             let mut t = trust.lock().unwrap_or_else(|p| p.into_inner());
             match t.create_invite(&peer.device, now_ms()) {
-                Ok((secret, expires_ms)) => vec![ControlFrame::reply_to(id, ControlMsg::Invite { secret, expires_ms })],
+                Ok((secret, expires_ms)) => {
+                    *wake_sig = true;
+                    vec![ControlFrame::reply_to(id, ControlMsg::Invite { secret, expires_ms })]
+                }
                 Err(e) => fail(ErrorCode::Unauthorized, e.to_string()),
             }
         }
@@ -1009,6 +1174,22 @@ fn control(
         ControlMsg::RevokeDevice { device_id } => {
             let r = trust.lock().unwrap_or_else(|p| p.into_inner()).revoke(&peer.device, &device_id);
             registry_result(id, r, actions)
+        }
+        ControlMsg::SetName { name } => {
+            let mut t = trust.lock().unwrap_or_else(|p| p.into_inner());
+            if t.role(&peer.device) != Some(wb_proto::DeviceRole::Owner) {
+                return fail(ErrorCode::Unauthorized, "only an owner device can do that".into());
+            }
+            let name = match wb_proto::check_camera_name(&name) {
+                Ok(n) => n,
+                Err(e) => return fail(ErrorCode::BadRequest, e),
+            };
+            log::info!("camera renamed to {name:?} by {}", peer.device);
+            t.set_name(name.clone());
+            drop(t);
+            prefs.prefs.name = Some(name);
+            // Every viewer is told after this returns (the name changed).
+            prefs.save().map_or_else(|e| fail(ErrorCode::Internal, format!("renamed, but saving the name failed: {e}")), |_| ok())
         }
         ControlMsg::SetDevMode { on, password } => {
             let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);
@@ -1035,6 +1216,42 @@ fn control(
             });
             // Answered when it has taken effect (Late::Reply).
             Vec::new()
+        }
+        ControlMsg::CheckUpdate => {
+            let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);
+            if !owner {
+                return fail(ErrorCode::Unauthorized, "only an owner device can do that".into());
+            }
+            let Some(ota_cfg) = ctx.ota.cloned() else {
+                return fail(ErrorCode::Unavailable, "OTA updates are disabled on this camera".into());
+            };
+            let (late, session) = (ctx.late.clone(), peer.session.clone());
+            crate::ota::check_in_background(ota_cfg, move |r| {
+                let frame = match r {
+                    Ok((current, available, up_to_date)) => {
+                        ControlFrame::reply_to(id, ControlMsg::UpdateInfo { current, available, up_to_date })
+                    }
+                    Err(e) => ControlFrame::err(id, ErrorCode::Internal, e),
+                };
+                let _ = late.send(Late::Reply { session, frame: Box::new(frame) });
+            });
+            Vec::new()
+        }
+        ControlMsg::StartUpdate { tag } => {
+            let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);
+            if !owner {
+                return fail(ErrorCode::Unauthorized, "only an owner device can do that".into());
+            }
+            let Some(ota_cfg) = ctx.ota.cloned() else {
+                return fail(ErrorCode::Unavailable, "OTA updates are disabled on this camera".into());
+            };
+            let late = ctx.late.clone();
+            match crate::ota::start_in_background(ota_cfg, tag, move |status| {
+                let _ = late.send(Late::Ota(status));
+            }) {
+                Ok(()) => ok(),
+                Err(e) => fail(ErrorCode::Busy, e),
+            }
         }
         // Camera → viewer messages or newer types: not requests we serve.
         _ => fail(ErrorCode::BadRequest, "not a request".into()),
@@ -1082,6 +1299,10 @@ struct Stats {
     max_pass: Duration,
     /// UDP sends that failed (packets lost at the camera) since the last report.
     tx_errors: u64,
+    /// Keyframe requests (PLI/FIR) received from viewers since the last report.
+    plis: u64,
+    /// Largest video keyframe size seen since the last report.
+    max_kf_bytes: u64,
 }
 
 /// Wall time of a loop pass minus what it spent waiting in poll (consumed).
@@ -1091,7 +1312,17 @@ fn busy_since(start: Instant, now: Instant, poll_wait: &mut Duration) -> Duratio
 
 impl Stats {
     fn new() -> Self {
-        Self { since: Instant::now(), cpu0: wb_os::process_cpu_time(), frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO, tx_errors: 0 }
+        Self {
+            since: Instant::now(),
+            cpu0: wb_os::process_cpu_time(),
+            frames: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            max_pass: Duration::ZERO,
+            tx_errors: 0,
+            plis: 0,
+            max_kf_bytes: 0,
+        }
     }
 
     fn note_pass(&mut self, busy: Duration) {
@@ -1118,16 +1349,28 @@ impl Stats {
             )
         });
         log::info!(
-            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | viewers {} ({} playing) | tx {:.0} kbps ({} lost) rx {:.0} kbps{rec_line}",
+            "stats: cpu {:.0}% | {:.1} fps | slowest pass {} ms | kf max {} KB | pli {} | viewers {} ({} playing) | tx {:.0} kbps ({} lost) rx {:.0} kbps{rec_line}",
             (cpu - self.cpu0).as_secs_f64() / secs * 100.0,
             self.frames as f64 / secs,
             self.max_pass.as_millis(),
+            self.max_kf_bytes / 1024,
+            self.plis,
             peers.iter().filter(|p| p.connected).count(),
             peers.iter().filter(|p| p.playback.is_some()).count(),
             self.tx_bytes as f64 * 8.0 / 1000.0 / secs,
             self.tx_errors,
             self.rx_bytes as f64 * 8.0 / 1000.0 / secs,
         );
-        *self = Self { since: now, cpu0: cpu, frames: 0, tx_bytes: 0, rx_bytes: 0, max_pass: Duration::ZERO, tx_errors: 0 };
+        *self = Self {
+            since: now,
+            cpu0: cpu,
+            frames: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            max_pass: Duration::ZERO,
+            tx_errors: 0,
+            plis: 0,
+            max_kf_bytes: 0,
+        };
     }
 }
