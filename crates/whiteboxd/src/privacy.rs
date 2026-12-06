@@ -21,6 +21,7 @@ pub fn set(cam: &mut PanV3, prefs: &mut PrefsFile, on: bool) -> std::io::Result<
         remember(cam, prefs);
         hide(cam);
     } else if let (Some(back), Some(p)) = (prefs.prefs.privacy_return.take(), cam.ptz()) {
+        prefs.prefs.pose = Some(back);
         if let Err(e) = p.move_to(back.pan, back.tilt) {
             log::warn!("privacy: turning the lens back: {e}");
         }
@@ -30,7 +31,8 @@ pub fn set(cam: &mut PanV3, prefs: &mut PrefsFile, on: bool) -> std::io::Result<
 }
 
 /// At startup: in privacy mode, turn the lens away again (the motor may have
-/// re-centred); out of it, finish turning it back if that was cut short.
+/// re-centred); out of it, return to the last saved user pose (or finish
+/// turning back from privacy mode if that was cut short).
 pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
     let save = if prefs.prefs.privacy {
         log::info!("privacy: on (kept from before the restart)");
@@ -38,6 +40,7 @@ pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
         hide(cam);
         noted
     } else if let Some(back) = prefs.prefs.privacy_return.take() {
+        prefs.prefs.pose = Some(back);
         if let Some(p) = cam.ptz() {
             log::info!("privacy: turning the lens back to pan {} tilt {}", back.pan, back.tilt);
             if let Err(e) = p.move_to(back.pan, back.tilt) {
@@ -45,6 +48,14 @@ pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
             }
         }
         true
+    } else if let Some(pose) = prefs.prefs.pose {
+        if let Some(p) = cam.ptz() {
+            log::info!("ptz: restoring saved position pan {} tilt {}", pose.pan, pose.tilt);
+            if let Err(e) = p.move_to(pose.pan, pose.tilt) {
+                log::warn!("ptz: restoring saved position: {e}");
+            }
+        }
+        false
     } else {
         false
     };
@@ -58,9 +69,14 @@ pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
 /// Note where the lens looks, unless it is already turned away (keeps the
 /// pose from before). Whether it noted one.
 fn remember(cam: &mut PanV3, prefs: &mut PrefsFile) -> bool {
-    let at = cam.ptz().and_then(|p| p.position().ok()).filter(|a| a.tilt > 0);
+    let at = cam
+        .ptz()
+        .and_then(|p| p.position().ok())
+        .filter(|a| a.tilt > 0)
+        .map(|a| Pose { pan: a.pan, tilt: a.tilt })
+        .or(prefs.prefs.pose);
     if let Some(at) = at {
-        prefs.prefs.privacy_return = Some(Pose { pan: at.pan, tilt: at.tilt });
+        prefs.prefs.privacy_return = Some(at);
     }
     at.is_some()
 }

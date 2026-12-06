@@ -48,6 +48,16 @@ stop_child() {
 }
 
 stop_motors_daemon() {
+	[ -n "$(pidof motors-daemon)" ] || return 0
+	# Wait for S59motor's boot homing/centering to finish before taking
+	# /dev/motor; killing motors-daemon mid-homing leaves the lens pointed
+	# straight down and the driver's step counters uncalibrated.
+	i=0
+	while [ -n "$(pidof motors-daemon)" ] && [ "$i" -lt 40 ]; do
+		[ "$(timeout 3 motors -b 2>/dev/null)" = "0" ] && break
+		sleep 0.5
+		i=$((i + 1))
+	done
 	for p in $(pidof motors-daemon); do
 		kill -TERM "$p" 2>/dev/null
 		wait_gone "$p" 3 || kill -KILL "$p" 2>/dev/null

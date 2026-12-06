@@ -222,6 +222,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut held_thumb: Option<crate::thumbs::Reply> = None;
     // Alert picture held until the detector finishes classifying the event.
     let mut pending_alert: Option<(u64, Option<Vec<u8>>)> = None;
+    // Debounced save of the user's resting pan/tilt position after manual PTZ.
+    let mut pose_dirty_at: Option<Instant> = None;
 
     let mut setup = Setup::spawn()?;
     let mut tones = Tones::default();
@@ -347,8 +349,20 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             let was_private = prefs.prefs.privacy;
                             let was_named = prefs.prefs.name.clone();
                             let mut actions = Vec::new();
-                            let replies =
-                                control(&mut cam, &mut peers[i], &mut night_mode, &mut auto, &mut motion, &mut prefs, &ctx, &trust, &mut actions, &mut wake_sig, &data);
+                            let replies = control(
+                                &mut cam,
+                                &mut peers[i],
+                                &mut night_mode,
+                                &mut auto,
+                                &mut motion,
+                                &mut prefs,
+                                &ctx,
+                                &trust,
+                                &mut actions,
+                                &mut wake_sig,
+                                &mut pose_dirty_at,
+                                &data,
+                            );
                             for r in replies {
                                 peers[i].send_control(&r);
                                 replied = true;
@@ -967,6 +981,25 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         //     the hardware fds, so the next instance cannot start too early.
         if now >= next_stall_check {
             next_stall_check = now + Duration::from_secs(1);
+            if let Some(dirty_at) = pose_dirty_at {
+                if prefs.prefs.privacy {
+                    pose_dirty_at = None;
+                } else if now.saturating_duration_since(dirty_at) >= Duration::from_secs(2) {
+                    if let Some(pos) = cam.ptz().and_then(|p| p.position().ok()) {
+                        if !pos.moving {
+                            pose_dirty_at = None;
+                            let pose = crate::prefs::Pose { pan: pos.pan, tilt: pos.tilt };
+                            if prefs.prefs.pose != Some(pose) {
+                                prefs.prefs.pose = Some(pose);
+                                match prefs.save() {
+                                    Ok(()) => log::info!("ptz: saved position pan {} tilt {}", pose.pan, pose.tilt),
+                                    Err(e) => log::warn!("ptz: saving position: {e}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             fake_stall = std::path::Path::new(FAKE_STALL_FILE).exists();
             heartbeat += 1;
             let _ = std::fs::write(HEARTBEAT_FILE, heartbeat.to_string());
@@ -993,6 +1026,21 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         drop(peers);
         drop(rec);
         std::process::exit(EXIT_LOOP_ERROR);
+    }
+    if !prefs.prefs.privacy && (pose_dirty_at.is_some() || (prefs.prefs.pose.is_none() && !prefs.prefs.tracking)) {
+        if let Some(pos) = cam.ptz().and_then(|p| p.position().ok()) {
+            if pose_dirty_at.is_some() || pos.tilt > 0 {
+                let pose = crate::prefs::Pose { pan: pos.pan, tilt: pos.tilt };
+                if prefs.prefs.pose != Some(pose) {
+                    prefs.prefs.pose = Some(pose);
+                    if let Err(e) = prefs.save() {
+                        log::warn!("ptz: saving position before stop: {e}");
+                    } else {
+                        log::info!("ptz: saved position pan {} tilt {} before stop", pose.pan, pose.tilt);
+                    }
+                }
+            }
+        }
     }
     log::info!("media: stopping; tearing down {} viewers, recorder and camera", peers.len());
     drop(peers);
@@ -1194,6 +1242,7 @@ fn control(
     trust: &SharedTrust,
     actions: &mut Vec<Action>,
     wake_sig: &mut bool,
+    pose_dirty_at: &mut Option<Instant>,
     data: &[u8],
 ) -> Vec<ControlFrame> {
     let frame = match ControlFrame::decode(data) {
@@ -1209,14 +1258,18 @@ fn control(
         ControlMsg::Ptz { .. } | ControlMsg::PtzStop if prefs.prefs.privacy => private(),
         ControlMsg::Ptz { pan, tilt } => match cam.ptz() {
             Some(p) => {
-                motion.manual(Instant::now());
+                let now = Instant::now();
+                motion.manual(now);
+                *pose_dirty_at = Some(now);
                 p.move_by(pan, tilt).map_or_else(|e| fail(ErrorCode::Internal, e.to_string()), |_| ok())
             }
             None => fail(ErrorCode::Unavailable, "no PTZ".into()),
         },
         ControlMsg::PtzStop => match cam.ptz() {
             Some(p) => {
-                motion.manual(Instant::now());
+                let now = Instant::now();
+                motion.manual(now);
+                *pose_dirty_at = Some(now);
                 p.stop().map_or_else(|e| fail(ErrorCode::Internal, e.to_string()), |_| ok())
             }
             None => fail(ErrorCode::Unavailable, "no PTZ".into()),
@@ -1229,8 +1282,13 @@ fn control(
             prefs.prefs.tracking = on;
             prefs.save().map_or_else(|e| fail(ErrorCode::Internal, format!("saving the setting: {e}")), |_| ok())
         }
-        ControlMsg::SetPrivacy { on } => crate::privacy::set(cam, prefs, on)
-            .map_or_else(|e| fail(ErrorCode::Internal, format!("privacy mode is {}, but saving the setting failed: {e}", if on { "on" } else { "off" })), |_| ok()),
+        ControlMsg::SetPrivacy { on } => {
+            *pose_dirty_at = None;
+            crate::privacy::set(cam, prefs, on).map_or_else(
+                |e| fail(ErrorCode::Internal, format!("privacy mode is {}, but saving the setting failed: {e}", if on { "on" } else { "off" })),
+                |_| ok(),
+            )
+        }
         ControlMsg::Night { mode } => {
             let Some(n) = cam.night() else { return fail(ErrorCode::Unavailable, "no night vision".into()) };
             *night_mode = mode;

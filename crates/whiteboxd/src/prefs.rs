@@ -22,6 +22,9 @@ pub struct Prefs {
     /// The camera's name, set from the app (`set_name`); overrides `WB_NAME`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Last user-aimed pan/tilt position, restored on boot (outside privacy mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<Pose>,
 }
 
 /// A pan/tilt position, in motor steps.
@@ -77,6 +80,7 @@ mod tests {
         f.prefs.tracking = true;
         f.prefs.privacy = true;
         f.prefs.privacy_return = Some(Pose { pan: 10, tilt: 20 });
+        f.prefs.pose = Some(Pose { pan: 1200, tilt: 600 });
         f.save().unwrap();
         assert_eq!(PrefsFile::load(&path).prefs, f.prefs);
         // Unknown fields (a newer build) and garbage don't break loading.
