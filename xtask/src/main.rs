@@ -251,7 +251,7 @@ fn build_ncnn_mxu2() {
     );
     let keep_layers = [
         "bias", "binaryop", "cast", "clip", "concat", "convolution",
-        "convolutiondepthwise", "dequantize", "flatten", "gemm",
+        "convolutiondepthwise", "crop", "dequantize", "flatten", "gemm",
         "innerproduct", "input", "interp", "matmul", "noop", "packing",
         "padding", "permute", "pooling", "quantize", "relu", "requantize",
         "reshape", "scale", "sigmoid", "slice", "softmax", "split", "swish",
@@ -285,7 +285,9 @@ fn build_ncnn_mxu2() {
             "-DNCNN_PIXEL_DRAWING=OFF".into(),
             "-DNCNN_DISABLE_RTTI=ON".into(),
             "-DNCNN_DISABLE_EXCEPTION=ON".into(),
-            "-DNCNN_BF16=OFF".into(),
+            // Keep NCNN_BF16=ON: upstream ncnn's MIPS INT8 Winograd path breaks
+            // (and crop_mips fails to compile) when BF16 is disabled.
+            "-DNCNN_BF16=ON".into(),
             "-DNCNN_INT8=ON".into(),
             "-DNCNN_RUNTIME_CPU=OFF".into(),
         ];

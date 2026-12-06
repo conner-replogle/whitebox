@@ -48,9 +48,10 @@ static inline v2i64 __msa_fill_d(long long val) {
 #define __msa_copy_s_h(v, idx) _mx128_mtcpus_h((v), (idx))
 #define __msa_copy_s_w(v, idx) _mx128_mtcpus_w((v), (idx))
 static inline int64_t __msa_copy_s_d(v2i64 v, int idx) {
-    int64_t tmp[2] __attribute__((aligned(16)));
-    _mx128_sa1q((v16i8)v, tmp, 0);
-    return tmp[idx & 1];
+    v4i32 w = (v4i32)v;
+    uint32_t lo = (uint32_t)((idx & 1) ? _mx128_mtcpus_w(w, 2) : _mx128_mtcpus_w(w, 0));
+    uint32_t hi = (uint32_t)((idx & 1) ? _mx128_mtcpus_w(w, 3) : _mx128_mtcpus_w(w, 1));
+    return (int64_t)(((uint64_t)hi << 32) | (uint64_t)lo);
 }
 #define __msa_insert_b(v, idx, val) _mx128_insfcpu_b((v), (idx), (val))
 #define __msa_insert_h(v, idx, val) _mx128_insfcpu_h((v), (idx), (val))
@@ -159,10 +160,10 @@ static inline v4f32 __msa_frint_w(v4f32 a) { return (v4f32)_mx128_vcvtrws(a); }
 static inline v8i16 __msa_fexdo_h(v4f32 hi, v4f32 lo) {
     // MXU2 vcvths interleaves or packs; use exact scalar fallback if needed
     // Actually only used in fp16 storage paths which are off in fp32/int8.
-    float f[8] __attribute__((aligned(16)));
-    uint16_t h[8] __attribute__((aligned(16)));
-    _mx128_sa1q((v16i8)lo, f, 0);
-    _mx128_sa1q((v16i8)hi, f + 4, 0);
+    float f[8];
+    uint16_t h[8];
+    _mx128_su1q((v16i8)lo, f, 0);
+    _mx128_su1q((v16i8)hi, f + 4, 0);
     for (int i = 0; i < 8; i++) {
         uint32_t u; memcpy(&u, &f[i], 4);
         uint32_t sign = (u >> 16) & 0x8000;
@@ -172,12 +173,12 @@ static inline v8i16 __msa_fexdo_h(v4f32 hi, v4f32 lo) {
         else if (exp >= 31) h[i] = (uint16_t)(sign | 0x7c00);
         else h[i] = (uint16_t)(sign | (exp << 10) | mant);
     }
-    return (v8i16)_mx128_la1q(h, 0);
+    return (v8i16)_mx128_lu1q(h, 0);
 }
 static inline v4f32 __msa_fexupr_w(v8i16 h) {
-    uint16_t hv[8] __attribute__((aligned(16)));
-    float f[4] __attribute__((aligned(16)));
-    _mx128_sa1q((v16i8)h, hv, 0);
+    uint16_t hv[8];
+    float f[4];
+    _mx128_su1q((v16i8)h, hv, 0);
     for (int i = 0; i < 4; i++) {
         uint32_t sign = (hv[i] & 0x8000u) << 16;
         uint32_t exp = (hv[i] >> 10) & 0x1f;
@@ -185,12 +186,12 @@ static inline v4f32 __msa_fexupr_w(v8i16 h) {
         uint32_t u = (exp == 0) ? sign : (sign | ((exp + 112) << 23) | (mant << 13));
         memcpy(&f[i], &u, 4);
     }
-    return (v4f32)_mx128_la1q(f, 0);
+    return (v4f32)_mx128_lu1q(f, 0);
 }
 static inline v4f32 __msa_fexupl_w(v8i16 h) {
-    uint16_t hv[8] __attribute__((aligned(16)));
-    float f[4] __attribute__((aligned(16)));
-    _mx128_sa1q((v16i8)h, hv, 0);
+    uint16_t hv[8];
+    float f[4];
+    _mx128_su1q((v16i8)h, hv, 0);
     for (int i = 0; i < 4; i++) {
         uint32_t sign = (hv[i + 4] & 0x8000u) << 16;
         uint32_t exp = (hv[i + 4] >> 10) & 0x1f;
@@ -198,7 +199,7 @@ static inline v4f32 __msa_fexupl_w(v8i16 h) {
         uint32_t u = (exp == 0) ? sign : (sign | ((exp + 112) << 23) | (mant << 13));
         memcpy(&f[i], &u, 4);
     }
-    return (v4f32)_mx128_la1q(f, 0);
+    return (v4f32)_mx128_lu1q(f, 0);
 }
 
 // CSR stubs (rounding mode is default round-to-nearest-even)
@@ -354,43 +355,43 @@ static inline v8i16 __msa_shf_h(v8i16 a, int imm) {
 }
 
 static inline v16i8 __msa_sldi_b(v16i8 a, v16i8 b, int n) {
-    int8_t idxs[16] __attribute__((aligned(16)));
+    int8_t idxs[16];
     for (int i = 0; i < 16; i++) {
         int s = i + n;
         idxs[i] = (s < 16) ? _MXU2_SB(s) : _MXU2_SA(s - 16);
     }
-    v16i8 idx = _mx128_la1q(idxs, 0);
+    v16i8 idx = _mx128_lu1q(idxs, 0);
     return _mx128_shufv(a, b, idx);
 }
 
 static inline v8i16 __msa_vshf_h(v8i16 ctrl, v8i16 a, v8i16 b) {
-    int16_t c[8] __attribute__((aligned(16)));
-    int16_t va[8] __attribute__((aligned(16)));
-    int16_t vb[8] __attribute__((aligned(16)));
-    int16_t o[8] __attribute__((aligned(16)));
-    _mx128_sa1q((v16i8)ctrl, c, 0);
-    _mx128_sa1q((v16i8)a, va, 0);
-    _mx128_sa1q((v16i8)b, vb, 0);
+    int16_t c[8];
+    int16_t va[8];
+    int16_t vb[8];
+    int16_t o[8];
+    _mx128_su1q((v16i8)ctrl, c, 0);
+    _mx128_su1q((v16i8)a, va, 0);
+    _mx128_su1q((v16i8)b, vb, 0);
     for (int i = 0; i < 8; i++) {
         int idx = c[i] & 15;
         o[i] = (idx < 8) ? vb[idx] : va[idx - 8];
     }
-    return (v8i16)_mx128_la1q(o, 0);
+    return (v8i16)_mx128_lu1q(o, 0);
 }
 
 static inline v4i32 __msa_vshf_w(v4i32 ctrl, v4i32 a, v4i32 b) {
-    int32_t c[4] __attribute__((aligned(16)));
-    int32_t va[4] __attribute__((aligned(16)));
-    int32_t vb[4] __attribute__((aligned(16)));
-    int32_t o[4] __attribute__((aligned(16)));
-    _mx128_sa1q((v16i8)ctrl, c, 0);
-    _mx128_sa1q((v16i8)a, va, 0);
-    _mx128_sa1q((v16i8)b, vb, 0);
+    int32_t c[4];
+    int32_t va[4];
+    int32_t vb[4];
+    int32_t o[4];
+    _mx128_su1q((v16i8)ctrl, c, 0);
+    _mx128_su1q((v16i8)a, va, 0);
+    _mx128_su1q((v16i8)b, vb, 0);
     for (int i = 0; i < 4; i++) {
         int idx = c[i] & 7;
         o[i] = (idx < 4) ? vb[idx] : va[idx - 4];
     }
-    return (v4i32)_mx128_la1q(o, 0);
+    return (v4i32)_mx128_lu1q(o, 0);
 }
 
 #endif // MXU2_MSA_SHIM_H
