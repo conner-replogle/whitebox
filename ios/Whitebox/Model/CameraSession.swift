@@ -189,15 +189,18 @@ final class CameraSession: Identifiable {
         }
     }
 
-    /// Network interface changed (e.g. Wi-Fi ↔ Cellular): kick any wedged hub
-    /// socket and reconnect a stalled stream immediately instead of waiting for timeouts.
+    /// Network interface changed or connectivity returned: kick any wedged hub
+    /// socket and reset any stalled offer so it restarts cleanly once the new
+    /// hub socket connects (instead of racing `hub.send` against a closing socket).
     func networkChanged() {
         guard !revoked else { return }
         if let hub {
+            hubConnected = false
             Task { await hub.reconnectNow() }
         }
-        if status != .live, peer == nil {
-            startStreamIfPossible(force: true)
+        if status != .live {
+            stopStream()
+            if wantsStream { set(.reconnecting, "Reconnecting…") }
         }
     }
 
@@ -430,7 +433,13 @@ final class CameraSession: Identifiable {
         let session = "s-\(Data.random(6).base64URL)"
         self.session = session
         peerStandby = !wantsStream
-        if wantsStream, status != .reconnecting { set(.connecting, "Connecting…") }
+        if wantsStream {
+            if status == .reconnecting {
+                set(.reconnecting, "Reconnecting…")
+            } else {
+                set(.connecting, "Connecting…")
+            }
+        }
         offerTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -455,11 +464,27 @@ final class CameraSession: Identifiable {
             } catch is CancellationError {
             } catch {
                 guard generation == streamGeneration else { return }
-                if wantsStream { set(.reconnecting, error.localizedDescription) }
+                if wantsStream { set(.reconnecting, Self.streamErrorMessage(error)) }
                 stopPeer()
                 scheduleRetry(after: wantsStream ? 3 : 8)
             }
         }
+    }
+
+    /// Friendly status text while retrying a failed offer/ICE setup; hides raw
+    /// Cocoa error codes such as `NSURLErrorDomain error -1009`.
+    private static func streamErrorMessage(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
+                 .timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                 .cancelled, .internationalRoamingOff:
+                return "Reconnecting…"
+            default:
+                return "Connection failed. Retrying…"
+            }
+        }
+        return error.localizedDescription
     }
 
     /// Promote an already-connected standby peer to live video in one RTT.

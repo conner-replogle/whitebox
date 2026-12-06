@@ -33,6 +33,7 @@ public actor HubClient {
 
     private var task: URLSessionWebSocketTask?
     private var loop: Task<Void, Never>?
+    private var backoffSleep: Task<Void, Never>?
     private let decoder = JSONDecoder()
     private var lastRx = Date()
     private var lastPing = Date()
@@ -58,6 +59,8 @@ public actor HubClient {
     public func stop() {
         loop?.cancel()
         loop = nil
+        backoffSleep?.cancel()
+        backoffSleep = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         continuation.finish()
@@ -70,6 +73,8 @@ public actor HubClient {
     /// dead-socket timeout or exponential backoff.
     public func reconnectNow() {
         forceReconnect = true
+        backoffSleep?.cancel()
+        backoffSleep = nil
         task?.cancel(with: .goingAway, reason: nil)
     }
 
@@ -106,7 +111,16 @@ public actor HubClient {
                 continue
             }
             if Date().timeIntervalSince(started) > 60 { backoff = 1 }
-            try? await Task.sleep(for: .seconds(backoff))
+            let delay = backoff
+            let sleep = Task { try? await Task.sleep(for: .seconds(delay)) }
+            backoffSleep = sleep
+            await sleep.value
+            if backoffSleep == sleep { backoffSleep = nil }
+            if forceReconnect {
+                forceReconnect = false
+                backoff = 1
+                continue
+            }
             backoff = min(backoff * 2, 30)
         }
     }

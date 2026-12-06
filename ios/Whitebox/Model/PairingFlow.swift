@@ -52,7 +52,14 @@ final class PairingFlow {
                     // Every (re)connect: send again. Guest sockets last 3 minutes, and
                     // the camera answers a repeat with the request's current state.
                     if case .connecting = self.phase { self.phase = .waiting }
-                    do { try await hub.send(try channel.seal(msg)) } catch { self.fail(error.localizedDescription); return }
+                    do {
+                        try await hub.send(try channel.seal(msg))
+                    } catch is URLError {
+                        // Socket dropped right after connecting; HubClient will reconnect and resend.
+                    } catch {
+                        self.fail(error.localizedDescription)
+                        return
+                    }
                 case .frame(let f):
                     if case .sealed(let enc, let ct) = f.msg {
                         guard let body = try? channel.open(enc: enc, ct: ct), self.replay.insert(body.n) else { continue }

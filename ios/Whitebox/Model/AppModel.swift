@@ -18,6 +18,7 @@ final class AppModel {
     var removedNotice: String?
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var lastInterfaces: Set<NWInterface.InterfaceType>?
+    @ObservationIgnored private var networkSatisfied = true
     @ObservationIgnored private var isForeground = false
 
     var deviceName: String {
@@ -48,17 +49,26 @@ final class AppModel {
         startNetworkMonitor()
     }
 
-    /// Detect Wi-Fi ↔ Cellular interface transitions so wedged hub sockets
-    /// reconnect immediately instead of waiting for a 45 s keepalive timeout.
+    /// Detect Wi-Fi ↔ Cellular transitions and offline → online recoveries so
+    /// wedged hub sockets reconnect immediately instead of waiting for backoff
+    /// or the 45 s keepalive timeout.
     private func startNetworkMonitor() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
-            guard path.status == .satisfied else { return }
+            let satisfied = path.status == .satisfied
             let types = Set(path.availableInterfaces.map(\.type))
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if !satisfied {
+                    self.networkSatisfied = false
+                    return
+                }
+                let wasSatisfied = self.networkSatisfied
+                self.networkSatisfied = true
                 let prev = self.lastInterfaces
                 self.lastInterfaces = types
-                guard self.isForeground, let prev, prev != types else { return }
+                let recovered = !wasSatisfied
+                let switched = prev != nil && prev != types
+                guard self.isForeground, recovered || switched else { return }
                 for s in self.sessions.values { s.networkChanged() }
             }
         }
