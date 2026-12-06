@@ -54,35 +54,75 @@ pub struct DetectTick {
     pub event_at_ms: Option<u64>,
     /// Fresh labeled boxes to show live viewers (or `None` if unchanged / expired).
     pub boxes: Option<Vec<MotionBox>>,
+    /// A pending alert check requested via [`DetectorCtl::request_alert_check`]
+    /// has finished (either confirmed a class or completed its alert frame(s)).
+    pub alert_check_done: bool,
 }
 
-/// Pure per-event class confirmation state (host unit-tested).
+/// Pure per-event class confirmation + alert-readiness state (host unit-tested).
 #[derive(Default)]
 struct EventTracker {
     event_at_ms: Option<u64>,
+    frames_done: u32,
     seen_frames: BTreeMap<DetectClass, u32>,
     confirmed: BTreeSet<DetectClass>,
+    /// When set, an alert JPEG for `event_at_ms` is waiting until either a
+    /// class confirms or `frames_done` reaches this target frame count.
+    alert_target: Option<u32>,
 }
+
+/// Max frames an alert check will wait if a medium-confidence candidate just
+/// appeared on the alert frame and needs one confirmation frame.
+const MAX_ALERT_FRAMES: u32 = 3;
 
 impl EventTracker {
     fn start(&mut self, at_ms: u64) {
         self.event_at_ms = Some(at_ms);
+        self.frames_done = 0;
         self.seen_frames.clear();
         self.confirmed.clear();
+        self.alert_target = None;
     }
 
     fn end(&mut self) -> Vec<DetectClass> {
         self.event_at_ms = None;
+        self.frames_done = 0;
         self.seen_frames.clear();
+        self.alert_target = None;
         std::mem::take(&mut self.confirmed).into_iter().collect()
     }
 
-    /// Incorporate one frame's detections for `event_at_ms`. Returns any
-    /// classes that became confirmed on this frame.
-    fn ingest(&mut self, event_at_ms: u64, dets: &[detect::Detection]) -> Vec<DetectClass> {
-        if self.event_at_ms != Some(event_at_ms) {
-            return Vec::new();
+    /// Ask whether an alert picture for `at_ms` can go out now. Returns `true`
+    /// if a class is already confirmed (or `at_ms` is no longer the active
+    /// event); otherwise arms the alert check to wait for the next inference
+    /// frame (returning `false`).
+    fn request_alert_check(&mut self, at_ms: u64) -> bool {
+        if self.event_at_ms != Some(at_ms) || !self.confirmed.is_empty() {
+            return true;
         }
+        self.alert_target = Some(self.frames_done.saturating_add(1));
+        false
+    }
+
+    fn waiting_for_alert(&self) -> bool {
+        self.alert_target.is_some()
+    }
+
+    fn cancel_alert_check(&mut self) -> bool {
+        self.alert_target.take().is_some()
+    }
+
+    /// Incorporate one frame's detections for `event_at_ms`. Returns
+    /// `(newly_confirmed, alert_check_done, need_immediate_followup)`.
+    fn ingest(
+        &mut self,
+        event_at_ms: u64,
+        dets: &[detect::Detection],
+    ) -> (Vec<DetectClass>, bool, bool) {
+        if self.event_at_ms != Some(event_at_ms) {
+            return (Vec::new(), false, false);
+        }
+        self.frames_done = self.frames_done.saturating_add(1);
         // Best score per class in this frame.
         let mut best: BTreeMap<DetectClass, f32> = BTreeMap::new();
         for d in dets {
@@ -100,7 +140,25 @@ impl EventTracker {
                 newly.push(c);
             }
         }
-        newly
+        let mut alert_done = false;
+        let mut followup = false;
+        if let Some(target) = self.alert_target {
+            if !self.confirmed.is_empty() {
+                self.alert_target = None;
+                alert_done = true;
+            } else if self.frames_done >= target {
+                // If an unconfirmed candidate just appeared in this frame, grab
+                // one immediate confirmation frame (up to MAX_ALERT_FRAMES).
+                if !dets.is_empty() && self.frames_done < MAX_ALERT_FRAMES {
+                    self.alert_target = Some(self.frames_done.saturating_add(1));
+                    followup = true;
+                } else {
+                    self.alert_target = None;
+                    alert_done = true;
+                }
+            }
+        }
+        (newly, alert_done, followup)
     }
 
     fn confirmed(&self) -> Vec<DetectClass> {
@@ -222,6 +280,21 @@ impl DetectorCtl {
         self.tracker.confirmed()
     }
 
+    /// Ask whether the alert picture for `at_ms` can be sent now. If a class is
+    /// already confirmed (or `at_ms` is not the active event), returns `true`.
+    /// Otherwise schedules an immediate inference of the alert frame and
+    /// returns `false`; a subsequent [`Self::tick`] will set
+    /// `DetectTick::alert_check_done = true` once classification completes.
+    pub fn request_alert_check(&mut self, now: Instant, at_ms: u64) -> bool {
+        if self.tracker.request_alert_check(at_ms) {
+            return true;
+        }
+        if !self.in_flight {
+            self.next_snap = now;
+        }
+        false
+    }
+
     /// Whether we currently have fresh labeled object boxes (so callers can
     /// prefer them over generic motion highlight boxes).
     pub fn has_fresh_boxes(&self, now: Instant) -> bool {
@@ -253,7 +326,7 @@ impl DetectorCtl {
                                 .collect::<Vec<_>>()
                         );
                     }
-                    let newly = self.tracker.ingest(res.event_at_ms, &res.dets);
+                    let (newly, alert_done, followup) = self.tracker.ingest(res.event_at_ms, &res.dets);
                     if !newly.is_empty() {
                         log::info!(
                             "detect: confirmed {:?} (in {:.0} ms)",
@@ -262,6 +335,12 @@ impl DetectorCtl {
                         );
                         out.newly_confirmed.extend(newly);
                         out.event_at_ms = Some(res.event_at_ms);
+                    }
+                    if alert_done {
+                        out.alert_check_done = true;
+                    }
+                    if followup {
+                        self.next_snap = now;
                     }
                     if active && !blocked && self.tracker.event_at_ms == Some(res.event_at_ms) {
                         let boxes = to_motion_boxes(&res.dets);
@@ -289,9 +368,18 @@ impl DetectorCtl {
 
         // 2. Schedule next snap if motion is active and worker is free.
         let Some(event_at_ms) = self.tracker.event_at_ms else {
+            if self.tracker.cancel_alert_check() {
+                out.alert_check_done = true;
+            }
             return out;
         };
-        if !active || blocked || self.in_flight || now < self.next_snap {
+        if !active || blocked {
+            if self.tracker.cancel_alert_check() {
+                out.alert_check_done = true;
+            }
+            return out;
+        }
+        if self.in_flight || now < self.next_snap {
             return out;
         }
         if let Some(m) = cam.motion() {
@@ -310,6 +398,9 @@ impl DetectorCtl {
                         }
                         Err(TrySendError::Full(j)) | Err(TrySendError::Disconnected(j)) => {
                             self.buf = j.nv12;
+                            if self.tracker.cancel_alert_check() {
+                                out.alert_check_done = true;
+                            }
                         }
                     }
                 }
@@ -317,8 +408,13 @@ impl DetectorCtl {
                     self.buf = nv12;
                     log::warn!("detect: snap_nv12 failed: {e}");
                     self.next_snap = now + SNAP_EVERY;
+                    if self.tracker.cancel_alert_check() {
+                        out.alert_check_done = true;
+                    }
                 }
             }
+        } else if self.tracker.waiting_for_alert() && self.tracker.cancel_alert_check() {
+            out.alert_check_done = true;
         }
         out
     }
@@ -337,21 +433,51 @@ mod tests {
         let mut tr = EventTracker::default();
         tr.start(1000);
         // Low-conf pet (0.55) does not confirm on frame 1; high-conf person (0.82) does.
-        let n1 = tr.ingest(1000, &[det(detect::Class::Person, 0.82), det(detect::Class::Pet, 0.55)]);
+        let (n1, _, _) = tr.ingest(1000, &[det(detect::Class::Person, 0.82), det(detect::Class::Pet, 0.55)]);
         assert_eq!(n1, vec![DetectClass::Person]);
         assert_eq!(tr.confirmed(), vec![DetectClass::Person]);
 
         // Second frame with pet confirms pet, does not re-emit person.
-        let n2 = tr.ingest(1000, &[det(detect::Class::Person, 0.80), det(detect::Class::Pet, 0.58)]);
+        let (n2, _, _) = tr.ingest(1000, &[det(detect::Class::Person, 0.80), det(detect::Class::Pet, 0.58)]);
         assert_eq!(n2, vec![DetectClass::Pet]);
         assert_eq!(tr.confirmed(), vec![DetectClass::Person, DetectClass::Pet]);
 
         // Stale result from an older event is ignored.
-        let stale = tr.ingest(999, &[det(detect::Class::Vehicle, 0.95)]);
+        let (stale, _, _) = tr.ingest(999, &[det(detect::Class::Vehicle, 0.95)]);
         assert!(stale.is_empty());
 
         // End returns confirmed set and resets.
         assert_eq!(tr.end(), vec![DetectClass::Person, DetectClass::Pet]);
         assert!(tr.confirmed().is_empty());
+    }
+
+    #[test]
+    fn alert_check_waits_for_classification_and_followup_candidate() {
+        let mut tr = EventTracker::default();
+        tr.start(2000);
+        // Frame 1 saw nothing (subject not yet in view).
+        let (n1, done1, _) = tr.ingest(2000, &[]);
+        assert!(n1.is_empty() && !done1);
+
+        // Alert JPEG arrives: not yet confirmed -> holds alert for frame 2.
+        assert!(!tr.request_alert_check(2000));
+        // Frame 2 sees medium-confidence Pet (0.60) -> asks for 1 immediate followup frame.
+        let (n2, done2, followup2) = tr.ingest(2000, &[det(detect::Class::Pet, 0.60)]);
+        assert!(n2.is_empty() && !done2 && followup2);
+        // Frame 3 confirms Pet -> alert check completes immediately!
+        let (n3, done3, followup3) = tr.ingest(2000, &[det(detect::Class::Pet, 0.62)]);
+        assert_eq!(n3, vec![DetectClass::Pet]);
+        assert!(done3 && !followup3);
+
+        // Once confirmed, any later alert check returns ready immediately.
+        assert!(tr.request_alert_check(2000));
+
+        // Plain non-object motion: frame 1 empty, alert check waits for frame 2,
+        // frame 2 empty -> completes immediately without waiting for frame 3.
+        tr.start(3000);
+        tr.ingest(3000, &[]);
+        assert!(!tr.request_alert_check(3000));
+        let (n, done, followup) = tr.ingest(3000, &[]);
+        assert!(n.is_empty() && done && !followup);
     }
 }

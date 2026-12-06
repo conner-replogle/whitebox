@@ -220,6 +220,8 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let thumbnails = thumb_server.is_some() && cam.motion().is_some_and(|m| m.has_thumbnails());
     // A reply waiting for its viewer's channel to drain.
     let mut held_thumb: Option<crate::thumbs::Reply> = None;
+    // Alert picture held until the detector finishes classifying the event.
+    let mut pending_alert: Option<(u64, Option<Vec<u8>>)> = None;
 
     let mut setup = Setup::spawn()?;
     let mut tones = Tones::default();
@@ -448,7 +450,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         } else {
             wait_dur.as_millis().max(1) as i32
         };
-        if tones.pending() || capture.as_ref().is_some_and(|c| c.busy()) {
+        if tones.pending() || capture.as_ref().is_some_and(|c| c.busy()) || pending_alert.is_some() {
             wait = wait.min(20);
         }
         let waited = Instant::now();
@@ -703,6 +705,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             let wall_now = now_ms();
             let labels = match &tr {
                 MotionTransition::Started { .. } => {
+                    if let Some((old_at, old_jpeg)) = pending_alert.take() {
+                        let old_labels = detector.as_ref().map_or_else(Vec::new, |d| d.confirmed());
+                        sig.send(FromMedia::AlertImage { at_ms: old_at, jpeg: old_jpeg, labels: old_labels });
+                    }
                     if let Some(c) = capture.as_mut() {
                         c.motion_started(now, wall_now);
                     }
@@ -712,10 +718,25 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                     Vec::new()
                 }
                 MotionTransition::Ended(_) => {
-                    detector.as_mut().map_or_else(Vec::new, |d| d.on_motion_ended())
+                    let labels = detector.as_mut().map_or_else(Vec::new, |d| d.on_motion_ended());
+                    if let Some((at_ms, jpeg)) = pending_alert.take() {
+                        sig.send(FromMedia::AlertImage { at_ms, jpeg, labels: labels.clone() });
+                    }
+                    labels
                 }
             };
-            on_motion(tr, wall_now, labels, &sig, &rec, &mut peers, capture.is_some());
+            let is_start = matches!(tr, MotionTransition::Started { .. });
+            let wait_for_alert = capture.is_some() || detector.is_some();
+            on_motion(tr, wall_now, labels, &sig, &rec, &mut peers, wait_for_alert);
+            if capture.is_none() && is_start {
+                if let Some(d) = detector.as_mut() {
+                    if d.request_alert_check(now, wall_now) {
+                        sig.send(FromMedia::AlertImage { at_ms: wall_now, jpeg: None, labels: d.confirmed() });
+                    } else {
+                        pending_alert = Some((wall_now, None));
+                    }
+                }
+            }
         }
         // 9b. Object detection (motion-gated, off-loop MXU2 worker thread).
         let det_tick = detector
@@ -725,11 +746,19 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         if !det_tick.newly_confirmed.is_empty() {
             if let Some(at_ms) = det_tick.event_at_ms {
                 sig.send(FromMedia::Detected { at_ms, labels: det_tick.confirmed.clone() });
-                if let Some(c) = capture.as_mut() {
-                    c.motion_now(now, at_ms);
-                } else {
-                    sig.send(FromMedia::AlertImage { at_ms, jpeg: None, labels: det_tick.confirmed.clone() });
+                let already_held = pending_alert.as_ref().is_some_and(|(a, _)| *a == at_ms);
+                if !already_held {
+                    if let Some(c) = capture.as_mut() {
+                        c.motion_now(now, at_ms);
+                    } else {
+                        sig.send(FromMedia::AlertImage { at_ms, jpeg: None, labels: det_tick.confirmed.clone() });
+                    }
                 }
+            }
+        }
+        if det_tick.alert_check_done {
+            if let Some((at_ms, jpeg)) = pending_alert.take() {
+                sig.send(FromMedia::AlertImage { at_ms, jpeg, labels: det_tick.confirmed.clone() });
             }
         }
         let det_boxes_fresh = detector.as_ref().is_some_and(|d| d.has_fresh_boxes(now));
@@ -765,8 +794,14 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         if let (Some(r), Some(j)) = (rec_now, jpeg.as_ref()) {
                             r.thumbnail(now_ms(), wb_media::thumbs::MOTION, j.clone());
                         }
-                        let labels = detector.as_ref().map_or_else(Vec::new, |d| d.confirmed());
-                        sig.send(FromMedia::AlertImage { at_ms, jpeg, labels });
+                        if detector.as_mut().map_or(true, |d| d.request_alert_check(now, at_ms)) {
+                            let labels = detector.as_ref().map_or_else(Vec::new, |d| d.confirmed());
+                            sig.send(FromMedia::AlertImage { at_ms, jpeg, labels });
+                        } else {
+                            if let Some((old_at, old_jpeg)) = pending_alert.replace((at_ms, jpeg)) {
+                                sig.send(FromMedia::AlertImage { at_ms: old_at, jpeg: old_jpeg, labels: Vec::new() });
+                            }
+                        }
                     }
                 }
             }
