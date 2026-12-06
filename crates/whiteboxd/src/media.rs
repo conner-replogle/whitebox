@@ -210,6 +210,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut motion = MotionCtl::new(started, prefs.prefs.tracking);
     let mut detector = opts.detect_dir.as_deref().and_then(DetectorCtl::spawn);
     let detection_enabled = detector.is_some();
+    motion.set_semantic_mode(detection_enabled);
     let mut capture = opts.thumbs_every.map(Capture::new);
     let mut taken = Vec::new();
     // Thumbnails for viewers, read off the card on their own thread.
@@ -753,10 +754,23 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
         // 9b. Object detection (motion-gated, off-loop MXU2 worker thread).
+        let motor_busy = motion.detect_suppressed(now);
         let det_tick = detector
             .as_mut()
-            .map(|d| d.tick(now, &mut cam, motion.is_active(), setup.active() || private))
+            .map(|d| {
+                d.sync_move_epoch(now, motion.move_epoch());
+                d.tick(now, &mut cam, motion.is_active(), setup.active() || private, motor_busy)
+            })
             .unwrap_or_default();
+        let mut yolo_moved = false;
+        if let Some((snapped_at, dets)) = det_tick.track_dets {
+            yolo_moved = motion.on_detections(now, &mut cam, snapped_at, &dets, setup.active(), private);
+            if yolo_moved {
+                if let Some(d) = detector.as_mut() {
+                    d.sync_move_epoch(now, motion.move_epoch());
+                }
+            }
+        }
         if !det_tick.newly_confirmed.is_empty() {
             if let Some(at_ms) = det_tick.event_at_ms {
                 sig.send(FromMedia::Detected { at_ms, labels: det_tick.confirmed.clone() });
@@ -776,7 +790,14 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
         let det_boxes_fresh = detector.as_ref().is_some_and(|d| d.has_fresh_boxes(now));
-        if let Some(boxes) = det_tick.boxes {
+        if yolo_moved {
+            if need_boxes {
+                let msg = ControlFrame::new(ControlMsg::MotionBoxes { boxes: Vec::new() });
+                for p in peers.iter_mut().filter(|p| p.wants_live()) {
+                    p.send_control(&msg);
+                }
+            }
+        } else if let Some(boxes) = det_tick.boxes {
             if need_boxes {
                 let msg = ControlFrame::new(ControlMsg::MotionBoxes { boxes });
                 for p in peers.iter_mut().filter(|p| p.wants_live()) {
@@ -909,7 +930,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 log::info!("setup: waiting for a setup code (show it to the camera)");
                 // The lens must see the code: someone pressed the camera's button.
                 if prefs.prefs.privacy {
-                    if let Err(e) = crate::privacy::set(&mut cam, &mut prefs, false) {
+                    if let Err(e) = crate::privacy::set(&mut cam, &mut prefs, false, None) {
                         log::warn!("privacy: saving the setting: {e}");
                     }
                     privacy_changed(false, &mut cam, night_mode, &mut auto, &mut motion, &mut peers);
@@ -1296,7 +1317,10 @@ fn control(
         }
         ControlMsg::SetPrivacy { on } => {
             *pose_dirty_at = None;
-            crate::privacy::set(cam, prefs, on).map_or_else(
+            let home_pose = on
+                .then(|| motion.tracking_home().map(|(pan, tilt)| crate::prefs::Pose { pan, tilt }))
+                .flatten();
+            crate::privacy::set(cam, prefs, on, home_pose).map_or_else(
                 |e| fail(ErrorCode::Internal, format!("privacy mode is {}, but saving the setting failed: {e}", if on { "on" } else { "off" })),
                 |_| ok(),
             )

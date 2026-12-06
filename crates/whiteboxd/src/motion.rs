@@ -1,5 +1,5 @@
 //! Motion in the media loop: events (zone detector), boxes around what moves
-//! (block detector), and tracking (turning the camera to follow). Sampled
+//! (block detector), and hybrid YOLO11n + 5 Hz block-motion tracking. Sampled
 //! every 100 ms: IVS has no fd.
 //!
 //! While the motor turns, and briefly after, the whole picture "moves": both
@@ -8,8 +8,8 @@
 use std::time::{Duration, Instant};
 
 use wb_core::{
-    HighlightConfig, Highlighter, MotionEvents, MotionEventsConfig, MotionSensor, MotionTransition, Ptz, Rect, Result,
-    TrackMove, Tracker, TrackerConfig,
+    HighlightConfig, Highlighter, MotionEvents, MotionEventsConfig, MotionSensor, MotionTransition, Ptz, PtzPosition,
+    Rect, Result, TrackDet, TrackMove, Tracker, TrackerConfig,
 };
 use wb_device_t31::PanV3;
 use wb_proto::MotionBox;
@@ -33,8 +33,14 @@ pub struct MotionCtl {
     started: Instant,
     next: Instant,
     events: MotionEvents,
+    /// Multi-frame ORed highlighter for smooth live-viewer overlay boxes.
     highlighter: Highlighter,
+    /// Single-frame (un-smeared) highlighter for low-latency tracking centroids.
+    track_highlighter: Highlighter,
     tracker: Tracker,
+    /// Monotonic counter incremented every time the camera moves (tracking,
+    /// manual PTZ, or privacy). Used to discard stale in-flight YOLO boxes.
+    move_epoch: u64,
     /// Last applied active state of the IVS block detector channel.
     blocks_active: Option<bool>,
     boxes: Vec<Rect>,
@@ -53,7 +59,13 @@ impl MotionCtl {
             next: started,
             events: MotionEvents::new(MotionEventsConfig::default()),
             highlighter: Highlighter::new(HighlightConfig::default()),
+            track_highlighter: Highlighter::new(HighlightConfig {
+                window: 1,
+                max_boxes: 4,
+                ..HighlightConfig::default()
+            }),
             tracker: Tracker::new(TrackerConfig::default(), tracking),
+            move_epoch: 0,
             blocks_active: None,
             boxes: Vec::new(),
             sent: Vec::new(),
@@ -75,15 +87,70 @@ impl MotionCtl {
         self.events.is_active()
     }
 
+    pub fn move_epoch(&self) -> u64 {
+        self.move_epoch
+    }
+
+    /// Enable semantic (YOLO + motion-bridge) tracking when on-camera object
+    /// detection is active.
+    pub fn set_semantic_mode(&mut self, on: bool) {
+        self.tracker.set_semantic_mode(on);
+    }
+
+    /// Whether single-frame object detection snapshots should wait for the
+    /// motor to finish moving and stop vibrating.
+    pub fn detect_suppressed(&self, now: Instant) -> bool {
+        self.tracker.detect_suppressed(self.rel(now))
+    }
+
+    /// Where the camera was before tracking displaced it (for preserving home
+    /// pose if privacy mode is enabled mid-track).
+    pub fn tracking_home(&self) -> Option<(i32, i32)> {
+        self.tracker.home()
+    }
+
     /// Turn tracking on or off (the caller remembers it).
     pub fn set_tracking(&mut self, on: bool) {
         self.tracker.set_enabled(on);
         log::info!("motion: tracking {}", if on { "on" } else { "off" });
     }
 
-    /// A viewer moved the camera.
+    /// A viewer (or privacy mode) moved the camera.
     pub fn manual(&mut self, now: Instant) {
         self.tracker.manual(self.rel(now));
+        self.move_epoch = self.move_epoch.wrapping_add(1);
+        self.highlighter.reset();
+        self.track_highlighter.reset();
+        self.boxes.clear();
+    }
+
+    /// Feed fresh same-pose YOLO11n detections straight into the tracker
+    /// without waiting for the next 100 ms tick. Returns `true` if a tracking
+    /// pan/tilt move was issued (caller should clear stale live boxes).
+    pub fn on_detections(
+        &mut self,
+        now: Instant,
+        cam: &mut PanV3,
+        snapped_at: Instant,
+        dets: &[TrackDet],
+        hold_still: bool,
+        blind: bool,
+    ) -> bool {
+        let rel = self.rel(now);
+        if hold_still || blind || rel < WARMUP || !self.tracker.enabled() {
+            return false;
+        }
+        let Some(pos) = cam.ptz().and_then(|p| p.position().ok()) else {
+            return false;
+        };
+        let snap_rel = self.rel(snapped_at);
+        if let Some(TrackMove::To { pan, tilt }) =
+            self.tracker.update_detections(rel, snap_rel, &pos, dets, self.events.is_active())
+        {
+            self.issue_move(cam, pos, pan, tilt, "yolo");
+            return true;
+        }
+        false
     }
 
     /// `hold_still`: don't move the camera now (setup mode: a phone is held up
@@ -104,6 +171,7 @@ impl MotionCtl {
             } else {
                 self.blocks_active = Some(want_blocks);
                 self.highlighter.reset();
+                self.track_highlighter.reset();
                 self.boxes.clear();
             }
         }
@@ -134,29 +202,28 @@ impl MotionCtl {
         let pos = cam.ptz().and_then(|p| p.position().ok());
         let moving = pos.is_some_and(|p| p.moving);
         let suppressed = self.tracker.suppressed(rel, moving) || rel < WARMUP || blind;
+        let mut track_blobs: Option<Vec<Rect>> = None;
         if suppressed || !want_blocks {
             self.highlighter.reset();
+            self.track_highlighter.reset();
             self.boxes.clear();
-        } else {
+        } else if !maps.is_empty() {
+            let mut latest_track = Vec::new();
             for map in &maps {
                 self.boxes = self.highlighter.update(map);
+                latest_track = self.track_highlighter.update(map);
             }
+            track_blobs = Some(latest_track);
         }
         let permille = if suppressed { 0 } else { max_permille };
         let transition = self.events.update(rel, permille);
         let active = self.events.is_active();
 
         if let (Some(pos), false) = (pos, hold_still || blind) {
-            if let Some(TrackMove::To { pan, tilt }) = self.tracker.update(rel, &pos, self.boxes.first().copied(), active) {
-                log::info!("motion: tracking → pan {pan} tilt {tilt} (from {} {})", pos.pan, pos.tilt);
-                if let Some(p) = cam.ptz() {
-                    if let Err(e) = p.move_to(pan, tilt) {
-                        log::warn!("motion: tracking move failed: {e}");
-                    }
-                }
-                // The boxes describe the old view.
-                self.highlighter.reset();
-                self.boxes.clear();
+            if let Some(TrackMove::To { pan, tilt }) =
+                self.tracker.update_motion(rel, &pos, track_blobs.as_deref(), active)
+            {
+                self.issue_move(cam, pos, pan, tilt, "motion");
             }
         }
 
@@ -193,6 +260,24 @@ impl MotionCtl {
             None
         };
         Ok(Tick { transition, boxes })
+    }
+
+    fn issue_move(&mut self, cam: &mut PanV3, pos: PtzPosition, pan: i32, tilt: i32, source: &str) {
+        log::info!(
+            "motion: tracking ({source}) → pan {pan} tilt {tilt} (from {} {})",
+            pos.pan,
+            pos.tilt
+        );
+        if let Some(p) = cam.ptz() {
+            if let Err(e) = p.move_to(pan, tilt) {
+                log::warn!("motion: tracking move failed: {e}");
+            }
+        }
+        self.move_epoch = self.move_epoch.wrapping_add(1);
+        // The boxes describe the old view.
+        self.highlighter.reset();
+        self.track_highlighter.reset();
+        self.boxes.clear();
     }
 }
 

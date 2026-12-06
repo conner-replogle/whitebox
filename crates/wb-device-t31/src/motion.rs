@@ -280,11 +280,12 @@ impl MotionSensor for PanV3Motion {
     }
 
     fn poll_map(&mut self, timeout_ms: u32) -> Result<Option<MotionMap>> {
-        // Frames the detector skips (`skip_frames`) still produce a result,
-        // with ret 0 and an empty map: not a "nothing moved" answer. Measured:
-        // every third result is real (~10 a second from a 30 fps source).
+        // Frames the detector skips (`skip_frames = 5`) still produce a result,
+        // with ret 0 and an empty map: not a "nothing moved" answer. Drain up
+        // to 16 skipped frames so a real map sitting behind skipped frames is
+        // never stranded until the next tick.
         let mut wait = timeout_ms;
-        for _ in 0..4 {
+        for _ in 0..16 {
             match self.poll_blocks(wait)? {
                 Some(m) if m.ret != 0 => {
                     return Ok(Some(MotionMap {

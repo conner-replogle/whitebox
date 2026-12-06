@@ -22,4 +22,4 @@ pub use motion::{
 };
 pub use night::{AutoDayNight, AutoDayNightConfig, DayNight, LightLevel, NightVision};
 pub use ptz::{Ptz, PtzPosition};
-pub use track::{HighlightConfig, Highlighter, Rect, TrackMove, Tracker, TrackerConfig};
+pub use track::{HighlightConfig, Highlighter, Rect, TrackDet, TrackKind, TrackMove, Tracker, TrackerConfig};

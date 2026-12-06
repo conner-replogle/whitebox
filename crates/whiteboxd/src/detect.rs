@@ -31,6 +31,8 @@ const HIGH_CONF: f32 = 0.68;
 
 struct Job {
     event_at_ms: u64,
+    snapped_at: Instant,
+    move_epoch: u64,
     width: u32,
     height: u32,
     nv12: Vec<u8>,
@@ -38,6 +40,8 @@ struct Job {
 
 struct Output {
     event_at_ms: u64,
+    snapped_at: Instant,
+    move_epoch: u64,
     dets: Vec<detect::Detection>,
     elapsed: Duration,
     /// Return the NV12 buffer to avoid reallocating 345 KB every frame.
@@ -55,6 +59,8 @@ pub struct DetectTick {
     pub event_at_ms: Option<u64>,
     /// Fresh labeled boxes to show live viewers (or `None` if unchanged / expired).
     pub boxes: Option<Vec<MotionBox>>,
+    /// Fresh same-pose detections `(snapped_at, dets)` for motion tracking.
+    pub track_dets: Option<(Instant, Vec<wb_core::TrackDet>)>,
     /// A pending alert check requested via [`DetectorCtl::request_alert_check`]
     /// has finished (either confirmed a class or completed its alert frame(s)).
     pub alert_check_done: bool,
@@ -188,6 +194,20 @@ fn to_motion_boxes(dets: &[detect::Detection]) -> Vec<MotionBox> {
         .collect()
 }
 
+fn to_track_dets(dets: &[detect::Detection]) -> Vec<wb_core::TrackDet> {
+    dets.iter()
+        .map(|d| wb_core::TrackDet {
+            rect: wb_core::Rect { x: d.x, y: d.y, w: d.w, h: d.h },
+            kind: match d.class {
+                detect::Class::Person => wb_core::TrackKind::Person,
+                detect::Class::Pet => wb_core::TrackKind::Pet,
+                detect::Class::Vehicle => wb_core::TrackKind::Vehicle,
+            },
+            score: d.score,
+        })
+        .collect()
+}
+
 pub struct DetectorCtl {
     jobs: SyncSender<Job>,
     results: Receiver<Output>,
@@ -195,6 +215,7 @@ pub struct DetectorCtl {
     buf: Vec<u8>,
     in_flight: bool,
     next_snap: Instant,
+    move_epoch: u64,
     tracker: EventTracker,
     last_boxes: Vec<MotionBox>,
     last_boxes_at: Option<Instant>,
@@ -238,6 +259,8 @@ impl DetectorCtl {
                 if res_tx
                     .send(Output {
                         event_at_ms: job.event_at_ms,
+                        snapped_at: job.snapped_at,
+                        move_epoch: job.move_epoch,
                         dets,
                         elapsed,
                         nv12: job.nv12,
@@ -257,10 +280,22 @@ impl DetectorCtl {
             buf: Vec::new(),
             in_flight: false,
             next_snap: Instant::now(),
+            move_epoch: 0,
             tracker: EventTracker::default(),
             last_boxes: Vec::new(),
             last_boxes_at: None,
         })
+    }
+
+    /// Sync with the camera's move epoch; when it advances, invalidate stale
+    /// pre-move boxes and schedule an immediate fresh snapshot once settled.
+    pub fn sync_move_epoch(&mut self, now: Instant, move_epoch: u64) {
+        if move_epoch != self.move_epoch {
+            self.move_epoch = move_epoch;
+            self.last_boxes.clear();
+            self.last_boxes_at = None;
+            self.next_snap = now;
+        }
     }
 
     pub fn on_motion_started(&mut self, now: Instant, at_ms: u64) {
@@ -306,8 +341,15 @@ impl DetectorCtl {
     }
 
     /// Drain worker results and, if motion is active and not blocked (setup /
-    /// privacy), kick off the next NV12 snap when due. Never blocks.
-    pub fn tick(&mut self, now: Instant, cam: &mut PanV3, active: bool, blocked: bool) -> DetectTick {
+    /// privacy / motor moving), kick off the next NV12 snap when due. Never blocks.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        cam: &mut PanV3,
+        active: bool,
+        blocked: bool,
+        motor_busy: bool,
+    ) -> DetectTick {
         let mut out = DetectTick::default();
 
         // 1. Collect any finished inference.
@@ -343,7 +385,16 @@ impl DetectorCtl {
                     if followup {
                         self.next_snap = now;
                     }
-                    if active && !blocked && self.tracker.event_at_ms == Some(res.event_at_ms) {
+                    // Only emit spatial boxes / tracking updates when the camera
+                    // is still at the same pose the NV12 frame was snapped in.
+                    if active
+                        && !blocked
+                        && res.move_epoch == self.move_epoch
+                        && self.tracker.event_at_ms == Some(res.event_at_ms)
+                    {
+                        if !res.dets.is_empty() {
+                            out.track_dets = Some((res.snapped_at, to_track_dets(&res.dets)));
+                        }
                         let boxes = to_motion_boxes(&res.dets);
                         if !boxes.is_empty() {
                             self.last_boxes = boxes.clone();
@@ -367,7 +418,7 @@ impl DetectorCtl {
             self.last_boxes_at = None;
         }
 
-        // 2. Schedule next snap if motion is active and worker is free.
+        // 2. Schedule next snap if motion is active, motor is settled, and worker is free.
         let Some(event_at_ms) = self.tracker.event_at_ms else {
             if self.tracker.cancel_alert_check() {
                 out.alert_check_done = true;
@@ -380,7 +431,7 @@ impl DetectorCtl {
             }
             return out;
         }
-        if self.in_flight || now < self.next_snap {
+        if motor_busy || self.in_flight || now < self.next_snap {
             return out;
         }
         if let Some(m) = cam.motion() {
@@ -389,6 +440,8 @@ impl DetectorCtl {
                 Ok((w, h)) => {
                     match self.jobs.try_send(Job {
                         event_at_ms,
+                        snapped_at: now,
+                        move_epoch: self.move_epoch,
                         width: w,
                         height: h,
                         nv12,

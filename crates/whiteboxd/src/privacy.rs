@@ -12,13 +12,15 @@ use crate::prefs::{Pose, PrefsFile};
 
 /// Turn privacy mode on or off, move the lens, and remember both. The mode
 /// changes even if saving fails (the error says it won't survive a restart).
-pub fn set(cam: &mut PanV3, prefs: &mut PrefsFile, on: bool) -> std::io::Result<()> {
+/// `home_pose` overrides the current motor position when turning privacy on
+/// while motion tracking has temporarily displaced the camera.
+pub fn set(cam: &mut PanV3, prefs: &mut PrefsFile, on: bool, home_pose: Option<Pose>) -> std::io::Result<()> {
     if prefs.prefs.privacy == on {
         return Ok(());
     }
     prefs.prefs.privacy = on;
     if on {
-        remember(cam, prefs);
+        remember(cam, prefs, home_pose);
         hide(cam);
     } else if let (Some(back), Some(p)) = (prefs.prefs.privacy_return.take(), cam.ptz()) {
         prefs.prefs.pose = Some(back);
@@ -36,7 +38,7 @@ pub fn set(cam: &mut PanV3, prefs: &mut PrefsFile, on: bool) -> std::io::Result<
 pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
     let save = if prefs.prefs.privacy {
         log::info!("privacy: on (kept from before the restart)");
-        let noted = prefs.prefs.privacy_return.is_none() && remember(cam, prefs);
+        let noted = prefs.prefs.privacy_return.is_none() && remember(cam, prefs, None);
         hide(cam);
         noted
     } else if let Some(back) = prefs.prefs.privacy_return.take() {
@@ -68,12 +70,15 @@ pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
 
 /// Note where the lens looks, unless it is already turned away (keeps the
 /// pose from before). Whether it noted one.
-fn remember(cam: &mut PanV3, prefs: &mut PrefsFile) -> bool {
-    let at = cam
-        .ptz()
-        .and_then(|p| p.position().ok())
+fn remember(cam: &mut PanV3, prefs: &mut PrefsFile, home_pose: Option<Pose>) -> bool {
+    let at = home_pose
         .filter(|a| a.tilt > 0)
-        .map(|a| Pose { pan: a.pan, tilt: a.tilt })
+        .or_else(|| {
+            cam.ptz()
+                .and_then(|p| p.position().ok())
+                .filter(|a| a.tilt > 0)
+                .map(|a| Pose { pan: a.pan, tilt: a.tilt })
+        })
         .or(prefs.prefs.pose);
     if let Some(at) = at {
         prefs.prefs.privacy_return = Some(at);
