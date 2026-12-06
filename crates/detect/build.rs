@@ -24,10 +24,13 @@ fn main() {
         .unwrap_or_else(|_| root.join(".sdk/ncnn"));
     let ncnn_inc = ncnn_dir.join("include");
     let ncnn_lib = ncnn_dir.join("lib");
+    let lib_file = ncnn_lib.join("libncnn_mxu2.a");
+    println!("cargo:rerun-if-changed={}", lib_file.display());
+    println!("cargo:rerun-if-changed={}", ncnn_inc.join("layer_type_enum.h").display());
     assert!(
-        ncnn_lib.join("libncnn_mxu2.a").exists(),
+        lib_file.exists(),
         "missing {} (run `cargo xtask sdk`)",
-        ncnn_lib.join("libncnn_mxu2.a").display()
+        lib_file.display()
     );
 
     let gxx = root.join(

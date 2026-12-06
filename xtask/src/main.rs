@@ -250,10 +250,11 @@ fn build_ncnn_mxu2() {
         shim_dir.display()
     );
     let keep_layers = [
-        "binaryop", "cast", "concat", "convolution", "convolutiondepthwise",
-        "dequantize", "gemm", "input", "interp", "matmul", "packing", "padding",
-        "permute", "pooling", "quantize", "requantize", "reshape", "scale",
-        "slice", "softmax", "split", "swish",
+        "bias", "binaryop", "cast", "clip", "concat", "convolution",
+        "convolutiondepthwise", "dequantize", "flatten", "gemm",
+        "innerproduct", "input", "interp", "matmul", "noop", "packing",
+        "padding", "permute", "pooling", "quantize", "relu", "requantize",
+        "reshape", "scale", "sigmoid", "slice", "softmax", "split", "swish",
     ];
     let base_args = |extra: &[String]| {
         let mut a = vec![
