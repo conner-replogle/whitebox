@@ -112,7 +112,7 @@ public actor HubClient {
             }
             if Date().timeIntervalSince(started) > 60 { backoff = 1 }
             let delay = backoff
-            let sleep = Task { try? await Task.sleep(for: .seconds(delay)) }
+            let sleep = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(delay)) }
             backoffSleep = sleep
             await sleep.value
             if backoffSleep == sleep { backoffSleep = nil }
