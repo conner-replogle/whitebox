@@ -793,20 +793,32 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
             }
         }
 
-        // 10. Thumbnails: take them (never in setup mode), keep them with the
-        //     recording, hand the motion one to the alerts; send viewers theirs.
+        // 10. Thumbnails: take them (never in setup mode or privacy), keep them
+        //     with the recording and in RAM for instant camera-list previews,
+        //     hand the motion one to alerts; send viewers theirs.
         if let Some(c) = capture.as_mut() {
-            c.tick(now, cam.motion(), !setup.active() && !private, rec_now.is_some(), &mut taken);
+            let allow_capture = !setup.active() && !private;
+            c.tick(now, cam.motion(), allow_capture, allow_capture, &mut taken);
             for t in taken.drain(..) {
                 match t {
                     Taken::Periodic(jpeg) => {
+                        let ts = now_ms();
+                        if let Some(srv) = &thumb_server {
+                            srv.note_latest(ts, jpeg.clone());
+                        }
                         if let Some(r) = rec_now {
-                            r.thumbnail(now_ms(), 0, jpeg);
+                            r.thumbnail(ts, 0, jpeg);
                         }
                     }
                     Taken::Motion { at_ms, jpeg } => {
-                        if let (Some(r), Some(j)) = (rec_now, jpeg.as_ref()) {
-                            r.thumbnail(now_ms(), wb_media::thumbs::MOTION, j.clone());
+                        if let Some(j) = jpeg.as_ref() {
+                            let ts = now_ms();
+                            if let Some(srv) = &thumb_server {
+                                srv.note_latest(ts, j.clone());
+                            }
+                            if let Some(r) = rec_now {
+                                r.thumbnail(ts, wb_media::thumbs::MOTION, j.clone());
+                            }
                         }
                         if detector.as_mut().map_or(true, |d| d.request_alert_check(now, at_ms)) {
                             let labels = detector.as_ref().map_or_else(Vec::new, |d| d.confirmed());
