@@ -2,7 +2,7 @@
 name = "detect"
 version = "0.1.0"
 edition.workspace = true
-description = "Safe on-camera object detector (FastestDet on MXU2-accelerated ncnn)."
+description = "Safe on-camera object detector (YOLO11n INT8 on MXU2-accelerated ncnn)."
 
 [target.'cfg(target_arch = "mips")'.dependencies]
 log.workspace = true

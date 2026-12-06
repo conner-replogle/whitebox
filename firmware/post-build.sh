@@ -24,11 +24,12 @@ install -D -m 0755 "$ROOT/deploy/thingino/whitebox-supervise" "$TARGET/usr/sbin/
 install -D -m 0755 "$ROOT/deploy/thingino/whitebox-ota-apply" "$TARGET/usr/sbin/whitebox-ota-apply"
 install -D -m 0755 "$ROOT/deploy/thingino/S95whitebox" "$TARGET/etc/init.d/S95whitebox"
 
-# On-camera object detection model (FastestDet, BSD-3-Clause, fetched by `cargo xtask sdk`).
+# On-camera object detection model (YOLO11n INT8, calibrated for color + night IR).
 MODEL_DIR="$ROOT/.sdk/models"
-[ -s "$MODEL_DIR/fastestdet.param" ] && [ -s "$MODEL_DIR/fastestdet.bin" ] || die "FastestDet model missing in $MODEL_DIR (run cargo xtask sdk)"
-install -D -m 0644 "$MODEL_DIR/fastestdet.param" "$TARGET/usr/share/whitebox/fastestdet.param"
-install -D -m 0644 "$MODEL_DIR/fastestdet.bin" "$TARGET/usr/share/whitebox/fastestdet.bin"
+rm -f "$TARGET/usr/share/whitebox/fastestdet.param" "$TARGET/usr/share/whitebox/fastestdet.bin"
+[ -s "$MODEL_DIR/yolo11n_int8.param" ] && [ -s "$MODEL_DIR/yolo11n_int8.bin" ] || die "YOLO11n INT8 model missing in $MODEL_DIR"
+install -D -m 0644 "$MODEL_DIR/yolo11n_int8.param" "$TARGET/usr/share/whitebox/yolo11n_int8.param"
+install -D -m 0644 "$MODEL_DIR/yolo11n_int8.bin" "$TARGET/usr/share/whitebox/yolo11n_int8.bin"
 
 # Defaults; the camera's own files (identity, devices, prefs, token) are
 # created at runtime in the overlay and survive an OTA that keeps /overlay.

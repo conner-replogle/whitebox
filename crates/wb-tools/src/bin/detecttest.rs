@@ -1,6 +1,6 @@
-//! Live object detection diagnostic on FrameSource 1 (640×360 NV12 -> FastestDet).
+//! Live object detection diagnostic on FrameSource 1 (640×360 NV12 -> YOLO11n INT8).
 //!
-//! Usage: `detecttest [frames=10] [param=/usr/share/whitebox/fastestdet.param] [bin=/usr/share/whitebox/fastestdet.bin]`
+//! Usage: `detecttest [frames=10] [param=/usr/share/whitebox/yolo11n_int8.param] [bin=/usr/share/whitebox/yolo11n_int8.bin]`
 use std::path::Path;
 use std::time::Instant;
 
@@ -12,11 +12,11 @@ fn main() {
     let param = args
         .get(1)
         .map(String::as_str)
-        .unwrap_or("/usr/share/whitebox/fastestdet.param");
+        .unwrap_or("/usr/share/whitebox/yolo11n_int8.param");
     let bin = args
         .get(2)
         .map(String::as_str)
-        .unwrap_or("/usr/share/whitebox/fastestdet.bin");
+        .unwrap_or("/usr/share/whitebox/yolo11n_int8.bin");
 
     let mut det = detect::Detector::open(Path::new(param), Path::new(bin), detect::Config::default())
         .unwrap_or_else(|e| {

@@ -57,7 +57,7 @@ pub struct Options {
     pub prefs: PathBuf,
     /// A recording thumbnail this often (`None`: no thumbnails).
     pub thumbs_every: Option<Duration>,
-    /// Directory containing `fastestdet.{param,bin}` (`None`: detection disabled).
+    /// Directory containing `yolo11n_int8.{param,bin}` (`None`: detection disabled).
     pub detect_dir: Option<PathBuf>,
     /// GitHub Releases OTA configuration (`None`: OTA disabled).
     pub ota: Option<OtaConfig>,

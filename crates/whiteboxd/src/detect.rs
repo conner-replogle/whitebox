@@ -1,6 +1,6 @@
 //! Motion-gated on-camera object detection (person / pet / vehicle).
 //!
-//! Runs `detect::Detector` (`FastestDet` over MXU2-accelerated ncnn) on a
+//! Runs `detect::Detector` (`YOLO11n INT8` over MXU2-accelerated ncnn) on a
 //! dedicated low-priority thread (`wb_os::lower_thread_priority`) so live
 //! 30 fps H.264/Opus streaming is never disturbed.
 //!
@@ -22,11 +22,12 @@ use wb_device_t31::PanV3;
 use wb_proto::{DetectClass, MotionBox};
 
 /// How often to snap a frame while motion is active (never overlaps in-flight work).
-const SNAP_EVERY: Duration = Duration::from_millis(750);
+/// Paced at 1 s so ~700 ms YOLO11n INT8 inference always leaves CPU headroom for live video.
+const SNAP_EVERY: Duration = Duration::from_millis(1000);
 /// Keep showing the last detected boxes for this long before falling back to motion boxes.
-const BOX_TTL: Duration = Duration::from_millis(1800);
+const BOX_TTL: Duration = Duration::from_millis(2200);
 /// Single-frame confidence high enough to confirm immediately (no 2nd frame needed).
-const HIGH_CONF: f32 = 0.72;
+const HIGH_CONF: f32 = 0.68;
 
 struct Job {
     event_at_ms: u64,
@@ -200,12 +201,12 @@ pub struct DetectorCtl {
 }
 
 impl DetectorCtl {
-    /// Load the model from `dir` (`fastestdet.param` + `fastestdet.bin`) and
+    /// Load the model from `dir` (`yolo11n_int8.param` + `yolo11n_int8.bin`) and
     /// spawn the low-priority worker thread. Returns `None` if disabled or
     /// unavailable (camera runs motion-only).
     pub fn spawn(dir: &Path) -> Option<Self> {
-        let param = dir.join("fastestdet.param");
-        let bin = dir.join("fastestdet.bin");
+        let param = dir.join("yolo11n_int8.param");
+        let bin = dir.join("yolo11n_int8.bin");
         if !param.exists() || !bin.exists() {
             log::info!(
                 "detect: model files not found in {} (running motion-only)",

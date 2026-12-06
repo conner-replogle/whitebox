@@ -1,4 +1,4 @@
-//! Safe on-camera object detector (FastestDet over MXU2-accelerated ncnn).
+//! Safe on-camera object detector (YOLO11n INT8 over MXU2-accelerated ncnn).
 //!
 //! Maps COCO 80-class detections down to the security-relevant classes
 //! (`Person`, `Pet`, `Vehicle`), applies per-class thresholds and NMS, and
@@ -37,7 +37,7 @@ impl Detection {
 /// Detector configuration and per-class confidence thresholds.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
-    /// Model input width/height (FastestDet default: 352; 256 is faster).
+    /// Model long-side input dimension (YOLO11n default: 320 -> 320×192 for 16:9).
     pub input_size: u32,
     pub person_thresh: f32,
     pub pet_thresh: f32,
@@ -51,10 +51,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            input_size: 352,
-            person_thresh: 0.55,
-            pet_thresh: 0.50,
-            vehicle_thresh: 0.55,
+            input_size: 320,
+            person_thresh: 0.45,
+            pet_thresh: 0.45,
+            vehicle_thresh: 0.50,
             nms_iou: 0.45,
             min_area: 0.002,
         }
@@ -93,7 +93,7 @@ impl fmt::Display for Error {
             Error::Unsupported => write!(f, "object detector is only built for mips camera targets"),
             Error::InvalidPath => write!(f, "model path contains a NUL byte or is not UTF-8"),
             Error::InvalidFrame => write!(f, "invalid NV12 frame size"),
-            Error::LoadFailed => write!(f, "failed to load FastestDet model files"),
+            Error::LoadFailed => write!(f, "failed to load YOLO11n model files"),
             Error::InferenceFailed(c) => write!(f, "detector inference failed ({c})"),
         }
     }
@@ -215,7 +215,7 @@ pub struct Detector {
 unsafe impl Send for Detector {}
 
 impl Detector {
-    /// Load `FastestDet` from `.param` and `.bin` paths.
+    /// Load `YOLO11n INT8` from `.param` and `.bin` paths.
     pub fn open(param: &Path, bin: &Path, cfg: Config) -> Result<Self, Error> {
         #[cfg(target_arch = "mips")]
         {
@@ -230,9 +230,8 @@ impl Detector {
                 return Err(Error::LoadFailed);
             }
             log::info!(
-                "detect: loaded {} ({}x{}, thresholds person={:.2} pet={:.2} vehicle={:.2})",
+                "detect: loaded {} (long-side {}, thresholds person={:.2} pet={:.2} vehicle={:.2})",
                 param.display(),
-                cfg.input_size,
                 cfg.input_size,
                 cfg.person_thresh,
                 cfg.pet_thresh,

@@ -18,7 +18,8 @@ typedef struct {
     float score;
 } wb_raw_det;
 
-/* Open FastestDet from .param and .bin files. Returns NULL on error. */
+/* Open YOLO11n INT8 from .param and .bin files (`input_size`: long-side pixels, e.g. 320 -> 320x192 for 16:9).
+ * Returns NULL on error. */
 wb_detector* wb_detector_open(const char* param_path, const char* bin_path, int input_size);
 
 /* Free detector resources. Safe to pass NULL. */

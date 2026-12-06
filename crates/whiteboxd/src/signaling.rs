@@ -111,7 +111,7 @@ struct PendingAlert {
 
 /// Alerts go out without a picture if none came by then (also covers waiting
 /// for on-camera object classification of the alert frame).
-const ALERT_IMAGE_WAIT: Duration = Duration::from_secs(4);
+const ALERT_IMAGE_WAIT: Duration = Duration::from_secs(5);
 
 fn merge_labels(dst: &mut Vec<DetectClass>, src: &[DetectClass]) {
     for &c in src {

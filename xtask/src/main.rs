@@ -37,7 +37,6 @@ const ROOTFS_PARTITION_KB: u32 = 10240;
 const OTA_REPO: &str = "conner-replogle/whitebox-wyze";
 const HEADERS_REPO: &str = "https://github.com/gtxaspec/ingenic-headers.git";
 const NCNN_REPO: &str = "https://github.com/Tencent/ncnn.git";
-const FASTESTDET_REPO: &str = "https://github.com/dog-qiuqiu/FastestDet.git";
 
 fn main() {
     let root = workspace_root();
@@ -202,26 +201,14 @@ fn sdk(host: &str) {
     if !Path::new(".sdk/ncnn/lib/libncnn_mxu2.a").exists() {
         build_ncnn_mxu2();
     }
-    // 6. FastestDet model weights (BSD-3-Clause, ~492 KB total).
-    if !Path::new(".sdk/models/fastestdet.bin").exists()
-        || !Path::new(".sdk/models/fastestdet.param").exists()
+    // 6. YOLO11n INT8 model weights (~2.6 MB raw, ~1.96 MB xz).
+    if !Path::new(".sdk/models/yolo11n_int8.bin").exists()
+        || !Path::new(".sdk/models/yolo11n_int8.param").exists()
     {
-        println!("[xtask] fetching FastestDet model weights");
-        let tmp = ".sdk/.fastestdet";
-        run("rm", &["-rf", tmp]);
-        run("git", &["clone", "-q", "--depth", "1", FASTESTDET_REPO, tmp]);
-        run("mkdir", &["-p", ".sdk/models"]);
-        std::fs::copy(
-            format!("{tmp}/example/ncnn/FastestDet.param"),
-            ".sdk/models/fastestdet.param",
-        )
-        .expect("copy fastestdet.param");
-        std::fs::copy(
-            format!("{tmp}/example/ncnn/FastestDet.bin"),
-            ".sdk/models/fastestdet.bin",
-        )
-        .expect("copy fastestdet.bin");
-        run("rm", &["-rf", tmp]);
+        eprintln!(
+            "[xtask] warning: .sdk/models/yolo11n_int8.{{param,bin}} missing; \
+             quantize yolo11n.ncnn.{{param,bin}} with ncnn2table + ncnn2int8 into .sdk/models/"
+        );
     }
     println!("[xtask] sdk ready");
 }
@@ -263,9 +250,10 @@ fn build_ncnn_mxu2() {
         shim_dir.display()
     );
     let keep_layers = [
-        "binaryop", "cast", "concat", "convolution", "convolutiondepthwise", "input",
-        "interp", "packing", "padding", "permute", "pooling", "relu", "scale",
-        "shufflechannel", "sigmoid", "slice", "softmax", "split",
+        "binaryop", "cast", "concat", "convolution", "convolutiondepthwise",
+        "dequantize", "gemm", "input", "interp", "matmul", "packing", "padding",
+        "permute", "pooling", "quantize", "requantize", "reshape", "scale",
+        "slice", "softmax", "split", "swish",
     ];
     let base_args = |extra: &[String]| {
         let mut a = vec![
@@ -297,7 +285,7 @@ fn build_ncnn_mxu2() {
             "-DNCNN_DISABLE_RTTI=ON".into(),
             "-DNCNN_DISABLE_EXCEPTION=ON".into(),
             "-DNCNN_BF16=OFF".into(),
-            "-DNCNN_INT8=OFF".into(),
+            "-DNCNN_INT8=ON".into(),
             "-DNCNN_RUNTIME_CPU=OFF".into(),
         ];
         a.extend_from_slice(extra);
@@ -827,12 +815,12 @@ fn install(host: &str) {
     upload(scripts.join("whitebox-supervise").to_str().unwrap(), "/usr/sbin/whitebox-supervise", host);
     upload(scripts.join("S95whitebox").to_str().unwrap(), "/etc/init.d/S95whitebox", host);
     let models = root.join(".sdk/models");
-    if models.join("fastestdet.param").exists() && models.join("fastestdet.bin").exists() {
+    if models.join("yolo11n_int8.param").exists() && models.join("yolo11n_int8.bin").exists() {
         ssh_status(host, "mkdir -p /usr/share/whitebox");
-        upload_data(models.join("fastestdet.param").to_str().unwrap(), "/usr/share/whitebox/fastestdet.param", host);
-        upload_data(models.join("fastestdet.bin").to_str().unwrap(), "/usr/share/whitebox/fastestdet.bin", host);
+        upload_data(models.join("yolo11n_int8.param").to_str().unwrap(), "/usr/share/whitebox/yolo11n_int8.param", host);
+        upload_data(models.join("yolo11n_int8.bin").to_str().unwrap(), "/usr/share/whitebox/yolo11n_int8.bin", host);
     } else {
-        eprintln!("[xtask] warning: .sdk/models/fastestdet.{{param,bin}} missing (run `cargo xtask sdk`)");
+        eprintln!("[xtask] warning: .sdk/models/yolo11n_int8.{{param,bin}} missing");
     }
     ssh_status(
         host,

@@ -149,7 +149,7 @@ impl Settings {
                 prefs: env("WB_PREFS").unwrap_or_else(|| "/etc/whitebox/prefs.json".into()).into(),
                 // Recording thumbnails (scrubbing, motion events, alert pictures); WB_THUMB_SECS=0: off.
                 thumbs_every: Some(num("WB_THUMB_SECS", 10)).filter(|&n| n > 0).map(Duration::from_secs),
-                // On-camera object detection (FastestDet MXU2); WB_DETECT=0: off.
+                // On-camera object detection (YOLO11n INT8 MXU2); WB_DETECT=0: off.
                 detect_dir: on("WB_DETECT", true).then(|| {
                     env("WB_DETECT_MODEL_DIR")
                         .unwrap_or_else(|| "/usr/share/whitebox".into())
