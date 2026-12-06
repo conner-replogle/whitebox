@@ -19,6 +19,12 @@ final class CameraSession: Identifiable {
         case live, playback
     }
 
+    /// A view showing this camera's live video. The stream runs while any
+    /// does; only the camera screen plays sound, talks and plays recordings.
+    enum StreamOwner: Hashable {
+        case screen, grid
+    }
+
     struct Recordings: Equatable {
         var spans: [RecordingSpan]
         var motion: [MotionSpan]
@@ -68,8 +74,8 @@ final class CameraSession: Identifiable {
     private(set) var talking = false
     var soundOn = false {
         didSet {
-            AudioDevice.shared.setWatching(id, wantsStream && soundOn)
-            if !peerStandby { peer?.setSoundOn(soundOn) }
+            AudioDevice.shared.setWatching(id, audible)
+            if !peerStandby { peer?.setSoundOn(audible) }
         }
     }
     private(set) var stats: StreamStats?
@@ -112,7 +118,12 @@ final class CameraSession: Identifiable {
     private var hub: HubClient?
     private var hubTask: Task<Void, Never>?
     private var hubConnected = false
-    private var wantsStream = false
+    private var streamOwners: Set<StreamOwner> = []
+    private var wantsStream: Bool { !streamOwners.isEmpty }
+    /// Sound plays only on the camera screen; grid tiles stay muted.
+    private var audible: Bool { soundOn && streamOwners.contains(.screen) }
+    /// The last live picture seen on the camera screen (downscaled, in memory only).
+    private(set) var lastFrame: (image: UIImage, at: Date)?
     /// True when the active WebRTC peer is in standby (ICE/DTLS/SCTP open, media paused).
     private var peerStandby = false
     /// Learned from `CameraState.standby`: false on older cameras so we don't keep a
@@ -203,12 +214,14 @@ final class CameraSession: Identifiable {
         status = .idle
     }
 
-    /// The camera screen appeared / disappeared.
-    func setWantsStream(_ on: Bool) {
-        wantsStream = on
-        AudioDevice.shared.setWatching(id, on && soundOn)
-        // Its alerts aren't shown as banners while its live view is.
-        if on { Alerts.shared.watching = id } else if Alerts.shared.watching == id { Alerts.shared.watching = nil }
+    /// A view showing the live video appeared / disappeared.
+    func setWantsStream(_ on: Bool, by owner: StreamOwner = .screen) {
+        if on { streamOwners.insert(owner) } else { streamOwners.remove(owner) }
+        AudioDevice.shared.setWatching(id, audible)
+        if owner == .screen {
+            // Its alerts aren't shown as banners while its live view is.
+            if on { Alerts.shared.watching = id } else if Alerts.shared.watching == id { Alerts.shared.watching = nil }
+        }
         if on {
             activate()
             if online == false {
@@ -226,12 +239,35 @@ final class CameraSession: Identifiable {
                     // Already connecting in live mode.
                     if status != .reconnecting { set(.connecting, "Connecting…") }
                 } else {
-                    peer.setSoundOn(soundOn)
+                    peer.setSoundOn(audible)
                 }
             } else {
                 startStreamIfPossible()
             }
+        } else if wantsStream {
+            guard owner == .screen else { return }
+            // The camera screen closed but the grid still shows this camera
+            // live: stop only what belongs to the screen.
+            peer?.setTalking(false)
+            talking = false
+            scrub = nil
+            if !peerStandby { peer?.setSoundOn(audible) }
+            if mode == .playback { goLive() }
         } else {
+            // Save the current live frame before clearing the grabber so the
+            // camera list/grid shows a fresh picture even after brief visits.
+            if status == .live, mode == .live, state?.privacy != true, let snap = grabber.snapshot() {
+                let capturedAt = Date()
+                Task.detached(priority: .utility) {
+                    let small = snap.preparingThumbnail(of: CGSize(width: ThumbStore.tileMaxPx * 2, height: ThumbStore.tileMaxPx * 9 / 8))
+                    await MainActor.run { [weak self] in
+                        guard let self, let small else { return }
+                        if self.lastFrame.map({ capturedAt > $0.at }) ?? true {
+                            self.lastFrame = (small, capturedAt)
+                        }
+                    }
+                }
+            }
             liveTransitionTask?.cancel()
             liveTransitionTask = nil
             retryTask?.cancel()
@@ -401,7 +437,7 @@ final class CameraSession: Identifiable {
                 let ice = try await ICECache.shared.servers(server: paired.server, camera: paired.camera.hubID, keys: keys)
                 guard generation == streamGeneration else { return }
                 let peer = try PeerConnection(iceServers: ice) { [weak self] e in self?.onPeer(e, generation) }
-                peer.setSoundOn(wantsStream ? soundOn : false)
+                peer.setSoundOn(wantsStream ? audible : false)
                 self.peer = peer
                 let sdp = try await peer.makeOffer()
                 guard generation == streamGeneration, let hub else { return }
@@ -409,7 +445,7 @@ final class CameraSession: Identifiable {
                 // the camera while we were gathering, ask for live media right away.
                 let standby = !wantsStream
                 peerStandby = standby
-                peer.setSoundOn(standby ? false : soundOn)
+                peer.setSoundOn(standby ? false : audible)
                 try await hub.send(try channel.seal(.offer(session: session, sdp: sdp, standby: standby)))
                 try await Task.sleep(for: .seconds(10))
                 if generation == streamGeneration, !(self.peer?.hasAnswer ?? true) {
@@ -443,7 +479,7 @@ final class CameraSession: Identifiable {
                     return
                 }
                 self.peerStandby = false
-                self.peer?.setSoundOn(self.soundOn)
+                self.peer?.setSoundOn(self.audible)
                 self.set(.live, nil)
                 self.startStats()
             } catch is CancellationError {
@@ -478,7 +514,7 @@ final class CameraSession: Identifiable {
                 disconnectGraceTask?.cancel()
                 disconnectGraceTask = nil
                 if wantsStream, !peerStandby {
-                    peer.setSoundOn(soundOn)
+                    peer.setSoundOn(audible)
                     set(.live, nil)
                     startStats()
                 }
@@ -535,6 +571,9 @@ final class CameraSession: Identifiable {
             guard !Task.isCancelled, generation == self.streamGeneration, self.controlReady else { return }
             await self.sendPendingName()
             await self.refreshRecordings()
+            if self.thumbnailsReady, self.latestPicture == nil {
+                self.wantLatestThumb()
+            }
             if self.isOwner { _ = try? await self.listDevices() }
         }
     }
@@ -951,6 +990,42 @@ final class CameraSession: Identifiable {
 
     /// A still from the shown stream, rendered off the main thread so taking a
     /// photo never stutters the live video UI.
+    /// Keep what the camera screen shows now, for the camera list.
+    func keepLastFrame() async {
+        let g = grabber
+        let image = await Task.detached(priority: .utility) {
+            g.snapshot()?.preparingThumbnail(of: CGSize(width: ThumbStore.tileMaxPx * 2, height: ThumbStore.tileMaxPx * 9 / 8))
+        }.value
+        if let image { lastFrame = (image, Date()) }
+    }
+
+    /// The newest picture of this camera this iPhone has: the last live
+    /// frame seen here or the newest recording thumbnail.
+    var latestPicture: (image: UIImage, at: Date)? {
+        _ = thumbsVersion
+        let thumb = thumbs.newest.map { ($0.small, Date(timeIntervalSince1970: Double($0.wallMs) / 1000)) }
+        switch (lastFrame, thumb) {
+        case let (f?, t?): return f.at >= t.1 ? f : (image: t.0, at: t.1)
+        case let (f?, nil): return f
+        case let (nil, t?): return (image: t.0, at: t.1)
+        case (nil, nil): return nil
+        }
+    }
+
+    /// Ask the camera for its newest recording thumbnail (camera list).
+    func wantLatestThumb() {
+        let now = UInt64(Date().timeIntervalSince1970 * 1000)
+        var times = [now]
+        // Not recording now: the end of the newest recording instead.
+        if let last = recordings?.spans.max(by: { $0.endMs < $1.endMs })?.endMs, last + Self.latestTolerance < now {
+            times.append(last)
+        }
+        wantThumbs(times, tolerance: Self.latestTolerance, urgent: true)
+    }
+
+    /// The camera's limit (MAX_THUMB_TOLERANCE_MS).
+    private static let latestTolerance: UInt64 = 10 * 60 * 1000
+
     func snapshotAsync() async -> UIImage? {
         let g = grabber
         return await Task.detached(priority: .userInitiated) { g.snapshot() }.value

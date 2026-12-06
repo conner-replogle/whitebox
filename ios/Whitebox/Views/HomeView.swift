@@ -11,28 +11,17 @@ struct HomeView: View {
     @State private var showSettings = false
     @State private var renaming: PairedCamera?
     @State private var removing: PairedCamera?
+    /// Every camera live at once, instead of the list.
+    @AppStorage("homeGrid") private var grid = false
 
     var body: some View {
-        List {
-            ForEach(model.cameras) { cam in
-                if let s = model.session(cam.id) {
-                    NavigationLink(value: cam.id) { CameraRow(session: s) }
-                        .swipeActions {
-                            Button("Remove", role: .destructive) { removing = cam }
-                            if cam.role == .owner {
-                                Button("Rename") { renaming = cam }.tint(.blue)
-                            }
-                        }
-                        .contextMenu {
-                            if cam.role == .owner {
-                                Button { renaming = cam } label: { Label("Rename", systemImage: "pencil") }
-                            }
-                            Button(role: .destructive) { removing = cam } label: { Label("Remove Camera", systemImage: "trash") }
-                        }
-                }
+        Group {
+            if grid {
+                CameraGrid(renaming: $renaming, removing: $removing)
+            } else {
+                cameraList
             }
         }
-        .listStyle(.insetGrouped)
         .navigationTitle("Cameras")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -40,6 +29,10 @@ struct HomeView: View {
                     .accessibilityLabel("Settings")
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { withAnimation { grid.toggle() } } label: {
+                    Image(systemName: grid ? "list.bullet" : "square.grid.2x2")
+                }
+                .accessibilityLabel(grid ? "Show as List" : "Show All Live")
                 Button { showPhotos = true } label: { Image(systemName: "photo.on.rectangle") }
                     .accessibilityLabel("Photos")
                 Menu {
@@ -59,6 +52,68 @@ struct HomeView: View {
         .sheet(isPresented: $showSettings) { SettingsView() }
         .cameraManagement(renaming: $renaming, removing: $removing)
     }
+
+    private var cameraList: some View {
+        List {
+            ForEach(model.cameras) { cam in
+                if let s = model.session(cam.id) {
+                    NavigationLink(value: cam.id) { CameraRow(session: s) }
+                        .swipeActions {
+                            Button("Remove", role: .destructive) { removing = cam }
+                            if cam.role == .owner {
+                                Button("Rename") { renaming = cam }.tint(.blue)
+                            }
+                        }
+                        .contextMenu { CameraMenu(camera: cam, renaming: $renaming, removing: $removing) }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+    }
+}
+
+/// Rename / remove, for a camera's context menu.
+struct CameraMenu: View {
+    let camera: PairedCamera
+    @Binding var renaming: PairedCamera?
+    @Binding var removing: PairedCamera?
+
+    var body: some View {
+        if camera.role == .owner {
+            Button { renaming = camera } label: { Label("Rename", systemImage: "pencil") }
+        }
+        Button(role: .destructive) { removing = camera } label: { Label("Remove Camera", systemImage: "trash") }
+    }
+}
+
+/// The camera's newest picture (last live frame or recording thumbnail),
+/// asked for again every minute while showing.
+struct LatestPicture: View {
+    let session: CameraSession
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.quaternary)
+            if let p = session.latestPicture {
+                Image(uiImage: p.image).resizable().scaledToFill()
+                    .transition(.opacity)
+            } else {
+                Image("Logo").resizable().scaledToFit().frame(height: 22).foregroundStyle(.secondary)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: session.latestPicture?.at)
+        .task(id: session.thumbnailsReady) {
+            while session.thumbnailsReady, !Task.isCancelled {
+                session.wantLatestThumb()
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, session.thumbnailsReady else { break }
+                if session.latestPicture != nil {
+                    try? await Task.sleep(for: .seconds(55))
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
 }
 
 struct CameraRow: View {
@@ -66,15 +121,21 @@ struct CameraRow: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10).fill(.quaternary).frame(width: 44, height: 44)
-                Image("Logo").resizable().scaledToFit().frame(height: 22).foregroundStyle(.primary)
-            }
+            LatestPicture(session: session)
+                .frame(width: 112, height: 63)
+                .clipShape(.rect(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 3) {
                 Text(session.name).font(.headline)
                 HStack(spacing: 6) {
-                    Circle().fill(dotColor).frame(width: 7, height: 7)
-                    Text(statusText).font(.subheadline).foregroundStyle(.secondary)
+                    Circle().fill(session.dotColor).frame(width: 7, height: 7)
+                    Text(session.statusText).font(.subheadline).foregroundStyle(.secondary)
+                }
+                if let at = session.latestPicture?.at {
+                    TimelineView(.periodic(from: .now, by: 30)) { _ in
+                        Text(at, format: .relative(presentation: .named))
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
             Spacer()
@@ -89,22 +150,24 @@ struct CameraRow: View {
         }
         .padding(.vertical, 4)
     }
+}
 
-    private var dotColor: Color {
-        switch session.online {
+extension CameraSession {
+    var dotColor: Color {
+        switch online {
         case true?:
-            if session.state?.privacy == true { .secondary }
-            else { session.motion ? .orange : .green }
+            if state?.privacy == true { .secondary }
+            else { motion ? .orange : .green }
         case false?: .red
         case nil: .gray
         }
     }
 
-    private var statusText: String {
-        switch session.online {
+    var statusText: String {
+        switch online {
         case true?:
-            if session.state?.privacy == true { "Privacy Mode" }
-            else { session.motion ? "Motion now" : "Online" }
+            if state?.privacy == true { "Privacy Mode" }
+            else { motion ? "Motion now" : "Online" }
         case false?: "Offline"
         case nil: "Connecting…"
         }

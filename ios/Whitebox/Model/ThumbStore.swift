@@ -30,6 +30,8 @@ final class ThumbStore {
 
     func isAnswered(_ t: UInt64) -> Bool { answered.contains(t) }
 
+    var newest: Thumb? { sorted.last }
+
     /// A reply arrived (its picture, if any, decoded already). A "none" for a
     /// time in the last two minutes isn't remembered: a picture may still come.
     func add(_ reply: ThumbReply, small: UIImage?, nowMs: UInt64) {

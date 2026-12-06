@@ -64,6 +64,15 @@ struct CameraScreen: View {
         .onAppear { session.setWantsStream(true) }
         // Presenting full screen can report a disappear; the stream must survive it.
         .onDisappear { if !fullscreen { session.setWantsStream(false) } }
+        // What the camera list shows for this camera after leaving.
+        .task(id: session.status == .live && session.mode == .live) {
+            guard session.status == .live, session.mode == .live else { return }
+            try? await Task.sleep(for: .seconds(1))
+            while !Task.isCancelled {
+                await session.keepLastFrame()
+                try? await Task.sleep(for: .seconds(10))
+            }
+        }
         .onChange(of: tab) { _, t in
             if t == .live, session.mode == .playback { session.goLive() }
             if t == .recordings { Task { await session.refreshRecordings() } }
