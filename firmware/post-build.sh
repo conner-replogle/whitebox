@@ -48,14 +48,15 @@ if [ -f "$TARGET/etc/cfg-backup.list" ] && ! grep -q '^/etc/whitebox$' "$TARGET/
 fi
 grep -q '^/etc/whitebox$' "$TARGET/etc/cfg-backup.list" || die "/etc/cfg-backup.list: /etc/whitebox not added"
 
-# Motors: thingino reversed wyze_campan3's gpio_tilt phase order from
-# "59 61 62 63" to "63 62 61 59", which inverted vertical tilt (+tilt went down
-# instead of up, breaking PTZ, motion tracking and privacy mode). Keep the
-# original phase order so +tilt is up and 0 is the bottom/base on every unit.
+# Motors: keep non-inverted tilt phase order on T31 PTZ profiles where upstream
+# reversed "59 61 62 63" to "63 62 61 59" (which inverted vertical tilt,
+# breaking PTZ, motion tracking and privacy mode).
 tjson="$TARGET/etc/thingino.json"
 [ -f "$tjson" ] || die "$tjson missing"
-sed -i 's/"gpio_tilt":[[:space:]]*"63 62 61 59"/"gpio_tilt": "59 61 62 63"/' "$tjson"
-grep -q '"gpio_tilt":[[:space:]]*"59 61 62 63"' "$tjson" || die "$tjson: gpio_tilt is not 59 61 62 63"
+if grep -q '"gpio_tilt":[[:space:]]*"63 62 61 59"' "$tjson"; then
+	sed -i 's/"gpio_tilt":[[:space:]]*"63 62 61 59"/"gpio_tilt": "59 61 62 63"/' "$tjson"
+	grep -q '"gpio_tilt":[[:space:]]*"59 61 62 63"' "$tjson" || die "$tjson: failed to normalize gpio_tilt"
+fi
 
 # Button: a 5 s hold enters whitebox setup mode (thingino: forget Wi-Fi and
 # reboot); the 20 s hold still factory-resets (firstboot -f), which also

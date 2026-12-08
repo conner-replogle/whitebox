@@ -38,10 +38,11 @@ final class CameraSession: Identifiable {
         var positionMs: Double
         var speed: Double
         var paused: Bool
+        var buffering: Bool = false
         var at: Date
 
         func position(at now: Date) -> Double {
-            paused ? positionMs : positionMs + now.timeIntervalSince(at) * 1000 * speed
+            (paused || buffering) ? positionMs : positionMs + now.timeIntervalSince(at) * 1000 * speed
         }
     }
 
@@ -71,11 +72,32 @@ final class CameraSession: Identifiable {
     private var boxesExpiry: Task<Void, Never>?
     private(set) var recordings: Recordings?
     private(set) var playback: Playback?
+    /// Playback speed used for active and upcoming playback sessions (1×, 2×, 4×, 8×).
+    private(set) var playbackSpeed: Double = 1
+    /// Live local SD + cloud R2 usage snapshot from the camera.
+    private(set) var storageStats: StorageStats?
+    /// Authoritative Cloudflare R2 usage across this camera and all paired cameras.
+    private(set) var cloudUsage: CloudUsageResponse?
+    /// Decrypted cloud segment metadata from R2 manifests (available even when camera is offline).
+    private(set) var cloudSegments: [CloudSegmentMeta] = []
+    /// Native E2E-decrypted Cloudflare R2 video/audio player (used for cloud-archived & RAM-spool clips).
+    let cloudPlayer = CloudPlayer()
+    /// True while playing back directly from Cloudflare R2 instead of the camera's SD card.
+    var isCloudPlayback: Bool { mode == .playback && cloudPlayer.isActive }
+    /// Non-nil when the user tapped a push alert and wants immediate playback at this timestamp.
+    private(set) var pendingAlertPlayMs: UInt64?
+    /// Incremented whenever an alert tap requests jumping straight to Recordings.
+    private(set) var alertPlaybackTrigger = 0
+    private var localSpans: [RecordingSpan] = []
     private(set) var talking = false
     var soundOn = false {
         didSet {
             AudioDevice.shared.setWatching(id, audible)
-            if !peerStandby { peer?.setSoundOn(audible) }
+            if isCloudPlayback {
+                cloudPlayer.setMuted(!audible)
+            } else if !peerStandby {
+                peer?.setSoundOn(audible)
+            }
         }
     }
     private(set) var stats: StreamStats?
@@ -113,6 +135,8 @@ final class CameraSession: Identifiable {
 
     private let keys: any DeviceKeys
     private let channel: CameraChannel
+    private let cloudClient: CloudClient
+    private var fetchedCloudThumbs: Set<String> = []
     private let jsonDecoder = JSONDecoder()
     private let jsonEncoder = JSONEncoder()
     private var hub: HubClient?
@@ -154,6 +178,33 @@ final class CameraSession: Identifiable {
         self.keys = keys
         self.cachedHasPTZ = UserDefaults.standard.bool(forKey: Self.ptzCacheKey(paired.id))
         channel = try CameraChannel(keys: keys, camera: paired.camera)
+        guard let sigPub = Data(base64URL: paired.camera.sigPub) else {
+            throw TrustError.encoding("camera sigPub")
+        }
+        cloudClient = CloudClient(
+            server: paired.server,
+            cameraHubID: paired.camera.hubID,
+            cameraSigPub: sigPub,
+            keys: keys
+        )
+        cloudPlayer.onPosition = { [weak self] posMs, speed, paused in
+            guard let self, self.isCloudPlayback else { return }
+            self.playback = Playback(positionMs: posMs, speed: speed, paused: paused, buffering: self.cloudPlayer.isLoading, at: Date())
+        }
+        cloudPlayer.onEnded = { [weak self] in
+            guard let self, self.isCloudPlayback else { return }
+            self.cloudPlayer.stop()
+            self.setMode(.live)
+            if !self.peerStandby { self.peer?.setSoundOn(self.audible) }
+            self.notice = Notice(text: "Reached the end of recordings.", isError: false)
+        }
+        cloudPlayer.onError = { [weak self] err in
+            guard let self else { return }
+            self.cloudPlayer.stop()
+            if self.mode == .playback { self.setMode(.live) }
+            if !self.peerStandby { self.peer?.setSoundOn(self.audible) }
+            self.notice = Notice(text: err, isError: true)
+        }
     }
 
     private static func ptzCacheKey(_ id: String) -> String { "cameraHasPTZ.\(id)" }
@@ -207,6 +258,7 @@ final class CameraSession: Identifiable {
     /// Drop everything (app in the background).
     func deactivate() {
         AudioDevice.shared.setWatching(id, false)
+        cloudPlayer.stop()
         stopStream()
         hubTask?.cancel()
         hubTask = nil
@@ -279,7 +331,9 @@ final class CameraSession: Identifiable {
             statsTask = nil
             peer?.setTalking(false)
             talking = false
+            cloudPlayer.stop()
             mode = .live
+            playSeq &+= 1
             playback = nil
             stats = nil
             scrub = nil
@@ -312,11 +366,13 @@ final class CameraSession: Identifiable {
             if status != .live, wantsStream { set(.connecting, "Connecting…") }
         case .connected:
             hubConnected = true
+            DebugLog.info("hub", "[\(name)] Hub connected")
             sendNotify()
         case .frame(let f):
             onHubFrame(f)
         case .disconnected:
             hubConnected = false
+            DebugLog.warn("hub", "[\(name)] Hub disconnected")
             if wantsStream, status != .live { set(.reconnecting, "Reconnecting…") }
         case .unauthorized:
             // The relay is not trusted: a refusal from it (a wrong clock, a
@@ -534,6 +590,7 @@ final class CameraSession: Identifiable {
         case .gatheringComplete:
             peer.noteGatheringComplete()
         case .connection(let s):
+            DebugLog.info("webrtc", "[\(name)] Peer connection -> \(s)")
             switch s {
             case .connected:
                 disconnectGraceTask?.cancel()
@@ -586,8 +643,16 @@ final class CameraSession: Identifiable {
     private func onControlOpen(_ generation: Int) {
         guard !controlReady else { return }
         controlReady = true
+        DebugLog.info("webrtc", "[\(name)] Control channel open")
         if wantsStream, peerStandby {
             enterLiveFromStandby(generation: generation)
+        }
+        // If the user tapped a push notification while we were connecting, start
+        // playback IMMEDIATELY (the camera now plays live `.wbrec.part` on SD or RAM spool!).
+        if let pending = pendingAlertPlayMs {
+            pendingAlertPlayMs = nil
+            DebugLog.info("alerts", "[\(name)] Executing deferred alert playback at \(pending)")
+            Task { await self.play(at: Double(pending)) }
         }
         stateSyncTask?.cancel()
         stateSyncTask = Task { [weak self] in
@@ -660,6 +725,7 @@ final class CameraSession: Identifiable {
         failWaiting()
         talking = false
         mode = .live
+        playSeq &+= 1
         playback = nil
         stats = nil
         viewers = nil
@@ -721,6 +787,11 @@ final class CameraSession: Identifiable {
         case .otaProgress(let s):
             otaStatus = s
             state?.ota = s
+        case .storageConfig(let cfg):
+            state?.storage = cfg
+        case .storageStats(let stats):
+            storageStats = stats
+            state?.storageStats = stats
         default: break
         }
     }
@@ -798,10 +869,103 @@ final class CameraSession: Identifiable {
     }
 
     func refreshRecordings() async {
-        let to = UInt64(Date().timeIntervalSince1970 * 1000)
-        if case .recordings(let spans, let motion, let now)? = try? await request(.listRecordings(fromMs: to - 86_400_000, toMs: to)) {
-            recordings = Recordings(spans: spans, motion: motion, nowMs: now)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let sinceMs = nowMs > 86_400_000 ? nowMs - 86_400_000 : 0
+
+        var mergedSpans: [RecordingSpan] = []
+        var mergedMotion: [MotionSpan] = []
+        var effectiveNow = nowMs
+
+        if controlReady,
+           case .recordings(let spans, let motion, let camNow)? = try? await request(.listRecordings(fromMs: sinceMs, toMs: nowMs)) {
+            localSpans = spans
+            mergedSpans.append(contentsOf: spans)
+            mergedMotion.append(contentsOf: motion)
+            effectiveNow = camNow
+        } else {
+            localSpans = []
         }
+
+        // Also load E2E encrypted R2 cloud manifests (works even when the camera is offline).
+        if let cloud = try? await cloudClient.loadTimeline(sinceMs: sinceMs) {
+            cloudSegments = cloud.segments
+            for seg in cloud.segments {
+                mergedSpans.append(RecordingSpan(startMs: seg.startMs, endMs: seg.endMs))
+            }
+            for m in cloud.motion {
+                let classes = m.labels.compactMap { DetectClass(rawValue: $0) }
+                let exists = mergedMotion.contains { abs(Int64($0.startMs) - Int64(m.startMs)) < 2_000 }
+                if !exists {
+                    mergedMotion.append(MotionSpan(startMs: m.startMs, endMs: m.endMs, peakPermille: m.peak, labels: classes))
+                }
+            }
+        }
+
+        if !mergedSpans.isEmpty || !mergedMotion.isEmpty {
+            mergedSpans.sort { $0.startMs < $1.startMs }
+            var coalesced: [RecordingSpan] = []
+            for s in mergedSpans {
+                if let last = coalesced.last, s.startMs <= last.endMs + 3_000 {
+                    coalesced[coalesced.count - 1].endMs = max(last.endMs, s.endMs)
+                } else {
+                    coalesced.append(s)
+                }
+            }
+            mergedMotion.sort { $0.startMs < $1.startMs }
+            // Group continuous / nearby motion of the same kind (<= 2 min gap) so
+            // sitting in front of the camera appears as one clean span on both the
+            // timeline and the Motion list instead of flooding with dozens of short clips.
+            var groupedMotion: [MotionSpan] = []
+            for m in mergedMotion {
+                if let last = groupedMotion.last {
+                    let prevLabels = Set(last.labels.filter { $0 != .unknown })
+                    let nextLabels = Set(m.labels.filter { $0 != .unknown })
+                    let compatible = prevLabels.isEmpty || nextLabels.isEmpty || !prevLabels.isDisjoint(with: nextLabels)
+                    if m.startMs <= last.endMs + 120_000 && compatible {
+                        var combined = last
+                        combined.endMs = max(last.endMs, m.endMs)
+                        combined.peakPermille = max(last.peakPermille, m.peakPermille)
+                        let mergedSet = prevLabels.union(nextLabels)
+                        combined.labels = DetectClass.choices.filter { mergedSet.contains($0) }
+                        groupedMotion[groupedMotion.count - 1] = combined
+                        continue
+                    }
+                }
+                groupedMotion.append(m)
+            }
+            recordings = Recordings(spans: coalesced, motion: groupedMotion, nowMs: effectiveNow)
+        }
+    }
+
+    /// Update configurable smart local retention & E2E cloud backup settings (owner only).
+    func setStorageConfig(_ config: StorageConfig) async -> Bool {
+        let before = state?.storage
+        state?.storage = config
+        if await run(.setStorageConfig(config)) != nil {
+            await refreshStorageStats()
+            await refreshCloudUsage()
+            return true
+        }
+        state?.storage = before
+        return false
+    }
+
+    func refreshStorageStats() async {
+        if controlReady, case .storageStats(let stats)? = try? await request(.getStorageStats) {
+            storageStats = stats
+            state?.storageStats = stats
+        }
+    }
+
+    /// Fetch authoritative Cloudflare R2 storage usage (this camera + user's total across all cameras).
+    func refreshCloudUsage() async {
+        if let u = try? await cloudClient.fetchUsage() {
+            cloudUsage = u
+        }
+    }
+
+    func pinSegment(startMs: UInt64, pinned: Bool) {
+        Task { _ = await run(.pinSegment(startMs: startMs, pinned: pinned)) }
     }
 
     // MARK: thumbnails
@@ -811,10 +975,38 @@ final class CameraSession: Identifiable {
     /// request replaces the camera's queue for us, so it repeats what is
     /// still unanswered.
     func wantThumbs(_ times: [UInt64], tolerance: UInt64, urgent: Bool = false) {
-        guard thumbnailsReady else { return }
+        // Load encrypted .wbthm files from R2 for any timestamp not backed by local SD
+        // (e.g. RAM-spool cameras without an SD card, cloud-archived spans, or offline cameras).
+        var localTimes: [UInt64] = []
+        var cloudKeys: Set<String> = []
+        for t in times {
+            let onLocal = thumbnailsReady && hasLocalCoverage(at: t, marginMs: tolerance)
+            if onLocal {
+                localTimes.append(t)
+            } else if let key = cloudSegments.first(where: { $0.startMs <= t + tolerance && $0.endMs + tolerance >= t })?.thmKey {
+                if !fetchedCloudThumbs.contains(key) {
+                    cloudKeys.insert(key)
+                }
+            } else if thumbnailsReady {
+                localTimes.append(t)
+            }
+        }
+        for key in cloudKeys.prefix(4) {
+            fetchedCloudThumbs.insert(key)
+            Task { [weak self] in
+                guard let self, let entries = try? await cloudClient.fetchThumbnails(thmKey: key) else { return }
+                for e in entries {
+                    if let small = await ThumbStore.decode(e.jpeg) {
+                        thumbs.addCloud(wallMs: e.wallMs, motion: e.motion, jpeg: e.jpeg, small: small)
+                    }
+                }
+                scheduleThumbsRedraw()
+            }
+        }
+        guard thumbnailsReady, !localTimes.isEmpty else { return }
         let now = Date()
         thumbWants.removeAll { now.timeIntervalSince($0.at) > 10 }
-        let new = times.filter { t in !thumbs.isAnswered(t) && !thumbWants.contains { $0.t == t } }
+        let new = localTimes.filter { t in !thumbs.isAnswered(t) && !thumbWants.contains { $0.t == t } }
         guard !new.isEmpty else { return }
         let items = new.map { (t: $0, tolerance: tolerance, at: now) }
         thumbWants = urgent ? items + thumbWants : thumbWants + items
@@ -949,16 +1141,128 @@ final class CameraSession: Identifiable {
         }
     }
 
-    func play(at ms: Double) async {
-        let start = UInt64(max(0, ms))
-        let speed = playback?.speed ?? 1
-        if await run(.play(startMs: start, speed: speed)) != nil {
-            setMode(.playback, Playback(positionMs: Double(start), speed: speed, paused: false, at: Date()))
+    private var playSeq = 0
+
+    private func hasLocalCoverage(at ms: UInt64, marginMs: UInt64 = 5_000) -> Bool {
+        localSpans.contains { s in
+            let lo = s.startMs > marginMs ? s.startMs - marginMs : 0
+            return ms >= lo && ms <= s.endMs + marginMs
         }
+    }
+
+    private func hasCloudCoverage(at ms: UInt64, marginMs: UInt64 = 10_000) -> Bool {
+        cloudSegments.contains { s in
+            let lo = s.startMs > marginMs ? s.startMs - marginMs : 0
+            return ms >= lo && ms <= s.endMs + marginMs
+        }
+    }
+
+    /// Play a recording at `ms`.
+    ///
+    /// Routing rule for cameras with both SD card and Cloudflare R2 cloud backup:
+    /// - Segments already uploaded to R2 play directly from Cloud (`CloudPlayer`):
+    ///   $0 TURN relay, $0 R2 egress, zero camera CPU/Wi-Fi load, and works offline.
+    /// - Recent segments not yet in R2 (last 0–60 s) or non-cloud clips play from
+    ///   the camera's local SD card over WebRTC.
+    /// - If a camera returns `NotFound` (e.g. RAM-spool camera or evicted from SD),
+    ///   we transparently fall back to Cloud playback.
+    /// Called when the user taps a push alert: immediately jumps to Recordings and
+    /// plays from 3 s before the alert timestamp (using the camera's live `.wbrec.part`
+    /// on SD/RAM spool for brand-new alerts, or R2 `CloudPlayer` for already-archived ones).
+    func requestAlertPlayback(at alertAtMs: UInt64) {
+        let target = alertAtMs > 3_000 ? alertAtMs - 3_000 : alertAtMs
+        alertPlaybackTrigger &+= 1
+        DebugLog.info("alerts", "[\(name)] Requesting instant alert playback at \(target) (controlReady=\(controlReady))")
+        if controlReady || hasCloudCoverage(at: target) {
+            pendingAlertPlayMs = nil
+            Task {
+                await play(at: Double(target))
+                await refreshRecordings()
+            }
+            return
+        }
+        pendingAlertPlayMs = target
+        // In parallel with WebRTC connecting, check R2 cloud manifests right away so
+        // older alerts (or offline cameras) start playing immediately via CloudPlayer!
+        Task { [weak self] in
+            guard let self else { return }
+            await self.refreshRecordings()
+            if self.pendingAlertPlayMs == target, self.hasCloudCoverage(at: target) {
+                self.pendingAlertPlayMs = nil
+                await self.play(at: Double(target))
+            }
+        }
+    }
+
+    func play(at ms: Double) async {
+        playSeq &+= 1
+        let seq = playSeq
+        let start = UInt64(max(0, ms))
+        let speed = playback?.speed ?? playbackSpeed
+
+        // Prefer Cloudflare R2 whenever the segment is already archived in cloud.
+        if hasCloudCoverage(at: start) {
+            DebugLog.info("playback", "[\(name)] Playing from Cloud R2 at \(start) (\(speed)x)")
+            if controlReady, mode == .playback, !isCloudPlayback {
+                _ = try? await request(.live)
+            }
+            guard seq == playSeq else { return }
+            peer?.setSoundOn(false)
+            setMode(.playback, Playback(positionMs: Double(start), speed: speed, paused: false, buffering: true, at: Date()))
+            cloudPlayer.start(
+                client: cloudClient,
+                segments: cloudSegments,
+                at: start,
+                speed: speed,
+                muted: !audible
+            )
+            return
+        }
+
+        // Otherwise play from the camera (live `.wbrec.part` on SD/RAM spool or completed SD segments).
+        cloudPlayer.stop()
+        if controlReady {
+            DebugLog.info("playback", "[\(name)] Requesting camera playback at \(start) (\(speed)x)")
+            do {
+                _ = try await request(.play(startMs: start, speed: speed))
+                guard seq == playSeq else { return }
+                if !peerStandby { peer?.setSoundOn(audible) }
+                setMode(.playback, Playback(positionMs: Double(start), speed: speed, paused: false, at: Date()))
+                return
+            } catch {
+                guard seq == playSeq else { return }
+                DebugLog.warn("playback", "[\(name)] Camera play failed (\(error.localizedDescription)); checking Cloud R2")
+                // Refresh cloud timeline once in case the clip was just uploaded from RAM spool.
+                await refreshRecordings()
+                guard seq == playSeq else { return }
+                if hasCloudCoverage(at: start) {
+                    DebugLog.info("playback", "[\(name)] Falling back to Cloud R2 at \(start)")
+                    peer?.setSoundOn(false)
+                    setMode(.playback, Playback(positionMs: Double(start), speed: speed, paused: false, at: Date()))
+                    cloudPlayer.start(
+                        client: cloudClient,
+                        segments: cloudSegments,
+                        at: start,
+                        speed: speed,
+                        muted: !audible
+                    )
+                    return
+                }
+                notice = Notice(text: error.localizedDescription, isError: true)
+                return
+            }
+        }
+
+        DebugLog.warn("playback", "[\(name)] No local or cloud recording at \(start)")
+        notice = Notice(text: "No recording at that time.", isError: true)
     }
 
     func togglePause() {
         guard let p = playback else { return }
+        if isCloudPlayback {
+            cloudPlayer.setPaused(!p.paused)
+            return
+        }
         Task {
             if await run(p.paused ? .resume : .pause) != nil, let now = playback {
                 playback = Playback(positionMs: now.position(at: Date()), speed: now.speed, paused: !p.paused, at: Date())
@@ -967,6 +1271,12 @@ final class CameraSession: Identifiable {
     }
 
     func setSpeed(_ speed: Double) {
+        playbackSpeed = speed
+        guard mode == .playback else { return }
+        if isCloudPlayback {
+            cloudPlayer.setSpeed(speed)
+            return
+        }
         Task {
             if await run(.setSpeed(speed)) != nil, let now = playback {
                 playback = Playback(positionMs: now.position(at: Date()), speed: speed, paused: now.paused, at: Date())
@@ -975,9 +1285,18 @@ final class CameraSession: Identifiable {
     }
 
     func goLive() {
+        playSeq &+= 1
+        let seq = playSeq
+        let wasCloud = isCloudPlayback
+        cloudPlayer.stop()
+        if wasCloud {
+            setMode(.live)
+            if !peerStandby { peer?.setSoundOn(audible) }
+            return
+        }
         Task {
             _ = try? await request(.live)
-            setMode(.live)
+            if seq == playSeq { setMode(.live) }
         }
     }
 

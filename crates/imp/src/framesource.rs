@@ -13,7 +13,7 @@ pub struct FrameSourceConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Sensor size (the scaler input). Usually 1920×1080 on the Pan v3.
+    /// Sensor size (the scaler input). Usually 1920×1080 on 1080p T31 sensors.
     pub sensor_width: u32,
     pub sensor_height: u32,
     /// Video buffers in the channel pool. raptor uses 3; 2 saves rmem.

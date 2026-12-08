@@ -194,8 +194,8 @@ public struct SecureEnclaveKeys: DeviceKeys, @unchecked Sendable {
 // MARK: - Hub auth
 
 public enum HubAuth {
-    /// What a token is for (`p`): the WebSocket or TURN credentials.
-    public enum Purpose: String, Sendable { case ws, ice }
+    /// What a token is for (`p`): the WebSocket, TURN credentials, or E2E cloud storage.
+    public enum Purpose: String, Sendable { case ws, ice, cloud }
 
     private struct Payload: Encodable {
         let d: String, t: UInt64, c: String, p: String, n: String

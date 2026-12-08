@@ -1,4 +1,4 @@
-//! Bring-up test through the abstraction: open the Pan v3 as a wb-core
+//! Bring-up test through the abstraction: open a T31 camera as a wb-core
 //! device, pull frames zero-copy via `VideoSource`, write Annex-B H.264, and
 //! (with --night) flip night vision on mid-capture and off again, logging
 //! the light level, so the ISP/IR-cut/illuminator path is visible in the file.
@@ -9,7 +9,7 @@ use std::io::Write;
 use std::time::Instant;
 
 use wb_core::{DayNight, EncodedFrame, NightVision, Snapshot, VideoSource};
-use wb_device_t31::{Config, PanV3, VideoSettings};
+use wb_device_t31::{Config, T31Camera, VideoSettings};
 
 fn main() {
     wb_core::logger::init();
@@ -28,7 +28,7 @@ fn main() {
 }
 
 fn run(out: &str, frames: u32, night: bool) -> wb_core::Result<()> {
-    let mut cam = PanV3::open(&Config {
+    let mut cam = T31Camera::open(&Config {
         video: Some(VideoSettings::h264_1080p(30, 2000)),
         ptz: false,
         night_vision: night,

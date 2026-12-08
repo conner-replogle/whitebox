@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use str0m::media::{Frequency, MediaTime};
@@ -19,14 +20,15 @@ use wb_core::{
     AudioSink, AudioSource, AutoDayNight, AutoDayNightConfig, DayNight, EncodedFrame, MotionTransition, NightVision,
     PcmFrame, Ptz, Result, VideoSource,
 };
-use wb_device_t31::PanV3;
-use wb_media::{now_ms, MediaFrame, MotionBookmark, Recorder};
+use wb_device_t31::T31Camera;
+use wb_media::{now_ms, CloudState, MediaFrame, MotionBookmark, Recorder, RecordingKeyring};
 use wb_os::PollFd;
 use wb_proto::{
-    CameraEvent, CameraState, ControlFrame, ControlMsg, DetectClass, ErrorCode, MotionSpan, NightMode, OtaStatus,
-    PtzState, RecordingSpan,
+    CameraEvent, CameraState, CloudMode, ControlFrame, ControlMsg, DetectClass, ErrorCode, MotionSpan, NightMode,
+    OtaStatus, PtzState, RecordingSpan, StorageConfig,
 };
 
+use crate::cloud::{local_retention_policy, CloudSync};
 use crate::detect::DetectorCtl;
 use crate::motion::MotionCtl;
 use crate::ota::OtaConfig;
@@ -49,8 +51,12 @@ pub struct Options {
     pub stun_server: String,
     /// Recording store, if recording is enabled.
     pub rec_dir: Option<PathBuf>,
-    /// The key recordings are sealed with.
-    pub rec_key: Option<wb_media::RecordingKey>,
+    /// Epoch keyring recordings are sealed with.
+    pub rec_keyring: Option<Arc<Mutex<RecordingKeyring>>>,
+    /// Configured local SD budget in bytes (`u64::MAX` = whole card minus min_free).
+    pub rec_max_bytes: u64,
+    /// Initial storage config (prefs merged with optional env overrides).
+    pub initial_storage: StorageConfig,
     /// Exit if the encoder delivers no frame for this long (`None`: never).
     pub stall_after: Option<Duration>,
     /// Settings changed from the app (motion tracking).
@@ -122,7 +128,15 @@ const CLAIM_WAIT: Duration = Duration::from_secs(15 * 60);
 /// so phones sitting on the camera list stay pre-connected without blocking real viewers.
 const MAX_STANDBY_PEERS: usize = 8;
 
-pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recorder>, opts: Options, stop: &AtomicBool) -> Result<()> {
+pub fn run(
+    mut cam: T31Camera,
+    sig: Signaling,
+    trust: SharedTrust,
+    rec: Option<Recorder>,
+    cloud: Option<CloudSync>,
+    opts: Options,
+    stop: &AtomicBool,
+) -> Result<()> {
     // Win the single MIPS core over recording, signaling, playback, thumbs, and IVS.
     wb_os::raise_thread_priority();
 
@@ -187,6 +201,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
 
     let started = Instant::now();
     let mut prefs = PrefsFile::load(&opts.prefs);
+    prefs.prefs.storage = opts.initial_storage.clone();
     if let Some(name) = prefs.prefs.name.as_deref().and_then(|n| wb_proto::check_camera_name(n).ok()) {
         trust.lock().unwrap_or_else(|p| p.into_inner()).set_name(name);
     }
@@ -215,7 +230,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
     let mut taken = Vec::new();
     // Thumbnails for viewers, read off the card on their own thread.
     let thumb_server = match (&opts.rec_dir, opts.thumbs_every) {
-        (Some(dir), Some(_)) => Some(ThumbServer::spawn(dir.clone(), opts.rec_key.clone())?),
+        (Some(dir), Some(_)) => Some(ThumbServer::spawn(dir.clone(), opts.rec_keyring.clone())?),
         _ => None,
     };
     let thumbnails = thumb_server.is_some() && cam.motion().is_some_and(|m| m.has_thumbnails());
@@ -253,7 +268,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
         stats.note_pass(busy_since(pass_start, now, &mut poll_wait));
         pass_start = now;
 
-        // 0. Late results: save what took effect, answer whoever asked.
+        // 0. Late results & cloud upload feedback.
+        if let (Some(c), Some(r)) = (cloud.as_ref(), rec.as_ref()) {
+            c.drain_uploaded(|start_ms| r.mark_cloud_state(start_ms, CloudState::Uploaded));
+        }
         while let Ok(l) = late_rx.try_recv() {
             match l {
                 Late::DevMode(on) => {
@@ -312,8 +330,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         PeerEvent::ControlOpen => {
                             let ctx = Ctx {
                                 rec_dir: opts.rec_dir.as_deref(),
-                                rec_key: opts.rec_key.as_ref(),
+                                rec_keyring: opts.rec_keyring.as_ref(),
+                                rec_max_bytes: opts.rec_max_bytes,
                                 rec: rec.as_ref(),
+                                cloud: cloud.as_ref(),
                                 viewers: ViewerCounts::of(&peers),
                                 recording: rec.is_some(),
                                 thumbs: thumb_server.as_ref().filter(|_| thumbnails),
@@ -332,8 +352,10 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                         PeerEvent::Control(data) => {
                             let ctx = Ctx {
                                 rec_dir: opts.rec_dir.as_deref(),
-                                rec_key: opts.rec_key.as_ref(),
+                                rec_keyring: opts.rec_keyring.as_ref(),
+                                rec_max_bytes: opts.rec_max_bytes,
                                 rec: rec.as_ref(),
+                                cloud: cloud.as_ref(),
                                 viewers: ViewerCounts::of(&peers),
                                 recording: rec.is_some(),
                                 thumbs: thumb_server.as_ref().filter(|_| thumbnails),
@@ -349,6 +371,7 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                             let was_watching = peers[i].watching;
                             let was_private = prefs.prefs.privacy;
                             let was_named = prefs.prefs.name.clone();
+                            let was_storage = prefs.prefs.storage.clone();
                             let mut actions = Vec::new();
                             let replies = control(
                                 &mut cam,
@@ -381,9 +404,35 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                                     }
                                 }
                             }
+                            if prefs.prefs.storage != was_storage {
+                                let sc = prefs.prefs.storage.clone();
+                                if let Some(r) = rec.as_ref() {
+                                    r.set_policy(local_retention_policy(&sc));
+                                    r.set_cloud_active(sc.cloud_enabled && sc.cloud_mode != CloudMode::Off);
+                                }
+                                if let Some(c) = cloud.as_ref() {
+                                    c.update_config(sc.clone());
+                                }
+                                let msg = ControlFrame::new(ControlMsg::StorageConfig { config: sc });
+                                for p in peers.iter_mut() {
+                                    p.send_control(&msg);
+                                }
+                            }
+                            let mut any_revoked = false;
+                            let mut any_published = false;
                             for a in &actions {
-                                if let Action::Revoked(id) = a {
-                                    revoked.push(id.clone());
+                                match a {
+                                    Action::Revoked(id) => {
+                                        revoked.push(id.clone());
+                                        any_revoked = true;
+                                    }
+                                    Action::Publish(_) => any_published = true,
+                                    _ => {}
+                                }
+                            }
+                            if (any_revoked || any_published) && cloud.is_some() {
+                                if let Some(c) = cloud.as_ref() {
+                                    c.on_devices_changed(any_revoked);
                                 }
                             }
                             actions.retain(|a| !matches!(a, Action::Revoked(_) | Action::JoinRequested(_)));
@@ -427,6 +476,9 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                 log::info!("media: viewer {} left ({} remaining)", p.session, peers.len());
             }
             drop_revoked(&mut peers, &revoked);
+            if let Some(c) = cloud.as_ref() {
+                c.set_live_busy(peers.iter().any(|p| p.connected && p.is_streaming()));
+            }
             if want_idr {
                 if let Some(v) = cam.video() {
                     let _ = v.request_keyframe();
@@ -541,7 +593,17 @@ pub fn run(mut cam: PanV3, sig: Signaling, trust: SharedTrust, rec: Option<Recor
                     }
                 }
                 ToMedia::Hangup { device, session } => peers.retain(|p| !(p.session == session && p.device == device)),
-                ToMedia::Revoked(id) => drop_revoked(&mut peers, std::slice::from_ref(&id)),
+                ToMedia::Revoked(id) => {
+                    drop_revoked(&mut peers, std::slice::from_ref(&id));
+                    if let Some(c) = cloud.as_ref() {
+                        c.on_devices_changed(true);
+                    }
+                }
+                ToMedia::DevicesPublished => {
+                    if let Some(c) = cloud.as_ref() {
+                        c.on_devices_changed(false);
+                    }
+                }
                 ToMedia::JoinRequested(request) => {
                     let t = trust.lock().unwrap_or_else(|p| p.into_inner());
                     let msg = ControlFrame::new(ControlMsg::JoinRequest { request });
@@ -1138,7 +1200,7 @@ fn on_motion(
 
 /// After privacy mode turned on or off: night lights, the tracker (the motor
 /// just moved), and every viewer told.
-fn privacy_changed(on: bool, cam: &mut PanV3, night_mode: NightMode, auto: &mut AutoDayNight, motion: &mut MotionCtl, peers: &mut [Peer]) {
+fn privacy_changed(on: bool, cam: &mut T31Camera, night_mode: NightMode, auto: &mut AutoDayNight, motion: &mut MotionCtl, peers: &mut [Peer]) {
     if let Some(n) = cam.night() {
         let _ = n.set_mode(if night_mode == NightMode::Night && !on { DayNight::Night } else { DayNight::Day });
     }
@@ -1166,8 +1228,10 @@ fn drop_revoked(peers: &mut Vec<Peer>, revoked: &[String]) {
 
 struct Ctx<'a> {
     rec_dir: Option<&'a std::path::Path>,
-    rec_key: Option<&'a wb_media::RecordingKey>,
+    rec_keyring: Option<&'a Arc<Mutex<RecordingKeyring>>>,
+    rec_max_bytes: u64,
     rec: Option<&'a Recorder>,
+    cloud: Option<&'a CloudSync>,
     viewers: ViewerCounts,
     recording: bool,
     /// Serves thumbnails, when recordings have them.
@@ -1222,7 +1286,7 @@ impl ViewerCounts {
 }
 
 fn build_state(
-    cam: &mut PanV3,
+    cam: &mut T31Camera,
     night_mode: NightMode,
     motion: &MotionCtl,
     prefs: &PrefsFile,
@@ -1258,6 +1322,8 @@ fn build_state(
         ota: ctx.ota_status.cloned(),
         standby: true,
         detection: ctx.detection,
+        storage: Some(prefs.prefs.storage.clone()),
+        storage_stats: ctx.cloud.map(|c| c.combined_stats(ctx.rec, ctx.rec_dir, ctx.rec_max_bytes)),
     }
 }
 
@@ -1265,7 +1331,7 @@ fn build_state(
 /// Device-management commands add registry actions to `actions`.
 #[allow(clippy::too_many_arguments)]
 fn control(
-    cam: &mut PanV3,
+    cam: &mut T31Camera,
     peer: &mut Peer,
     night_mode: &mut NightMode,
     auto: &mut AutoDayNight,
@@ -1352,17 +1418,29 @@ fn control(
         ControlMsg::ListRecordings { from_ms, to_ms } => {
             let Some(dir) = ctx.rec_dir else { return fail(ErrorCode::Unavailable, "recording is off".into()) };
             let (lo, hi) = (from_ms.unwrap_or(0), to_ms.unwrap_or(u64::MAX));
-            // Offload SD card reads (events.jsonl, and segment scan if the
-            // recorder cache isn't warm) so opening the timeline never stalls live video.
-            let cached = ctx.rec.and_then(|r| r.cached_segments());
-            let dir = dir.to_path_buf();
+            // Include both SD card and active RAM spool, plus in-progress `.wbrec.part`
+            // segments so the timeline extends right up to this second.
+            let mut dirs = vec![dir.to_path_buf()];
+            if let Some(sp) = ctx.cloud.and_then(|c| c.spool_dir()) {
+                if sp != dir {
+                    dirs.push(sp.to_path_buf());
+                }
+            }
             let late = ctx.late.clone();
             let session = peer.session.clone();
             let _ = std::thread::Builder::new().name("list-rec".into()).spawn(move || {
                 wb_os::lower_thread_priority();
-                let segs = cached.unwrap_or_else(|| wb_media::list_segments(&dir));
+                let now = now_ms();
+                let mut segs = Vec::new();
+                let mut events = Vec::new();
+                for d in &dirs {
+                    segs.extend(wb_media::list_segments_live(d, now));
+                    events.extend(wb_media::list_events(d));
+                }
+                segs.sort_by_key(|s| s.start_ms);
+                events.sort_by_key(|e| e.start);
                 let spans = merge_spans(segs.iter().filter(|s| s.end_ms >= lo && s.start_ms <= hi).map(|s| (s.start_ms, s.end_ms)));
-                let motion = wb_media::list_events(&dir)
+                let motion = events
                     .into_iter()
                     .filter(|e| e.end >= lo && e.start <= hi)
                     .map(|e| MotionSpan {
@@ -1376,7 +1454,7 @@ fn control(
                             .collect(),
                     })
                     .collect();
-                let frame = ControlFrame::reply_to(id, ControlMsg::Recordings { spans, motion, now_ms: now_ms() });
+                let frame = ControlFrame::reply_to(id, ControlMsg::Recordings { spans, motion, now_ms: now });
                 let _ = late.send(Late::Reply { session, frame: Box::new(frame) });
             });
             vec![]
@@ -1395,9 +1473,15 @@ fn control(
                     ),
                 );
             }
-            // Opening and seeking read the SD card: done on the feed's thread. The
-            // ack goes out when it reports Opened (or the error), see the pump.
-            match Feed::start(dir.to_path_buf(), ctx.rec_key.cloned(), start_ms, speed, id) {
+            let mut dirs = vec![dir.to_path_buf()];
+            if let Some(sp) = ctx.cloud.and_then(|c| c.spool_dir()) {
+                if sp != dir {
+                    dirs.push(sp.to_path_buf());
+                }
+            }
+            // Opening and seeking read SD/RAM spool (including live `.wbrec.part`):
+            // done on the feed's thread.
+            match Feed::start(dirs, ctx.rec_keyring.cloned(), start_ms, speed, id) {
                 Ok(feed) => {
                     log::info!("peer {}: playback from {start_ms} at {speed}x", peer.session);
                     peer.playback = Some(feed); // replaces (ends) any previous playback
@@ -1534,6 +1618,47 @@ fn control(
                 let _ = late.send(Late::Reply { session, frame: Box::new(frame) });
             });
             Vec::new()
+        }
+        ControlMsg::SetStorageConfig { config } => {
+            let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);
+            if !owner {
+                return fail(ErrorCode::Unauthorized, "only an owner device can change storage settings".into());
+            }
+            if config.hot_reserve_pct > 80 {
+                return fail(ErrorCode::BadRequest, "hot_reserve_pct must be <= 80".into());
+            }
+            if config.cloud_max_mb < 64 {
+                return fail(ErrorCode::BadRequest, "cloud_max_mb must be at least 64 MB".into());
+            }
+            prefs.prefs.storage = config;
+            prefs.save().map_or_else(|e| fail(ErrorCode::Internal, format!("saving storage config: {e}")), |_| ok())
+        }
+        ControlMsg::GetStorageStats => {
+            let stats = match ctx.cloud {
+                Some(c) => c.combined_stats(ctx.rec, ctx.rec_dir, ctx.rec_max_bytes),
+                None => {
+                    let local = ctx.rec.map(|r| r.storage_breakdown()).unwrap_or_default();
+                    let free = ctx.rec_dir.and_then(|d| wb_os::fs_space(d).ok().map(|s| s.avail));
+                    wb_proto::StorageStats {
+                        local_used_bytes: local.total_bytes,
+                        local_budget_bytes: ctx.rec_max_bytes,
+                        local_free_bytes: free,
+                        local_segments: local.segments,
+                        local_oldest_ms: local.oldest_ms,
+                        local_newest_ms: local.newest_ms,
+                        local_idle_bytes: local.idle_bytes,
+                        local_motion_bytes: local.motion_bytes,
+                        local_object_bytes: local.object_bytes,
+                        ..Default::default()
+                    }
+                }
+            };
+            vec![ControlFrame::reply_to(id, ControlMsg::StorageStats { stats })]
+        }
+        ControlMsg::PinSegment { start_ms, pinned } => {
+            let Some(r) = ctx.rec else { return fail(ErrorCode::Unavailable, "recording is off".into()) };
+            r.set_pinned(start_ms, pinned);
+            ok()
         }
         ControlMsg::StartUpdate { tag } => {
             let owner = trust.lock().unwrap_or_else(|p| p.into_inner()).role(&peer.device) == Some(wb_proto::DeviceRole::Owner);

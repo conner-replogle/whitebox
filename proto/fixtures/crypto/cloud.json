@@ -1,0 +1,70 @@
+{
+  "camera": {
+    "sig_priv": "mQ6yla4cPzyFd-xVOHbWJFDAMAfMw6_G74-83xWFPio",
+    "kem_priv": "oFE_zEoypIF-lCXGlzYIxDElAbuB5MvzguB3Dgfc2mk",
+    "sig_pub": "BDgL0r05fxrfRX997pEhGAynb56_LXmxbcKHGpdDlf9QjzXHuU4Bp2mnacgEPKgVhxi4ckIIfBVCqhn8bIS_MD8",
+    "kem_pub": "BPBaEqThQIP3uphY0AblYSiFiHOu0AgPi8-zOs6mowMjolq3PtU9GP-B9X7ohIVAXD3x5FPG6FnhzJMhHoIbdPA",
+    "id": "nuCrdpY25nfMZLID6cn37Q"
+  },
+  "device": {
+    "sig_priv": "iM8DelWLG7sF22JtynWWCeXyR0mpjxwMrzI0NZoWR14",
+    "kem_priv": "2kDROpxT1ndfL8w3B-GlwvrmrUJe0SKWGa3i7qwg2iY",
+    "sig_pub": "BHf8jrnGTxLLQrkwvV9OkxldGnAanUzRG5SITNZ-mlxlFaVf2eW8JpJkXf5BZAw_SzCAExCsIwYLUpJDrqAOy5o",
+    "kem_pub": "BHrpDGUBcRdc81PJaurIcYFqIZS71D7o-gv7lAcriv6hSmujgqdWLnndOjFaaByQPxTsWNfihjOSoDX6uCFrMIE",
+    "id": "Xn48IowshJRGttp1BqiXbg"
+  },
+  "epoch": 1,
+  "epoch_key": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c",
+  "nonce": "MzMzMzMzMzMzMzMz",
+  "keyring": {
+    "v": 1,
+    "camera": "nuCrdpY25nfMZLID6cn37Q",
+    "updated_ms": 1764547200000,
+    "current_epoch": 1,
+    "entries": [
+      {
+        "device": "Xn48IowshJRGttp1BqiXbg",
+        "enc": "BB6_5_dlE8dUyUYUyguW2w1OnmTgziZ1qF_7Pmu74Rb4e3QFwg3l845Nq565wyYpSLZrVblqzF5NYa2ht221qnw",
+        "ct": "_MgQKLCcSKMmDbfyYMlxzeiYUfoXIcdu8A9FcYlQhHBjHtArGrUw6qvBhK5QmzBWoMgDyi7oxSXbdHCuiOalHvi5kem180hx0GV8JP47bnBc5PyDHfu06h2ngl0fGk5emUKVHuK4JB7-uvGIZxJnJ9X_plZY1UgTZPY2y6Rp_YnalU0_yzqT6i9Q8zsRNsCe2KDFHUbz-nHAGRfNF4eVwKEeBIKFedjTu2LRGWtr6UzsmtghUGMa5ittFbyrJ4UX7yRb9bee-4KgjtIzhDEQS1vm16qDv0t3MPD8HaYuuUkrozTqK8QbLuEkfkuVz5udAdEuPrL0z0Cs3p976FSjbdAqeauDujG6TJjhUUtR_LdswXB0eUCoBtc6Rf2V-Tbd"
+      }
+    ],
+    "sig": "oqQipGsmXIBE2qJesB36vsba2PfVH_GL_al6cyM-vIhzDHaMPO3mLA0wFRpowrsseIFBLVkSKKDpxOiZqZHc9w"
+  },
+  "manifest": {
+    "bucket": 490152,
+    "updated_ms": 1764547260000,
+    "segments": [
+      {
+        "start_ms": 1764547200000,
+        "end_ms": 1764547260000,
+        "bytes": 15000000,
+        "idx_bytes": 512,
+        "thm_bytes": 180000,
+        "epoch": 1,
+        "class": "person",
+        "seg_key": "segs/490152/1764547200000-1764547260000.wbrec",
+        "idx_key": "segs/490152/1764547200000.wbidx",
+        "thm_key": "segs/490152/1764547200000.wbthm"
+      }
+    ],
+    "motion": [
+      {
+        "start_ms": 1764547210000,
+        "end_ms": 1764547225000,
+        "peak": 310,
+        "labels": [
+          "person"
+        ]
+      }
+    ]
+  },
+  "envelope": {
+    "v": 1,
+    "camera": "nuCrdpY25nfMZLID6cn37Q",
+    "bucket": 490152,
+    "epoch": 1,
+    "updated_ms": 1764547260000,
+    "blob": "MzMzMzMzMzMzMzMzpdC3D2ZCtVC4qOFOdFBxATbngRy9YsM-AThimep_9DPpjFEf7a-gMJyxkiPrrZ4q8db74on8RvCa1oB7khAgRf9J0Y9ZZnnP5KaC6Enc1s0K6q5_Dj3FqC6UrwyhVYb8iybLA6hz5M7vVypJyE1ZPGgZUgT4ebbkvmRz18Co5_W3Fs3oey6fFv8mFgv7GrZRstMuFaOi4WXA8GvmwsCce_U16DxhaC45gtLqpnkHgkB4qFY1y2XssaZf4h-VUc2bSY4XH_uwrSUHudUY0h91pwbvGerMUwmKWgSh9JpW27rBp6dhezV7h9NAlANvWaeCirf1kF6AoVkI0jC4G2xNs9gZjsrcyCKvn9FgEp5qhD5yaUuIHQnDjI8Km9XoZj-XJThueFhfOMwZrQM25llwvtyd1gyLhaap8nOO6SWM6Hh9N3g8xRyWTZYZLoRwfiBI8rJzOaiHpvyqO4tiqOGS9ESlXNVlJuoLnNJ9Cbi3__wZc4isZ10tGITxcu7YQM17GQXQ7iubxtOmk5bndpTWdQy2KaYKN6uW343U9oc0W67wG79kl2ZP1wx0be6u0FaB0dDuOVNLw6k",
+    "sig": "YeUMVUQU1YMboxsTtNijyXI7X4nJT5AAxDSTD9gG_2i9TJZ9fOSdupW1QpnnbjgeS9N285KSwa3xneW3ZpCEiQ"
+  }
+}

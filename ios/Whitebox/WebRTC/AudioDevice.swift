@@ -7,9 +7,12 @@
 //   category. The microphone is never opened.
 // * Recording, only while the app says Talk is held (`setTalk`): WebRTC asks
 //   to record whenever the talk-back channel exists, track or not, so its
-//   request alone never opens the microphone. `.playAndRecord` with voice processing on, so the
-//   camera's audio is cancelled from what we send. Playback goes through the
-//   same engine meanwhile.
+//   request alone never opens the microphone. `.playAndRecord`, playback
+//   going through the same engine meanwhile. No iOS voice processing: turning
+//   it on changes the hardware format, which stops the engine, and rebuilding
+//   turns it on again, so with sound on the microphone never got going.
+//   WebRTC's own echo canceller (fed what we play) takes the camera's audio
+//   out of what we send instead, the same with sound on or off.
 // * When recording stops the engine is rebuilt output-only, which closes the
 //   microphone again.
 //
@@ -212,7 +215,7 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
         }
         do {
             if wantRecord {
-                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
             } else {
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             }
@@ -227,18 +230,11 @@ nonisolated final class AudioDevice: NSObject, RTCAudioDevice, @unchecked Sendab
         let e = AVAudioEngine()
         if wantRecord {
             let input = e.inputNode
-            // Voice processing (AEC) only applies when playout is also running;
-            // enabling it without an output node on iOS can fail to start or stall.
-            if wantPlay {
-                do {
-                    try input.setVoiceProcessingEnabled(true)
-                } catch {
-                    print("whitebox: voice processing: \(error)")
-                }
-            }
             let hw = input.outputFormat(forBus: 0)
             print("whitebox: mic format \(hw)")
             if hw.sampleRate > 0, hw.channelCount > 0, let conv = AVAudioConverter(from: hw, to: format) {
+                // Some routes give more than one input channel: mix them to mono.
+                conv.downmix = true
                 converter = conv
                 recordBlock = delegate.deliverRecordedData
                 input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(hw.sampleRate * Self.ioBuffer), format: hw) { [weak self] buffer, time in

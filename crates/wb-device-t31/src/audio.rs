@@ -41,12 +41,12 @@ impl AudioSettings {
 }
 
 /// The analog microphone.
-pub struct PanV3Mic {
+pub struct T31Mic {
     ai: imp::AudioIn,
     format: AudioFormat,
 }
 
-impl PanV3Mic {
+impl T31Mic {
     pub(crate) fn open(s: &AudioSettings) -> Result<Self> {
         let ai = imp::AudioIn::open(&s.imp()).map_err(error::imp)?;
         if let Some(v) = s.volume {
@@ -55,7 +55,7 @@ impl PanV3Mic {
         if let Some(g) = s.gain {
             ai.set_gain(g).map_err(error::imp)?;
         }
-        log::info!("pan-v3: mic {} Hz, {} ms frames", s.sample_rate, s.frame_ms);
+        log::info!("t31: mic {} Hz, {} ms frames", s.sample_rate, s.frame_ms);
         Ok(Self {
             ai,
             format: s.format(),
@@ -63,9 +63,9 @@ impl PanV3Mic {
     }
 }
 
-pub struct PanV3PcmFrame<'a>(imp::AudioFrame<'a>);
+pub struct T31PcmFrame<'a>(imp::AudioFrame<'a>);
 
-impl PcmFrame for PanV3PcmFrame<'_> {
+impl PcmFrame for T31PcmFrame<'_> {
     fn samples(&self) -> &[i16] {
         self.0.samples()
     }
@@ -74,27 +74,27 @@ impl PcmFrame for PanV3PcmFrame<'_> {
     }
 }
 
-impl AudioSource for PanV3Mic {
-    type Frame<'a> = PanV3PcmFrame<'a>;
+impl AudioSource for T31Mic {
+    type Frame<'a> = T31PcmFrame<'a>;
     fn format(&self) -> AudioFormat {
         self.format
     }
-    fn read(&mut self, timeout_ms: u32) -> Result<Option<PanV3PcmFrame<'_>>> {
+    fn read(&mut self, timeout_ms: u32) -> Result<Option<T31PcmFrame<'_>>> {
         Ok(self
             .ai
             .read(timeout_ms)
             .map_err(error::imp)?
-            .map(PanV3PcmFrame))
+            .map(T31PcmFrame))
     }
 }
 
 /// The speaker (amp enable is handled by the kernel audio driver).
-pub struct PanV3Speaker {
+pub struct T31Speaker {
     ao: imp::AudioOut,
     format: AudioFormat,
 }
 
-impl PanV3Speaker {
+impl T31Speaker {
     pub(crate) fn open(s: &AudioSettings) -> Result<Self> {
         let ao = imp::AudioOut::open(&s.imp()).map_err(error::imp)?;
         if let Some(v) = s.volume {
@@ -103,7 +103,7 @@ impl PanV3Speaker {
         if let Some(g) = s.gain {
             ao.set_gain(g).map_err(error::imp)?;
         }
-        log::info!("pan-v3: speaker {} Hz (vol {:?}, gain {:?})", s.sample_rate, s.volume, s.gain);
+        log::info!("t31: speaker {} Hz (vol {:?}, gain {:?})", s.sample_rate, s.volume, s.gain);
         Ok(Self {
             ao,
             format: s.format(),
@@ -111,7 +111,7 @@ impl PanV3Speaker {
     }
 }
 
-impl AudioSink for PanV3Speaker {
+impl AudioSink for T31Speaker {
     fn format(&self) -> AudioFormat {
         self.format
     }

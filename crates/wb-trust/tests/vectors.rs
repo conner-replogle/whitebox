@@ -149,7 +149,7 @@ fn rust_vectors() {
                 let info = wb_proto::CameraInfo {
                     id: cam.id(),
                     hub_id: "pan".into(),
-                    name: "Pan v3".into(),
+                    name: "Camera".into(),
                     sig_pub: b64u(cam.sig_pub()),
                     kem_pub: b64u(cam.kem_pub()),
                 };
@@ -292,4 +292,82 @@ fn camera_auth_vector() {
     let v: CameraAuth = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(hubauth::verify_camera_token(&v.token, v.t).unwrap().device, v.camera_id);
     assert!(hubauth::verify_camera_token(&v.forged, v.t).is_err());
+}
+
+/// E2E cloud storage vector (`cloud.json`): HPKE-wrapped keyring + AES-256-GCM
+/// sealed manifest, verified identically by Rust, Swift (WhiteboxKit), and Kotlin.
+#[derive(Serialize, Deserialize)]
+struct CloudVector {
+    camera: Party,
+    device: Party,
+    epoch: u32,
+    epoch_key: String,
+    nonce: String,
+    keyring: wb_trust::cloud::CloudKeyring,
+    manifest: wb_trust::cloud::CloudManifest,
+    envelope: wb_trust::cloud::CloudManifestEnvelope,
+}
+
+#[test]
+fn cloud_vector() {
+    use wb_trust::cloud;
+    let path = dir().join("cloud.json");
+    if std::env::var("WB_WRITE_VECTORS").is_ok() || !path.exists() {
+        let cam = Identity::generate();
+        let dev = Identity::generate();
+        let epoch = 1u32;
+        let epoch_key = [0x77u8; 32];
+        let nonce = [0x33u8; 12];
+        let keyring = cloud::seal_keyring(
+            &cam,
+            &[(dev.id(), dev.kem_pub().to_vec())],
+            &[(0, [0x44u8; 32]), (epoch, epoch_key)],
+            epoch,
+            1_764_547_200_000,
+        )
+        .unwrap();
+        let manifest = cloud::CloudManifest {
+            bucket: 490_152,
+            updated_ms: 1_764_547_260_000,
+            segments: vec![cloud::CloudSegmentMeta {
+                start_ms: 1_764_547_200_000,
+                end_ms: 1_764_547_260_000,
+                bytes: 15_000_000,
+                idx_bytes: 512,
+                thm_bytes: 180_000,
+                epoch,
+                class: "person".into(),
+                seg_key: "segs/490152/1764547200000-1764547260000.wbrec".into(),
+                idx_key: Some("segs/490152/1764547200000.wbidx".into()),
+                thm_key: Some("segs/490152/1764547200000.wbthm".into()),
+                kf: vec![],
+            }],
+            motion: vec![cloud::CloudMotionMeta {
+                start_ms: 1_764_547_210_000,
+                end_ms: 1_764_547_225_000,
+                peak: 310,
+                labels: vec!["person".into()],
+            }],
+        };
+        let envelope = cloud::seal_manifest_with(&cam, epoch, &epoch_key, &manifest, nonce).unwrap();
+        let v = CloudVector {
+            camera: party(&cam),
+            device: party(&dev),
+            epoch,
+            epoch_key: b64u(&epoch_key),
+            nonce: b64u(&nonce),
+            keyring,
+            manifest,
+            envelope,
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+    }
+    let v: CloudVector = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let cam = load(&v.camera);
+    let dev = load(&v.device);
+    let epoch_key: [u8; 32] = from_b64u(&v.epoch_key).unwrap().try_into().unwrap();
+    let epochs = cloud::open_keyring(&v.keyring, &dev, cam.sig_pub()).unwrap();
+    assert!(epochs.iter().any(|&(e, k)| e == v.epoch && k == epoch_key));
+    let opened = cloud::open_manifest(&v.envelope, cam.sig_pub(), &epoch_key).unwrap();
+    assert_eq!(opened, v.manifest);
 }

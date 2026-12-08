@@ -82,6 +82,6 @@ dual licensed as above, without any additional terms or conditions.
 
 
 ---
-**whitebox-wyze patch** (vendored from crates.io 0.2.17): `target_env = "uclibc"`
+**whitebox patch** (vendored from crates.io 0.2.17): `target_env = "uclibc"`
 joins the targets that fall back to `/dev/urandom` when `getrandom(2)` returns
 ENOSYS. Needed by ring (rustls) on the camera's Linux 3.10.

@@ -6,11 +6,14 @@
 //! limit of 1023 files per directory (a flat store stopped recording after
 //! ~17 h of 60 s segments). Segments at the top level (the old flat layout)
 //! are still listed, played and retired.
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::retention::{classify_segments, pick_evictions, RetentionPolicy};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Segment {
@@ -64,6 +67,42 @@ pub fn list_segments(dir: &Path) -> Vec<Segment> {
     out
 }
 
+/// Completed segments PLUS any active in-progress `<start_ms>.wbrec.part`
+/// segment (with `bytes > 36`, `end_ms = now_ms.max(start_ms + 1_000)`),
+/// sorted oldest first. Lets playback and timeline queries reach footage right
+/// up to the current second without waiting for a segment to finalize.
+pub fn list_segments_live(dir: &Path, now_ms: u64) -> Vec<Segment> {
+    let mut out = list_segments(dir);
+    let mut seen: HashSet<u64> = out.iter().map(|s| s.start_ms).collect();
+    for e in segment_dirs(dir).iter().flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten()) {
+        let path = e.path();
+        let Some(start_ms) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".wbrec.part"))
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if seen.contains(&start_ms) {
+            continue;
+        }
+        let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+        if bytes <= crate::container::HEADER_LEN_V2 {
+            continue;
+        }
+        seen.insert(start_ms);
+        out.push(Segment {
+            start_ms,
+            end_ms: now_ms.max(start_ms.saturating_add(1_000)),
+            bytes,
+            path,
+        });
+    }
+    out.sort_by_key(|s| s.start_ms);
+    out
+}
+
 /// A motion event bookmark over the continuous recording (wall ms).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MotionBookmark {
@@ -88,14 +127,75 @@ pub fn list_events(dir: &Path) -> Vec<MotionBookmark> {
         .collect()
 }
 
-/// Drop bookmarks that end before `cutoff_ms` (called after retention).
+/// Drop bookmarks that end before `cutoff_ms` (FIFO retention).
 pub fn prune_events(dir: &Path, cutoff_ms: u64) {
     let kept: Vec<_> = list_events(dir).into_iter().filter(|e| e.end >= cutoff_ms).collect();
-    let body: String = kept.iter().filter_map(|e| serde_json::to_string(e).ok()).map(|l| l + "\n").collect();
+    write_events(dir, &kept);
+}
+
+/// Drop bookmarks that no longer overlap any surviving segment (smart retention).
+pub fn prune_events_for_segments(dir: &Path, segs: &[Segment]) {
+    let kept: Vec<_> = list_events(dir)
+        .into_iter()
+        .filter(|ev| segs.iter().any(|s| s.end_ms >= ev.start && s.start_ms <= ev.end))
+        .collect();
+    write_events(dir, &kept);
+}
+
+fn write_events(dir: &Path, events: &[MotionBookmark]) {
+    let body: String = events.iter().filter_map(|e| serde_json::to_string(e).ok()).map(|l| l + "\n").collect();
     let tmp = dir.join("events.jsonl.tmp");
     if fs::write(&tmp, body).is_ok() {
         let _ = fs::rename(tmp, dir.join("events.jsonl"));
     }
+}
+
+/// Record that segment `start_ms` has been confirmed uploaded to cloud storage.
+pub fn append_cloud_uploaded(dir: &Path, start_ms: u64) -> std::io::Result<()> {
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(dir.join("cloud_uploaded.log"))?;
+    writeln!(f, "{start_ms}")
+}
+
+/// Segment `start_ms` values confirmed uploaded to cloud storage.
+pub fn load_cloud_uploaded(dir: &Path) -> HashSet<u64> {
+    fs::read_to_string(dir.join("cloud_uploaded.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse::<u64>().ok())
+        .collect()
+}
+
+/// Compact `cloud_uploaded.log` to only currently surviving local segments.
+pub fn prune_cloud_uploaded(dir: &Path, segs: &[Segment]) {
+    let live: HashSet<u64> = segs.iter().map(|s| s.start_ms).collect();
+    let kept: Vec<u64> = load_cloud_uploaded(dir).into_iter().filter(|id| live.contains(id)).collect();
+    let mut body = String::new();
+    for id in kept {
+        body.push_str(&id.to_string());
+        body.push('\n');
+    }
+    let tmp = dir.join("cloud_uploaded.log.tmp");
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(tmp, dir.join("cloud_uploaded.log"));
+    }
+}
+
+/// Pinned segment `start_ms` values (protected from auto-eviction up to policy cap).
+pub fn load_pins(dir: &Path) -> HashSet<u64> {
+    fs::read_to_string(dir.join("pins.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<u64>>(&s).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub fn save_pins(dir: &Path, pins: &HashSet<u64>) -> std::io::Result<()> {
+    let mut v: Vec<u64> = pins.iter().copied().collect();
+    v.sort_unstable();
+    let data = serde_json::to_vec(&v).map_err(std::io::Error::other)?;
+    let tmp = dir.join("pins.json.tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(tmp, dir.join("pins.json"))
 }
 
 /// Write a keyframe index for every completed segment that has none (the old
@@ -177,6 +277,59 @@ pub fn recover_partials(dir: &Path) -> usize {
 /// many were deleted.
 pub fn enforce_budget(dir: &Path, max_bytes: u64) -> usize {
     make_room(dir, max_bytes, 0, None::<fn() -> Option<u64>>)
+}
+
+/// Smart importance-based retention over `dir`, deleting the lowest-value
+/// segments first until the store fits in `max_bytes` and keeps `min_free`
+/// available. Prunes `events.jsonl` by remaining segment overlap.
+pub fn make_room_smart(
+    dir: &Path,
+    max_bytes: u64,
+    min_free: u64,
+    free_bytes: Option<impl Fn() -> Option<u64>>,
+    now_ms: u64,
+    cloud_active: bool,
+    policy: &RetentionPolicy,
+) -> usize {
+    let segs = list_segments(dir);
+    if segs.is_empty() {
+        return 0;
+    }
+    let events = list_events(dir);
+    let uploaded = load_cloud_uploaded(dir);
+    let pins = load_pins(dir);
+    let mut tracked = classify_segments(&segs, &events, policy);
+    for it in &mut tracked {
+        if uploaded.contains(&it.seg.start_ms) {
+            it.cloud = crate::retention::CloudState::Uploaded;
+        }
+        if pins.contains(&it.seg.start_ms) {
+            it.pinned = true;
+        }
+    }
+    let free = free_bytes.as_ref().and_then(|f| f());
+    let victims = pick_evictions(&tracked, max_bytes, min_free, free, now_ms, cloud_active, policy);
+    if victims.is_empty() {
+        return 0;
+    }
+    let mut removed = vec![false; tracked.len()];
+    let mut deleted = 0usize;
+    for idx in victims {
+        if remove_segment(dir, &tracked[idx].seg) {
+            removed[idx] = true;
+            deleted += 1;
+        }
+    }
+    if deleted > 0 {
+        let kept: Vec<Segment> = tracked
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, it)| (!removed[i]).then_some(it.seg))
+            .collect();
+        prune_events_for_segments(dir, &kept);
+        prune_cloud_uploaded(dir, &kept);
+    }
+    deleted
 }
 
 /// Delete oldest segments until the store fits in `max_bytes` and, when

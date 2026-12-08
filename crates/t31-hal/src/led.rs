@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use crate::board::PanV3;
+use crate::board::T31Board;
 use crate::gpio::{Gpio, Level};
 
 pub enum Led {
@@ -25,7 +25,7 @@ impl Led {
     }
 
     pub fn ir_illuminator() -> io::Result<Led> {
-        Ok(Led::Gpio(Gpio::output(PanV3::IR_LED, Level::Low)?))
+        Ok(Led::Gpio(Gpio::output(T31Board::IR_LED, Level::Low)?))
     }
 
     pub fn set(&mut self, on: bool) -> io::Result<()> {

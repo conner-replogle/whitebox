@@ -101,6 +101,10 @@ public struct CameraState: Codable, Sendable, Equatable {
     public var standby: Bool
     /// On-camera object detection (person / pet / vehicle) is active.
     public var detection: Bool
+    /// Configurable smart local retention & E2E cloud backup policy.
+    public var storage: StorageConfig?
+    /// Live local SD & cloud R2 storage usage snapshot.
+    public var storageStats: StorageStats?
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -122,6 +126,8 @@ public struct CameraState: Codable, Sendable, Equatable {
         ota = try c.opt("ota")
         standby = try c.or("standby", false)
         detection = try c.or("detection", false)
+        storage = try c.opt("storage")
+        storageStats = try c.opt("storage_stats")
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -144,6 +150,155 @@ public struct CameraState: Codable, Sendable, Equatable {
         try c.put("ota", ota)
         if standby { try c.put("standby", true) }
         if detection { try c.put("detection", true) }
+        try c.put("storage", storage)
+        try c.put("storage_stats", storageStats)
+    }
+}
+
+public enum CloudMode: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
+    case off, events, continuous, unknown
+    public var id: String { rawValue }
+    public static let choices: [CloudMode] = [.continuous, .events, .off]
+    public var label: String {
+        switch self {
+        case .continuous: "24/7 Continuous"
+        case .events: "Events Only"
+        case .off: "Off"
+        case .unknown: "Unknown"
+        }
+    }
+    public init(from decoder: Decoder) throws {
+        self = CloudMode(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+public struct StorageConfig: Codable, Sendable, Equatable {
+    public var smartRetention: Bool
+    public var hotWindowHours: UInt32
+    public var hotReservePct: UInt8
+    public var contextPadSecs: UInt32
+    public var cloudEnabled: Bool
+    public var cloudMode: CloudMode
+    public var cloudMaxMb: UInt64
+    public var cloudRetentionDays: UInt32
+    public var cloudSmartRetention: Bool
+    public var cloudPauseOnLive: Bool
+
+    public init(
+        smartRetention: Bool = true,
+        hotWindowHours: UInt32 = 12,
+        hotReservePct: UInt8 = 15,
+        contextPadSecs: UInt32 = 15,
+        cloudEnabled: Bool = false,
+        cloudMode: CloudMode = .continuous,
+        cloudMaxMb: UInt64 = 10_240,
+        cloudRetentionDays: UInt32 = 30,
+        cloudSmartRetention: Bool = true,
+        cloudPauseOnLive: Bool = true
+    ) {
+        self.smartRetention = smartRetention
+        self.hotWindowHours = hotWindowHours
+        self.hotReservePct = hotReservePct
+        self.contextPadSecs = contextPadSecs
+        self.cloudEnabled = cloudEnabled
+        self.cloudMode = cloudMode
+        self.cloudMaxMb = cloudMaxMb
+        self.cloudRetentionDays = cloudRetentionDays
+        self.cloudSmartRetention = cloudSmartRetention
+        self.cloudPauseOnLive = cloudPauseOnLive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        smartRetention = try c.or("smart_retention", true)
+        hotWindowHours = try c.or("hot_window_hours", 12)
+        hotReservePct = try c.or("hot_reserve_pct", 15)
+        contextPadSecs = try c.or("context_pad_secs", 15)
+        cloudEnabled = try c.or("cloud_enabled", false)
+        cloudMode = try c.or("cloud_mode", .continuous)
+        cloudMaxMb = try c.or("cloud_max_mb", 10_240)
+        cloudRetentionDays = try c.or("cloud_retention_days", 30)
+        cloudSmartRetention = try c.or("cloud_smart_retention", true)
+        cloudPauseOnLive = try c.or("cloud_pause_on_live", true)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        try c.put("smart_retention", smartRetention)
+        try c.put("hot_window_hours", hotWindowHours)
+        try c.put("hot_reserve_pct", hotReservePct)
+        try c.put("context_pad_secs", contextPadSecs)
+        try c.put("cloud_enabled", cloudEnabled)
+        try c.put("cloud_mode", cloudMode)
+        try c.put("cloud_max_mb", cloudMaxMb)
+        try c.put("cloud_retention_days", cloudRetentionDays)
+        try c.put("cloud_smart_retention", cloudSmartRetention)
+        try c.put("cloud_pause_on_live", cloudPauseOnLive)
+    }
+}
+
+public struct StorageStats: Codable, Sendable, Equatable {
+    public var localUsedBytes: UInt64
+    public var localBudgetBytes: UInt64
+    public var localFreeBytes: UInt64?
+    public var localSegments: UInt32
+    public var localOldestMs: UInt64?
+    public var localNewestMs: UInt64?
+    public var localIdleBytes: UInt64
+    public var localMotionBytes: UInt64
+    public var localObjectBytes: UInt64
+    public var localUsingSpool: Bool
+    public var cloudUsedBytes: UInt64
+    public var cloudQuotaBytes: UInt64
+    public var cloudSegments: UInt32
+    public var cloudPendingUploads: UInt32
+    public var cloudOldestMs: UInt64?
+    public var cloudNewestMs: UInt64?
+    public var cloudUploading: Bool
+    public var cloudLastError: String?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        localUsedBytes = try c.or("local_used_bytes", 0)
+        localBudgetBytes = try c.or("local_budget_bytes", 0)
+        localFreeBytes = try c.opt("local_free_bytes")
+        localSegments = try c.or("local_segments", 0)
+        localOldestMs = try c.opt("local_oldest_ms")
+        localNewestMs = try c.opt("local_newest_ms")
+        localIdleBytes = try c.or("local_idle_bytes", 0)
+        localMotionBytes = try c.or("local_motion_bytes", 0)
+        localObjectBytes = try c.or("local_object_bytes", 0)
+        localUsingSpool = try c.or("local_using_spool", false)
+        cloudUsedBytes = try c.or("cloud_used_bytes", 0)
+        cloudQuotaBytes = try c.or("cloud_quota_bytes", 0)
+        cloudSegments = try c.or("cloud_segments", 0)
+        cloudPendingUploads = try c.or("cloud_pending_uploads", 0)
+        cloudOldestMs = try c.opt("cloud_oldest_ms")
+        cloudNewestMs = try c.opt("cloud_newest_ms")
+        cloudUploading = try c.or("cloud_uploading", false)
+        cloudLastError = try c.opt("cloud_last_error")
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        try c.put("local_used_bytes", localUsedBytes)
+        try c.put("local_budget_bytes", localBudgetBytes)
+        try c.put("local_free_bytes", localFreeBytes)
+        try c.put("local_segments", localSegments)
+        try c.put("local_oldest_ms", localOldestMs)
+        try c.put("local_newest_ms", localNewestMs)
+        try c.put("local_idle_bytes", localIdleBytes)
+        try c.put("local_motion_bytes", localMotionBytes)
+        try c.put("local_object_bytes", localObjectBytes)
+        if localUsingSpool { try c.put("local_using_spool", true) }
+        try c.put("cloud_used_bytes", cloudUsedBytes)
+        try c.put("cloud_quota_bytes", cloudQuotaBytes)
+        try c.put("cloud_segments", cloudSegments)
+        try c.put("cloud_pending_uploads", cloudPendingUploads)
+        try c.put("cloud_oldest_ms", cloudOldestMs)
+        try c.put("cloud_newest_ms", cloudNewestMs)
+        if cloudUploading { try c.put("cloud_uploading", true) }
+        try c.put("cloud_last_error", cloudLastError)
     }
 }
 
@@ -227,6 +382,10 @@ public enum OtaStatus: Codable, Sendable, Equatable {
 public struct RecordingSpan: Codable, Sendable, Equatable, Hashable {
     public var startMs: UInt64
     public var endMs: UInt64
+    public init(startMs: UInt64, endMs: UInt64) {
+        self.startMs = startMs
+        self.endMs = endMs
+    }
     enum CodingKeys: String, CodingKey { case startMs = "start_ms", endMs = "end_ms" }
 }
 
@@ -774,6 +933,12 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     case startUpdate(tag: String?)
     /// Thumbnails near these times; one `ThumbReply` each follows on the thumbs channel.
     case thumbs(req: UInt32, timesMs: [UInt64], toleranceMs: UInt64)
+    /// Owner only: update smart local retention and E2E cloud backup settings.
+    case setStorageConfig(StorageConfig)
+    /// Query current local SD and E2E cloud storage usage.
+    case getStorageStats
+    /// Pin or unpin a recorded segment so smart retention protects it.
+    case pinSegment(startMs: UInt64, pinned: Bool)
     // camera → device
     case ack(ok: Bool, code: ErrorCode?, message: String?)
     case state(CameraState)
@@ -791,6 +956,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
     case joinRequest(PendingJoin)
     case updateInfo(current: String, available: OtaRelease?, upToDate: Bool)
     case otaProgress(OtaStatus)
+    case storageConfig(StorageConfig)
+    case storageStats(StorageStats)
     case unknown
 
     public init(from decoder: Decoder) throws {
@@ -821,6 +988,9 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case "start_update": self = .startUpdate(tag: try c.opt("tag"))
         case "name": self = .name(try c.get("name"))
         case "thumbs": self = .thumbs(req: try c.get("req"), timesMs: try c.get("times_ms"), toleranceMs: try c.get("tolerance_ms"))
+        case "set_storage_config": self = .setStorageConfig(try c.get("config"))
+        case "get_storage_stats": self = .getStorageStats
+        case "pin_segment": self = .pinSegment(startMs: try c.get("start_ms"), pinned: try c.get("pinned"))
         case "ack": self = .ack(ok: try c.get("ok"), code: try c.opt("code"), message: try c.opt("message"))
         case "state": self = .state(try c.get("state"))
         case "recordings": self = .recordings(spans: try c.get("spans"), motion: try c.get("motion"), nowMs: try c.get("now_ms"))
@@ -834,6 +1004,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case "join_request": self = .joinRequest(try c.get("request"))
         case "update_info": self = .updateInfo(current: try c.get("current"), available: try c.opt("available"), upToDate: try c.get("up_to_date"))
         case "ota_progress": self = .otaProgress(try c.get("status"))
+        case "storage_config": self = .storageConfig(try c.get("config"))
+        case "storage_stats": self = .storageStats(try c.get("stats"))
         default: self = .unknown
         }
     }
@@ -866,6 +1038,9 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case .startUpdate(let tag): try c.put("type", "start_update"); try c.put("tag", tag)
         case .name(let n): try c.put("type", "name"); try c.put("name", n)
         case .thumbs(let r, let t, let tol): try c.put("type", "thumbs"); try c.put("req", r); try c.put("times_ms", t); try c.put("tolerance_ms", tol)
+        case .setStorageConfig(let cfg): try c.put("type", "set_storage_config"); try c.put("config", cfg)
+        case .getStorageStats: try c.put("type", "get_storage_stats")
+        case .pinSegment(let s, let p): try c.put("type", "pin_segment"); try c.put("start_ms", s); try c.put("pinned", p)
         case .ack(let ok, let code, let m): try c.put("type", "ack"); try c.put("ok", ok); try c.put("code", code); try c.put("message", m)
         case .state(let s): try c.put("type", "state"); try c.put("state", s)
         case .recordings(let s, let m, let now): try c.put("type", "recordings"); try c.put("spans", s); try c.put("motion", m); try c.put("now_ms", now)
@@ -881,6 +1056,8 @@ public enum ControlMsg: Codable, Sendable, Equatable {
         case .updateInfo(let current, let available, let upToDate):
             try c.put("type", "update_info"); try c.put("current", current); try c.put("available", available); try c.put("up_to_date", upToDate)
         case .otaProgress(let s): try c.put("type", "ota_progress"); try c.put("status", s)
+        case .storageConfig(let cfg): try c.put("type", "storage_config"); try c.put("config", cfg)
+        case .storageStats(let stats): try c.put("type", "storage_stats"); try c.put("stats", stats)
         case .unknown: try c.put("type", "unknown")
         }
     }

@@ -16,17 +16,21 @@
 //! (u64 LE, zero-padded: unique within the segment), and the record header is
 //! the AAD (so records can't be moved, re-timed or re-flagged). Record
 //! headers stay readable: indexing and seeking work without the key.
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
+use serde::{Deserialize, Serialize};
 
 use crate::{FrameKind, MediaFrame};
 
 pub const MAGIC: &[u8; 4] = b"WBR1";
 pub const HEADER_LEN: u64 = 32;
+/// Version 2 header appends a 4-byte little-endian `key_epoch` after the 32-byte v1 header.
+pub const HEADER_LEN_V2: u64 = 36;
 pub const REC_HEADER_LEN: u64 = 14;
 /// Sanity cap on one record (a 1080p I-frame is ~200-400 KB).
 const MAX_RECORD: u32 = 8 << 20;
@@ -52,6 +56,14 @@ impl RecordingKey {
         let mut k = [0u8; 32];
         getrandom::fill(&mut k).expect("OS random source");
         Self(k)
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 
     /// Read the key from `path`, or make one and write it there (mode 0600).
@@ -88,6 +100,146 @@ impl RecordingKey {
     }
 }
 
+/// Epoch-indexed keyring for sealed recordings and cloud sync.
+///
+/// Rotating the epoch on device revocation guarantees revoked devices cannot
+/// decrypt any future local or Cloudflare R2 recordings, while existing epochs
+/// remain readable for older footage.
+#[derive(Clone, Debug)]
+pub struct RecordingKeyring {
+    current_epoch: u32,
+    keys: BTreeMap<u32, RecordingKey>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredKeyring {
+    current_epoch: u32,
+    keys: BTreeMap<u32, String>,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
+    }
+    s
+}
+
+fn decode_hex_32(s: &str) -> io::Result<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "key hex is not 64 chars"));
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = val(b[i * 2]).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad hex"))?;
+        let lo = val(b[i * 2 + 1]).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad hex"))?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+impl RecordingKeyring {
+    pub fn single(key: RecordingKey) -> Self {
+        let mut keys = BTreeMap::new();
+        keys.insert(0, key);
+        Self { current_epoch: 0, keys }
+    }
+
+    pub fn from_entries(current_epoch: u32, entries: impl IntoIterator<Item = (u32, RecordingKey)>) -> Self {
+        let keys: BTreeMap<u32, RecordingKey> = entries.into_iter().collect();
+        Self { current_epoch, keys }
+    }
+
+    /// Load an epoch keyring from `path`, migrating `legacy_key_path` (if
+    /// present) into epoch 0 or generating a fresh epoch 0 key.
+    pub fn load_or_create(path: &Path, legacy_key_path: Option<&Path>) -> io::Result<(Self, bool)> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let stored: StoredKeyring = serde_json::from_slice(&bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("keyring: {e}")))?;
+                let mut keys = BTreeMap::new();
+                for (epoch, hex) in stored.keys {
+                    keys.insert(epoch, RecordingKey::from_bytes(decode_hex_32(&hex)?));
+                }
+                if !keys.contains_key(&stored.current_epoch) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "keyring missing current_epoch"));
+                }
+                Ok((Self { current_epoch: stored.current_epoch, keys }, false))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let key = match legacy_key_path.and_then(|p| std::fs::read(p).ok()) {
+                    Some(b) if b.len() == 32 => {
+                        let arr: [u8; 32] = b.try_into().expect("32 bytes");
+                        RecordingKey::from_bytes(arr)
+                    }
+                    _ => RecordingKey::generate(),
+                };
+                let ring = Self::single(key);
+                ring.save(path)?;
+                Ok((ring, true))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let stored = StoredKeyring {
+            current_epoch: self.current_epoch,
+            keys: self.keys.iter().map(|(&e, k)| (e, encode_hex(k.as_bytes()))).collect(),
+        };
+        let data = serde_json::to_vec(&stored).map_err(io::Error::other)?;
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn current_epoch(&self) -> u32 {
+        self.current_epoch
+    }
+
+    pub fn current(&self) -> (u32, &RecordingKey) {
+        let k = self.keys.get(&self.current_epoch).expect("current epoch present");
+        (self.current_epoch, k)
+    }
+
+    pub fn get(&self, epoch: u32) -> Option<&RecordingKey> {
+        self.keys.get(&epoch)
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (u32, &RecordingKey)> {
+        self.keys.iter().map(|(&e, k)| (e, k))
+    }
+
+    /// Generate a fresh key for the next epoch and persist if `path` is given.
+    pub fn rotate(&mut self, path: Option<&Path>) -> io::Result<u32> {
+        let next = self.current_epoch.saturating_add(1);
+        self.keys.insert(next, RecordingKey::generate());
+        self.current_epoch = next;
+        if let Some(p) = path {
+            self.save(p)?;
+        }
+        Ok(next)
+    }
+}
+
 pub(crate) fn nonce(offset: u64) -> chacha20poly1305::Nonce {
     let mut n = [0u8; 12];
     n[..8].copy_from_slice(&offset.to_le_bytes());
@@ -118,13 +270,21 @@ impl<W: Write> Writer<W> {
         Self::new_sealed(inner, h, None)
     }
 
-    /// A segment sealed with `key` (if given).
+    /// A segment sealed with `key` (epoch 0, v1 header, if given).
     pub fn new_sealed(inner: W, h: &Header, key: Option<&RecordingKey>) -> io::Result<Self> {
+        Self::new_sealed_epoch(inner, h, key.map(|k| (0, k)))
+    }
+
+    /// A segment sealed with `(epoch, key)`. Uses v1 (32 B) for epoch 0 and
+    /// v2 (36 B, appending `epoch: u32 LE`) for epochs > 0.
+    pub fn new_sealed_epoch(inner: W, h: &Header, key: Option<(u32, &RecordingKey)>) -> io::Result<Self> {
         let mut out = BufWriter::with_capacity(128 * 1024, inner);
+        let epoch = key.map_or(0, |(e, _)| e);
+        let v2 = epoch > 0;
         let mut hdr = [0u8; HEADER_LEN as usize];
         hdr[0..4].copy_from_slice(MAGIC);
-        hdr[4] = 1;
-        let seal = key.map(|k| {
+        hdr[4] = if v2 { 2 } else { 1 };
+        let seal = key.map(|(_, k)| {
             getrandom::fill(&mut hdr[FILE_ID]).expect("OS random source");
             hdr[5] |= FLAG_SEALED;
             (k.segment(&hdr[FILE_ID]), Vec::new())
@@ -135,7 +295,13 @@ impl<W: Write> Writer<W> {
         hdr[10..12].copy_from_slice(&h.height.to_le_bytes());
         hdr[12..20].copy_from_slice(&h.start_wall_ms.to_le_bytes());
         out.write_all(&hdr)?;
-        Ok(Self { out, rec: [0; REC_HEADER_LEN as usize], bytes: HEADER_LEN, keyframes: Vec::new(), seal })
+        let header_len = if v2 {
+            out.write_all(&epoch.to_le_bytes())?;
+            HEADER_LEN_V2
+        } else {
+            HEADER_LEN
+        };
+        Ok(Self { out, rec: [0; REC_HEADER_LEN as usize], bytes: header_len, keyframes: Vec::new(), seal })
     }
 
     pub fn write(&mut self, f: &MediaFrame) -> io::Result<()> {
@@ -187,6 +353,12 @@ impl<W: Write> Writer<W> {
             None => self.out.write_all(&f.data)?,
         }
         self.bytes += REC_HEADER_LEN + len as u64;
+        // Flush on every video keyframe (~2s) so in-progress `.wbrec.part` files
+        // are immediately readable for instant alert playback without waiting
+        // 20-60s for the segment to close.
+        if f.kind == FrameKind::Video && f.keyframe {
+            self.out.flush()?;
+        }
         Ok(f.data)
     }
 
@@ -204,6 +376,8 @@ impl<W: Write> Writer<W> {
 pub struct Reader {
     rdr: BufReader<File>,
     pub header: Header,
+    header_len: u64,
+    key_epoch: u32,
     /// Sealed segments: the segment's cipher (`None` here and sealed: frames
     /// can't be read, only record headers).
     sealed: bool,
@@ -213,17 +387,33 @@ pub struct Reader {
 impl Reader {
     /// Open a segment; frames of a sealed one can't be read (headers can).
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::open_sealed(path, None)
+        Self::open_sealed_keyring(path, None)
     }
 
-    /// Open a segment, with the key for sealed ones.
+    /// Open a segment with a single key (used for epoch 0 or any epoch if matched).
     pub fn open_sealed(path: &Path, key: Option<&RecordingKey>) -> io::Result<Self> {
+        let ring = key.cloned().map(RecordingKeyring::single);
+        Self::open_sealed_keyring(path, ring.as_ref())
+    }
+
+    /// Open a segment with an epoch keyring.
+    pub fn open_sealed_keyring(path: &Path, keyring: Option<&RecordingKeyring>) -> io::Result<Self> {
         let mut rdr = BufReader::with_capacity(64 * 1024, File::open(path)?);
         let mut h = [0u8; HEADER_LEN as usize];
         rdr.read_exact(&mut h)?;
         if &h[0..4] != MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a .wbrec file"));
         }
+        let ver = h[4];
+        let (header_len, key_epoch) = match ver {
+            1 => (HEADER_LEN, 0),
+            2 => {
+                let mut ep = [0u8; 4];
+                rdr.read_exact(&mut ep)?;
+                (HEADER_LEN_V2, u32::from_le_bytes(ep))
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsupported .wbrec version {ver}"))),
+        };
         let header = Header {
             h265: h[6] == 2,
             width: u16::from_le_bytes([h[8], h[9]]),
@@ -231,13 +421,27 @@ impl Reader {
             start_wall_ms: u64::from_le_bytes(h[12..20].try_into().expect("8 bytes")),
         };
         let sealed = h[5] & FLAG_SEALED_ANY != 0;
-        let cipher = if h[5] & FLAG_SEALED != 0 { key.map(|k| k.segment(&h[FILE_ID])) } else { None };
-        Ok(Self { rdr, header, sealed, cipher })
+        let cipher = if h[5] & FLAG_SEALED != 0 {
+            keyring.and_then(|kr| kr.get(key_epoch)).map(|k| k.segment(&h[FILE_ID]))
+        } else {
+            None
+        };
+        Ok(Self { rdr, header, header_len, key_epoch, sealed, cipher })
     }
 
     /// Whether the segment's frames are encrypted.
     pub fn is_sealed(&self) -> bool {
         self.sealed
+    }
+
+    /// Key epoch stored in this segment's header (`0` for v1 segments).
+    pub fn key_epoch(&self) -> u32 {
+        self.key_epoch
+    }
+
+    /// Header byte length (`32` for v1, `36` for v2).
+    pub fn header_len(&self) -> u64 {
+        self.header_len
     }
 
     fn read_rec_header_raw(&mut self) -> Option<[u8; REC_HEADER_LEN as usize]> {
@@ -255,7 +459,7 @@ impl Reader {
     /// if the file holds no complete record header. Used to salvage segments
     /// cut short by a crash or power loss.
     pub fn pts_span(&mut self) -> io::Result<Option<(u64, u64)>> {
-        self.rdr.seek(SeekFrom::Start(HEADER_LEN))?;
+        self.rdr.seek(SeekFrom::Start(self.header_len))?;
         let mut span: Option<(u64, u64)> = None;
         while let Some((_, _, pts, len)) = self.read_rec_header() {
             span = Some(span.map_or((pts, pts), |(a, b)| (a.min(pts), b.max(pts))));
@@ -269,7 +473,7 @@ impl Reader {
     /// (pts_us, offset) of every video keyframe, scanning record headers only:
     /// rebuilds the index of a segment that has none (older or salvaged ones).
     pub fn keyframe_offsets(&mut self) -> io::Result<Vec<(u64, u64)>> {
-        self.rdr.seek(SeekFrom::Start(HEADER_LEN))?;
+        self.rdr.seek(SeekFrom::Start(self.header_len))?;
         let mut out = Vec::new();
         loop {
             let pos = self.rdr.stream_position()?;
@@ -306,14 +510,14 @@ impl Reader {
 
     /// Position at a record boundary (an offset from the segment's index).
     pub fn seek_to(&mut self, offset: u64) -> io::Result<()> {
-        self.rdr.seek(SeekFrom::Start(offset.max(HEADER_LEN))).map(|_| ())
+        self.rdr.seek(SeekFrom::Start(offset.max(self.header_len))).map(|_| ())
     }
 
     /// Position at the last video keyframe whose offset from the segment's
     /// first frame is ≤ `offset_us` (or the first keyframe). Scans headers only.
     /// Returns that keyframe's pts.
     pub fn seek_keyframe(&mut self, offset_us: u64) -> io::Result<Option<u64>> {
-        self.rdr.seek(SeekFrom::Start(HEADER_LEN))?;
+        self.rdr.seek(SeekFrom::Start(self.header_len))?;
         let mut first_pts = None;
         let mut best: Option<(u64, u64)> = None; // (file pos, pts)
         loop {
@@ -363,6 +567,25 @@ pub fn write_index(path: &Path, keyframes: &[(u64, u64)]) -> io::Result<()> {
         b.extend_from_slice(&off.to_le_bytes());
     }
     std::fs::write(path, b)
+}
+
+/// Read only the `key_epoch` stored in a `.wbrec` file header (`0` for v1).
+pub fn header_epoch(path: &Path) -> io::Result<u32> {
+    let mut f = File::open(path)?;
+    let mut h = [0u8; HEADER_LEN as usize];
+    f.read_exact(&mut h)?;
+    if &h[0..4] != MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a .wbrec file"));
+    }
+    match h[4] {
+        1 => Ok(0),
+        2 => {
+            let mut ep = [0u8; 4];
+            f.read_exact(&mut ep)?;
+            Ok(u32::from_le_bytes(ep))
+        }
+        v => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsupported .wbrec version {v}"))),
+    }
 }
 
 /// `None` if missing or malformed (callers fall back to scanning).

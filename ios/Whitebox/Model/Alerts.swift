@@ -48,21 +48,27 @@ final class Alerts: NSObject {
     /// From the geofence; nil when there's no home or it hasn't said yet.
     private(set) var isHome: Bool?
     private(set) var locationAuth: CLAuthorizationStatus
+    private(set) var preciseLocation: Bool
     private(set) var locating = false
+    private(set) var lastPresenceError: String?
     var error: String?
 
     /// Settings changed: AppModel re-sends them to every connected camera.
     @ObservationIgnored var onSettingsChanged: (() -> Void)?
-    /// An alert was tapped.
-    @ObservationIgnored var onOpenCamera: ((String) -> Void)?
+    /// An alert was tapped: `(cameraID, alertTimestampMs)`.
+    @ObservationIgnored var onOpenCamera: ((String, UInt64?) -> Void)?
     /// The camera whose live view is on screen (its alerts aren't shown as banners).
     @ObservationIgnored var watching: String?
 
     private let defaults = UserDefaults.standard
     private let location = CLLocationManager()
+    /// Keeps Core Location's always-authorization session alive across launches
+    /// (required on iOS 18+ for background `CLMonitor` wakeups).
+    @ObservationIgnored private var serviceSession: CLServiceSession?
     /// The one home monitor. CLMonitor allows a single live instance per
     /// name (a second one crashes), so it is made once and reused.
     @ObservationIgnored private var monitorReady: Task<CLMonitor, Never>?
+    @ObservationIgnored private var reconcileTask: Task<Void, Never>?
 
     private enum Key {
         static let token = "alerts.apnsToken"
@@ -85,6 +91,7 @@ final class Alerts: NSObject {
         home = place
         isHome = place == nil ? nil : defaults.object(forKey: Key.isHome) as? Bool
         locationAuth = location.authorizationStatus
+        preciseLocation = location.accuracyAuthorization == .fullAccuracy
         super.init()
         location.delegate = self
     }
@@ -94,7 +101,7 @@ final class Alerts: NSObject {
     /// At launch (also a background launch for a geofence event).
     func start() {
         UNUserNotificationCenter.current().delegate = self
-        startMonitoring()
+        startMonitoring(replace: false)
         Task { await refreshPermission() }
     }
 
@@ -102,9 +109,14 @@ final class Alerts: NSObject {
     func becameActive() {
         Task { await refreshPermission() }
         locationAuth = location.authorizationStatus
+        preciseLocation = location.accuracyAuthorization == .fullAccuracy
+        if home != nil {
+            startMonitoring(replace: false)
+            reconcilePresence()
+        }
         // A report may have been lost (no network when the geofence fired);
-        // send it again now and then.
-        if let isHome, Date().timeIntervalSince1970 - defaults.double(forKey: Key.presenceSent) > 3600 {
+        // send it again now and then, or right away if the last attempt failed.
+        if let isHome, lastPresenceError != nil || Date().timeIntervalSince1970 - defaults.double(forKey: Key.presenceSent) > 3600 {
             sendPresence(isHome)
         }
     }
@@ -235,6 +247,22 @@ final class Alerts: NSObject {
     // MARK: home
 
     var hasAlwaysLocation: Bool { locationAuth == .authorizedAlways }
+    var hasPreciseLocation: Bool { preciseLocation }
+
+    /// Keep a `CLServiceSession(authorization: .always)` alive whenever Home is
+    /// configured so iOS 18+ delivers `CLMonitor` geofence wakeups in the background.
+    private func ensureServiceSession() {
+        guard home != nil else { return }
+        if serviceSession == nil {
+            serviceSession = CLServiceSession(authorization: .always)
+        }
+    }
+
+    private struct LocationFix: Sendable {
+        let latitude: Double
+        let longitude: Double
+        let accuracy: Double
+    }
 
     /// Make where this phone is now its home.
     func setHomeHere() async {
@@ -243,31 +271,70 @@ final class Alerts: NSObject {
         locating = true
         defer { locating = false }
         do {
-            var found: CLLocation?
-            for try await update in CLLocationUpdate.liveUpdates() {
-                if update.authorizationDenied || update.authorizationDeniedGlobally {
-                    error = "Allow Whitebox to use your location in Settings to set a home."
-                    return
+            let found = try await locateOnce(timeoutSeconds: 15)
+            guard let found else {
+                if error == nil {
+                    error = "Couldn't get a precise location fix. Try again near a window or outdoors."
                 }
-                if let l = update.location, l.horizontalAccuracy >= 0, l.horizontalAccuracy < 100 {
-                    found = l
-                    break
-                }
+                return
             }
-            guard let found else { return }
-            let place = HomePlace(latitude: found.coordinate.latitude, longitude: found.coordinate.longitude, radius: Self.homeRadius)
+            let place = HomePlace(latitude: found.latitude, longitude: found.longitude, radius: Self.homeRadius)
             home = place
             defaults.set(try? JSONEncoder().encode(place), forKey: Key.home)
-            // Geofence events in the background need "Always".
+            // Geofence events in the background need "Always" + an active CLServiceSession.
+            ensureServiceSession()
             location.requestAlwaysAuthorization()
-            setPresence(true)
-            startMonitoring()
+            DebugLog.info("alerts", "Home set (accuracy \(Int(found.accuracy))m)")
+            setPresence(true, force: true)
+            startMonitoring(replace: true)
         } catch {
             self.error = error.localizedDescription
         }
     }
 
+    /// Wait for one reasonably accurate location fix, up to `timeoutSeconds`.
+    private func locateOnce(timeoutSeconds: Double) async throws -> LocationFix? {
+        let fetch = Task<LocationFix?, Error> {
+            for try await update in CLLocationUpdate.liveUpdates() {
+                if Task.isCancelled { return nil }
+                if update.authorizationDenied || update.authorizationDeniedGlobally {
+                    self.error = "Allow Whitebox to use your location in Settings to set a home."
+                    return nil
+                }
+                if update.accuracyLimited {
+                    self.error = "Turn on Precise Location for Whitebox in Settings so Home detection works."
+                    return nil
+                }
+                if let l = update.location, l.horizontalAccuracy >= 0, l.horizontalAccuracy < 100 {
+                    return LocationFix(
+                        latitude: l.coordinate.latitude,
+                        longitude: l.coordinate.longitude,
+                        accuracy: l.horizontalAccuracy
+                    )
+                }
+            }
+            return nil
+        }
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            fetch.cancel()
+        }
+        defer {
+            timeout.cancel()
+            fetch.cancel()
+        }
+        do {
+            return try await fetch.value
+        } catch is CancellationError {
+            return nil
+        }
+    }
+
     func clearHome() {
+        reconcileTask?.cancel()
+        reconcileTask = nil
+        serviceSession?.invalidate()
+        serviceSession = nil
         if home != nil {
             let monitor = monitor()
             Task { await monitor.value.remove("home") }
@@ -275,8 +342,9 @@ final class Alerts: NSObject {
         home = nil
         defaults.removeObject(forKey: Key.home)
         // No home: count as away, so alerts aren't held back.
-        setPresence(false)
+        setPresence(false, force: true)
         isHome = nil
+        lastPresenceError = nil
         defaults.removeObject(forKey: Key.isHome)
     }
 
@@ -292,6 +360,12 @@ final class Alerts: NSObject {
             let monitor = await ready.value
             do {
                 for try await event in await monitor.events where event.identifier == "home" {
+                    let stateName = switch event.state {
+                    case .satisfied: "home"
+                    case .unsatisfied: "away"
+                    default: "unknown(\(event.state.rawValue))"
+                    }
+                    DebugLog.info("alerts", "Geofence event: \(stateName)")
                     switch event.state {
                     case .satisfied: self?.setPresence(true)
                     case .unsatisfied: self?.setPresence(false)
@@ -299,33 +373,160 @@ final class Alerts: NSObject {
                     }
                 }
             } catch {
+                DebugLog.warn("alerts", "Home monitor error: \(error.localizedDescription)")
                 print("whitebox: home monitor: \(error)")
             }
         }
         return ready
     }
 
-    /// Watch the home geofence (replacing any earlier one).
-    private func startMonitoring() {
+    /// Watch the home geofence. When `replace` is false (normal/background launch),
+    /// keep an existing matching condition intact so pending/last geofence events
+    /// are never clobbered by a stale cached assumption.
+    private func startMonitoring(replace: Bool) {
         guard let home else { return }
+        ensureServiceSession()
         let assumed: CLMonitor.Event.State = isHome == true ? .satisfied : .unsatisfied
         let monitor = monitor()
-        Task {
-            await monitor.value.add(CLMonitor.CircularGeographicCondition(center: home.coordinate, radius: home.radius), identifier: "home", assuming: assumed)
+        Task { [weak self] in
+            let m = await monitor.value
+            let wanted = CLMonitor.CircularGeographicCondition(center: home.coordinate, radius: home.radius)
+            if !replace,
+               let record = await m.record(for: "home"),
+               let existing = record.condition as? CLMonitor.CircularGeographicCondition,
+               abs(existing.center.latitude - home.latitude) < 1e-6,
+               abs(existing.center.longitude - home.longitude) < 1e-6,
+               abs(existing.radius - home.radius) < 1
+            {
+                switch record.lastEvent.state {
+                case .satisfied: self?.setPresence(true)
+                case .unsatisfied: self?.setPresence(false)
+                default: break
+                }
+                return
+            }
+            await m.add(wanted, identifier: "home", assuming: assumed)
         }
     }
 
-    private func setPresence(_ home: Bool) {
+    /// Reconcile `isHome` in the foreground against both `CLMonitor`'s last event
+    /// and a live GPS fix, self-healing if a background geofence crossing was missed.
+    func reconcilePresence() {
+        guard let home else { return }
+        guard locationAuth == .authorizedAlways || locationAuth == .authorizedWhenInUse else { return }
+        reconcileTask?.cancel()
+        let targetHome = home
+        let monitor = monitor()
+        reconcileTask = Task { [weak self] in
+            guard let self else { return }
+            let m = await monitor.value
+            let recorded = await m.record(for: "home")?.lastEvent.state
+            if let recorded {
+                switch recorded {
+                case .satisfied: self.setPresence(true)
+                case .unsatisfied: self.setPresence(false)
+                default: break
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let homeLoc = CLLocation(latitude: targetHome.latitude, longitude: targetHome.longitude)
+            let fix: LocationFix?
+            if let cached = self.location.location,
+               abs(cached.timestamp.timeIntervalSinceNow) < 30,
+               cached.horizontalAccuracy >= 0,
+               cached.horizontalAccuracy < 100
+            {
+                fix = LocationFix(
+                    latitude: cached.coordinate.latitude,
+                    longitude: cached.coordinate.longitude,
+                    accuracy: cached.horizontalAccuracy
+                )
+            } else {
+                fix = try? await self.locateOnceForReconcile(
+                    homeLat: targetHome.latitude,
+                    homeLon: targetHome.longitude,
+                    radius: targetHome.radius,
+                    timeoutSeconds: 6
+                )
+            }
+            guard !Task.isCancelled, self.home == targetHome, let fix else { return }
+            let dist = CLLocation(latitude: fix.latitude, longitude: fix.longitude).distance(from: homeLoc)
+            let decided: Bool?
+            if fix.accuracy < 100 {
+                decided = dist <= targetHome.radius
+            } else if dist + fix.accuracy <= targetHome.radius {
+                decided = true
+            } else if dist - fix.accuracy > targetHome.radius {
+                decided = false
+            } else {
+                decided = nil
+            }
+            guard let currentlyHome = decided else { return }
+            if self.isHome != currentlyHome {
+                DebugLog.info("alerts", "Foreground location corrected presence -> \(currentlyHome ? "home" : "away") (dist=\(Int(dist))m, acc=\(Int(fix.accuracy))m)")
+            }
+            self.setPresence(currentlyHome)
+            // Keep CLMonitor's assumed state aligned if it disagreed with reality.
+            let expectedState: CLMonitor.Event.State = currentlyHome ? .satisfied : .unsatisfied
+            if recorded != expectedState {
+                self.startMonitoring(replace: true)
+            }
+        }
+    }
+
+    private func locateOnceForReconcile(homeLat: Double, homeLon: Double, radius: Double, timeoutSeconds: Double) async throws -> LocationFix? {
+        let fetch = Task<LocationFix?, Error> {
+            let homeLoc = CLLocation(latitude: homeLat, longitude: homeLon)
+            for try await update in CLLocationUpdate.liveUpdates() {
+                if Task.isCancelled { return nil }
+                if update.authorizationDenied || update.authorizationDeniedGlobally || update.accuracyLimited {
+                    return nil
+                }
+                if let l = update.location, l.horizontalAccuracy >= 0 {
+                    let dist = l.distance(from: homeLoc)
+                    if l.horizontalAccuracy < 100
+                        || dist + l.horizontalAccuracy <= radius
+                        || dist - l.horizontalAccuracy > radius
+                    {
+                        return LocationFix(
+                            latitude: l.coordinate.latitude,
+                            longitude: l.coordinate.longitude,
+                            accuracy: l.horizontalAccuracy
+                        )
+                    }
+                }
+            }
+            return nil
+        }
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            fetch.cancel()
+        }
+        defer {
+            timeout.cancel()
+            fetch.cancel()
+        }
+        do {
+            return try await fetch.value
+        } catch is CancellationError {
+            return nil
+        }
+    }
+
+    private func setPresence(_ home: Bool, force: Bool = false) {
         let changed = isHome != home
         isHome = home
         defaults.set(home, forKey: Key.isHome)
-        if changed { sendPresence(home) }
+        if changed || force { sendPresence(home) }
     }
 
     /// Tell each camera (or one) whether this phone is home. Works in the
     /// background while locked: no Secure Enclave key is involved.
     private func sendPresence(_ home: Bool, only camera: String? = nil) {
-        guard let device = defaults.string(forKey: Key.device) else { return }
+        guard let device = defaults.string(forKey: Key.device) else {
+            DebugLog.warn("alerts", "Presence skipped: missing device ID")
+            return
+        }
         let ts = UInt64(Date().timeIntervalSince1970 * 1000)
         let targets = targets.filter { camera == nil || $0.cameraID == camera }
         guard !targets.isEmpty else { return }
@@ -351,15 +552,30 @@ final class Alerts: NSObject {
         bg.set(app.beginBackgroundTask(withName: "presence") { bg.end() })
         Task {
             var allSent = true
+            var lastErr: String?
             for t in targets {
-                guard let key = PushKeys.key(camera: t.cameraID), let blob = try? PushBox.sealPresence(key: key, device: device, home: home, ts: ts) else { continue }
+                guard let key = PushKeys.key(camera: t.cameraID) else {
+                    allSent = false
+                    lastErr = "Missing push key for camera"
+                    DebugLog.warn("alerts", "Presence to \(t.hubID) skipped: no push key yet")
+                    continue
+                }
+                guard let blob = try? PushBox.sealPresence(key: key, device: device, home: home, ts: ts) else {
+                    allSent = false
+                    lastErr = "Could not seal presence"
+                    continue
+                }
                 do {
                     try await Self.post(t, device: device, blob: blob)
+                    DebugLog.info("alerts", "Presence (\(home ? "home" : "away")) sent to \(t.hubID)")
                 } catch {
                     allSent = false
+                    lastErr = error.localizedDescription
+                    DebugLog.warn("alerts", "Presence to \(t.hubID) failed: \(error.localizedDescription)")
                     print("whitebox: presence to \(t.hubID): \(error)")
                 }
             }
+            self.lastPresenceError = allSent ? nil : lastErr
             if allSent, camera == nil { defaults.set(Date().timeIntervalSince1970, forKey: Key.presenceSent) }
             bg.end()
         }
@@ -375,7 +591,8 @@ final class Alerts: NSObject {
         r.timeoutInterval = 15
         let (_, resp) = try await URLSession.shared.data(for: r)
         guard let code = (resp as? HTTPURLResponse)?.statusCode, (200..<300).contains(code) else {
-            throw URLError(.badServerResponse)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            throw NSError(domain: "WhiteboxPresence", code: code, userInfo: [NSLocalizedDescriptionKey: "Relay returned HTTP \(code)"])
         }
     }
 }
@@ -383,7 +600,15 @@ final class Alerts: NSObject {
 extension Alerts: CLLocationManagerDelegate {
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
-        Task { @MainActor in self.locationAuth = status }
+        let precise = manager.accuracyAuthorization == .fullAccuracy
+        Task { @MainActor in
+            self.locationAuth = status
+            self.preciseLocation = precise
+            if self.home != nil, status == .authorizedAlways || status == .authorizedWhenInUse {
+                self.startMonitoring(replace: false)
+                self.reconcilePresence()
+            }
+        }
     }
 }
 
@@ -395,11 +620,21 @@ extension Alerts: UNUserNotificationCenterDelegate {
         completionHandler(camera != nil && camera == watching ? [] : [.banner, .list, .sound])
     }
 
-    /// Tapped: open that camera.
+    /// Tapped: open that camera and jump straight to the alert's playback timestamp.
     @MainActor
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
-        if let camera = response.notification.request.content.userInfo["c"] as? String {
-            onOpenCamera?(camera)
+        let info = response.notification.request.content.userInfo
+        if let camera = info["c"] as? String {
+            var alertAtMs: UInt64?
+            if let payload = info["p"] as? String,
+               let key = PushKeys.key(camera: camera),
+               let note = try? PushBox.open(key: key, camera: camera, payload: payload) {
+                alertAtMs = note.atMs
+            } else {
+                alertAtMs = UInt64(response.notification.date.timeIntervalSince1970 * 1000)
+            }
+            DebugLog.info("alerts", "Tapped alert for \(camera) atMs=\(alertAtMs.map(String.init) ?? "nil")")
+            onOpenCamera?(camera, alertAtMs)
         }
         completionHandler()
     }

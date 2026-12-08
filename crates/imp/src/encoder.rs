@@ -414,8 +414,8 @@ impl Encoder {
         };
         // Every slice we hand out is built from these vendor-supplied numbers, so
         // a frame whose packs do not fit its buffer is dropped (and released by
-        // Drop) here, before anything can read past the mapping. Seen once on a
-        // Pan v3: a ~1.9 GB "frame" that aborted the daemon on allocation.
+        // Drop) here, before anything can read past the mapping. Seen once on
+        // T31 hardware: a ~1.9 GB "frame" that aborted the daemon on allocation.
         // libimp writes C bools that are not 0/1 (see imp-sys/wrapper.h); they
         // are plain bytes now. Note the first one seen, as evidence.
         if stream.raw.isVI > 1 || stream.packs_raw().iter().any(|p| p.frameEnd > 1) {

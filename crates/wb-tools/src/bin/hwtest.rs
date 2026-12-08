@@ -7,7 +7,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use t31_hal::{Button, FilterMode, IrCut, Led, Motors, PanV3};
+use t31_hal::{Button, FilterMode, IrCut, Led, Motors, T31Board};
 
 fn main() {
     wb_core::logger::init();
@@ -59,7 +59,7 @@ fn motors() -> wb_core::Result<()> {
 }
 
 fn ircut() -> wb_core::Result<()> {
-    let mut ir = IrCut::pan_v3()?;
+    let mut ir = IrCut::t31()?;
     ir.set(FilterMode::Night)?;
     log::info!("ircut: night");
     sleep(Duration::from_secs(1));
@@ -70,8 +70,8 @@ fn ircut() -> wb_core::Result<()> {
 
 fn leds() -> wb_core::Result<()> {
     let mut ir = Led::ir_illuminator()?;
-    let mut blue = Led::class(PanV3::LED_BLUE)?;
-    let mut red = Led::class(PanV3::LED_RED)?;
+    let mut blue = Led::class(T31Board::LED_BLUE)?;
+    let mut red = Led::class(T31Board::LED_RED)?;
     for i in 0..3 {
         ir.set(true)?;
         blue.set(i % 2 == 0)?;
@@ -85,7 +85,7 @@ fn leds() -> wb_core::Result<()> {
 }
 
 fn button() -> wb_core::Result<()> {
-    let mut b = Button::open(PanV3::BUTTON_KEY)?;
+    let mut b = Button::open(T31Board::BUTTON_KEY)?;
     log::info!("button: watching fd {} for 5s", b.fd());
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(5) {

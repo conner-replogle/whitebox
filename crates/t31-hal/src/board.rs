@@ -1,9 +1,9 @@
-//! Pin map for the Wyze Cam Pan v3 (from thingino's board config).
+//! Reference pin map for Ingenic T31 boards (from thingino's board config).
 
-/// Wyze Cam Pan v3 (T31X, GC2053, ATBM6031).
-pub struct PanV3;
+/// Reference Ingenic T31X board pin map (T31X, GC2053, ATBM6031).
+pub struct T31Board;
 
-impl PanV3 {
+impl T31Board {
     /// IR-cut filter H-bridge pins: (A, B). Pulse A=1,B=0 for day.
     pub const IRCUT: (u32, u32) = (50, 49);
     /// 850 nm IR illuminator, active high.
@@ -15,6 +15,6 @@ impl PanV3 {
     pub const BUTTON_KEY: u16 = 28;
     /// Speaker amp GPIO (owned by the kernel audio driver; do not touch).
     pub const SPEAKER_AMP: u32 = 7;
-    /// IR-cut switching pulse. 10 ms is unreliable on some Wyze units.
+    /// IR-cut switching pulse. 10 ms is unreliable on some T31 boards.
     pub const IRCUT_PULSE_MS: u64 = 100;
 }

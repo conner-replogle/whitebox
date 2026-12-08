@@ -4,7 +4,7 @@ use std::io;
 use std::thread::sleep;
 use std::time::Duration;
 
-use crate::board::PanV3;
+use crate::board::T31Board;
 use crate::gpio::{Gpio, Level};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,11 +32,11 @@ impl IrCut {
         })
     }
 
-    pub fn pan_v3() -> io::Result<IrCut> {
+    pub fn t31() -> io::Result<IrCut> {
         Self::new(
-            PanV3::IRCUT.0,
-            PanV3::IRCUT.1,
-            Duration::from_millis(PanV3::IRCUT_PULSE_MS),
+            T31Board::IRCUT.0,
+            T31Board::IRCUT.1,
+            Duration::from_millis(T31Board::IRCUT_PULSE_MS),
         )
     }
 

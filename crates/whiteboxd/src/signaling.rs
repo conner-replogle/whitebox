@@ -9,6 +9,7 @@
 //! pairing and join policy (`wb_trust::Trust`, shared with the media loop for
 //! the owner commands on the control channel), and decides which phones get
 //! a push alert when motion starts (notify.rs).
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
@@ -82,6 +83,8 @@ pub enum ToMedia {
     JoinRequested(PendingJoin),
     /// End this device's sessions.
     Revoked(String),
+    /// Paired device registry changed (claim/approve/revoke): refresh cloud keyring.
+    DevicesPublished,
 }
 
 #[derive(Debug)]
@@ -191,6 +194,7 @@ pub fn spawn(server: &str, token: Option<String>, capabilities: Vec<String>, tru
             paired: Bucket::new(PAIRED_BURST, PAIRED_REFILL),
             guests_open: None,
             notify: Notify::load(Some(notify)),
+            pending_presence: BTreeMap::new(),
             pending_alert: None,
         };
         s.run();
@@ -219,6 +223,8 @@ struct Worker {
     guests_open: Option<bool>,
     /// Phones' push settings and presence.
     notify: Notify,
+    /// Presence blobs that arrived before we learned a device's push key (replayed on `on_notify`).
+    pending_presence: BTreeMap<String, String>,
     pending_alert: Option<PendingAlert>,
 }
 
@@ -384,7 +390,11 @@ impl Worker {
                             merge_labels(&mut p.labels, &labels);
                         }
                         let due = self.notify.detected(Instant::now(), &labels, |id| ids.iter().any(|p| p == id));
-                        if !due.is_empty() {
+                        if due.is_empty() {
+                            if self.notify.anyone_home(&|id: &str| ids.iter().any(|p| p == id)) {
+                                log::info!("notify: someone is home; no alerts for {:?}", labels);
+                            }
+                        } else {
                             if let Some(p) = self.pending_alert.as_mut().filter(|p| p.at_ms == at_ms) {
                                 p.due.extend(due);
                             } else {
@@ -555,6 +565,13 @@ impl Worker {
             Ok(()) => {
                 log::info!("notify: {device}: {:?}{}", settings.mode, if settings.token.is_empty() { " (no token)" } else { "" });
                 self.notify.set(device, settings);
+                if let Some(blob) = self.pending_presence.remove(device) {
+                    match self.notify.presence(device, &blob) {
+                        Ok(Some(home)) => log::info!("notify: {device} is {} (replayed)", if home { "home" } else { "away" }),
+                        Ok(None) => {}
+                        Err(e) => log::warn!("notify: replayed presence from {device} refused: {e}"),
+                    }
+                }
             }
             Err(why) => log::warn!("notify: {device}: refusing settings: {why}"),
         }
@@ -596,7 +613,10 @@ impl Worker {
                     }
                 }
             }
-            Action::Publish(devices) => HubFrame::new(HubMsg::Devices { devices }),
+            Action::Publish(devices) => {
+                self.to_media(ToMedia::DevicesPublished);
+                HubFrame::new(HubMsg::Devices { devices })
+            }
             Action::JoinRequested(r) => {
                 self.to_media(ToMedia::JoinRequested(r));
                 return Ok(());
@@ -604,6 +624,7 @@ impl Worker {
             Action::Revoked(id) => {
                 let paired: Vec<String> = self.trust().hub_devices().into_iter().map(|d| d.id).collect();
                 self.notify.retain(|d| d != id && paired.iter().any(|p| p == d));
+                self.pending_presence.remove(&id);
                 self.to_media(ToMedia::Revoked(id));
                 return Ok(());
             }
@@ -681,7 +702,11 @@ impl Worker {
                 }
                 match self.notify.presence(&device, &blob) {
                     Ok(Some(home)) => log::info!("notify: {device} is {}", if home { "home" } else { "away" }),
-                    Ok(None) => {}
+                    Ok(None) => log::debug!("notify: presence from {device} unchanged/stale"),
+                    Err(e) if e == "no push key from this device" => {
+                        log::debug!("notify: buffering presence from {device} until push key arrives");
+                        self.pending_presence.insert(device, blob);
+                    }
                     Err(e) => log::warn!("notify: presence from {device} refused: {e}"),
                 }
             }

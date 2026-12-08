@@ -164,7 +164,10 @@ final class PeerConnection {
         AudioDevice.shared.setTalk(on)
         if on {
             if micTrack == nil {
-                let source = Self.factory.audioSource(with: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
+                // WebRTC's echo canceller keeps the camera's own audio (playing
+                // on our speaker) out of what we send; iOS voice processing is off.
+                let processing = ["googEchoCancellation": "true", "googNoiseSuppression": "true", "googAutoGainControl": "true", "googHighpassFilter": "true"]
+                let source = Self.factory.audioSource(with: RTCMediaConstraints(mandatoryConstraints: processing, optionalConstraints: nil))
                 micTrack = Self.factory.audioTrack(with: source, trackId: "talk")
             }
             micTrack?.isEnabled = true
@@ -232,16 +235,21 @@ final class PeerConnection {
         }
 
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
+            DebugLog.info("webrtc", "RTCPeerConnectionState -> \(state.rawValue)")
             emit(.connection(state))
         }
 
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
             let srflx = candidate.sdp.contains(" typ srflx")
             let relay = candidate.sdp.contains(" typ relay")
-            if srflx || relay { emit(.candidate(srflx: srflx, relay: relay)) }
+            if srflx || relay {
+                DebugLog.debug("webrtc", "ICE candidate (\(relay ? "relay/TURN" : "srflx"))")
+                emit(.candidate(srflx: srflx, relay: relay))
+            }
         }
 
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
+            DebugLog.debug("webrtc", "ICE gathering -> \(newState.rawValue)")
             if newState == .complete { emit(.gatheringComplete) }
         }
 
@@ -265,7 +273,9 @@ final class PeerConnection {
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
         nonisolated func peerConnectionShouldNegotiate(_ pc: RTCPeerConnection) {}
-        nonisolated func peerConnection(_ pc: RTCPeerConnection, didChange newState: RTCIceConnectionState) {}
+        nonisolated func peerConnection(_ pc: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
+            DebugLog.info("webrtc", "ICE connection -> \(newState.rawValue)")
+        }
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
         nonisolated func peerConnection(_ pc: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
     }

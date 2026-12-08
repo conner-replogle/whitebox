@@ -44,8 +44,8 @@ pub struct AutoDayNightConfig {
 
 impl Default for AutoDayNightConfig {
     fn default() -> Self {
-        // Defaults from thingino's raptor `ric` luma trigger, which is tuned
-        // on Wyze hardware.
+        // Defaults from thingino's raptor `ric` luma trigger, tuned on
+        // Ingenic T31 hardware.
         Self {
             night_luma_below: 20,
             night_gain_above: 80_000,

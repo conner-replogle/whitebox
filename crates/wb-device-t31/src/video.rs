@@ -10,7 +10,7 @@ use crate::VideoSettings;
 /// Field order is the vendor's teardown order after `Drop::drop` has stopped
 /// the encoder and source: unbind, destroy channel, destroy group, destroy
 /// source.
-pub struct PanV3Video {
+pub struct T31Video {
     bind: imp::Binding,
     enc: imp::Encoder,
     jpeg: Option<imp::Encoder>,
@@ -20,7 +20,7 @@ pub struct PanV3Video {
     info: StreamInfo,
 }
 
-impl PanV3Video {
+impl T31Video {
     pub(crate) fn open(sys: &imp::System, v: &VideoSettings) -> Result<Self> {
         let fs_cfg = if (v.width, v.height) == (1920, 1080) {
             imp::FrameSourceConfig::main_1080p(v.fps)
@@ -51,7 +51,7 @@ impl PanV3Video {
         fs.enable().map_err(error::imp)?;
         let fd = enc.fd().ok();
         log::info!(
-            "pan-v3: video {}x{}@{} {:?} {}kbps (fd {:?})",
+            "t31: video {}x{}@{} {:?} {}kbps (fd {:?})",
             v.width,
             v.height,
             v.fps,
@@ -91,7 +91,7 @@ impl PanV3Video {
     }
 }
 
-impl Drop for PanV3Video {
+impl Drop for T31Video {
     fn drop(&mut self) {
         self.enc.stop();
         if let Some(j) = &self.jpeg {
@@ -102,10 +102,10 @@ impl Drop for PanV3Video {
     }
 }
 
-/// A borrowed encoded frame from the Pan v3's hardware encoder.
-pub struct PanV3Frame<'a>(imp::Stream<'a>);
+/// A borrowed encoded frame from the T31 hardware encoder.
+pub struct T31Frame<'a>(imp::Stream<'a>);
 
-impl EncodedFrame for PanV3Frame<'_> {
+impl EncodedFrame for T31Frame<'_> {
     fn pts_us(&self) -> i64 {
         self.0.timestamp_us()
     }
@@ -120,8 +120,8 @@ impl EncodedFrame for PanV3Frame<'_> {
     }
 }
 
-impl VideoSource for PanV3Video {
-    type Frame<'a> = PanV3Frame<'a>;
+impl VideoSource for T31Video {
+    type Frame<'a> = T31Frame<'a>;
 
     fn info(&self) -> StreamInfo {
         self.info
@@ -129,12 +129,12 @@ impl VideoSource for PanV3Video {
     fn ready_fd(&self) -> Option<RawFd> {
         self.fd
     }
-    fn next_frame(&mut self, block: bool) -> Result<Option<PanV3Frame<'_>>> {
+    fn next_frame(&mut self, block: bool) -> Result<Option<T31Frame<'_>>> {
         Ok(self
             .enc
             .get_stream(block)
             .map_err(error::imp)?
-            .map(PanV3Frame))
+            .map(T31Frame))
     }
     fn request_keyframe(&self) -> Result<()> {
         self.enc.request_idr().map_err(error::imp)
@@ -147,7 +147,7 @@ impl VideoSource for PanV3Video {
     }
 }
 
-impl Snapshot for PanV3Video {
+impl Snapshot for T31Video {
     fn snapshot_jpeg(&mut self) -> Result<Vec<u8>> {
         let jpeg = self.jpeg.as_mut().ok_or(Error::Unsupported(
             "snapshots not enabled (VideoSettings::jpeg_quality)",

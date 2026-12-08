@@ -11,10 +11,23 @@
   "durable_objects": {
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]
   },
+  "r2_buckets": [
+    { "binding": "RECORDINGS", "bucket_name": "whitebox-recordings" }
+  ],
+  "d1_databases": [
+    {
+      "binding": "FEEDBACK_DB",
+      "database_name": "whitebox-feedback",
+      "database_id": "ff7525a0-57e4-499b-8965-1426ab144c15"
+    }
+  ],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
   "version_metadata": { "binding": "CF_VERSION" },
   "vars": {
     "CAMERA_ID": "pan",
+    // Default & maximum per-camera E2E cloud storage quotas (MiB).
+    "DEFAULT_CLOUD_QUOTA_MB": "10240",
+    "MAX_CLOUD_QUOTA_MB": "524288",
     // Push alerts (Apple): the team and the app's bundle id.
     "APNS_TEAM_ID": "4VLGT28337",
     "APNS_TOPIC": "sh.whitebox.app"

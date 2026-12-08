@@ -7,7 +7,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc -p tsconfig.worker.json",
     "cf-typegen": "wrangler types worker/worker-configuration.d.ts",
-    "test": "node --test worker/*.test.ts"
+    "test": "node --test worker/tests/*.test.ts"
   },
   "dependencies": {
     "hono": "^4.13.23"

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::ChaCha20Poly1305;
 
-use crate::container::{nonce, RecordingKey};
+use crate::container::{nonce, RecordingKey, RecordingKeyring};
 use crate::store::{bucket_dir, BUCKET_MS};
 
 pub const MAGIC: &[u8; 4] = b"WBT1";
@@ -53,10 +53,17 @@ pub struct ThumbWriter {
 
 impl ThumbWriter {
     pub fn create(path: &Path, key: Option<&RecordingKey>) -> io::Result<Self> {
+        Self::create_epoch(path, key.map(|k| (0, k)))
+    }
+
+    /// Create a thumbnails file sealed with `(epoch, key)`. The 4-byte LE
+    /// `epoch` is stored in header bytes `6..10` (0 in legacy files).
+    pub fn create_epoch(path: &Path, key: Option<(u32, &RecordingKey)>) -> io::Result<Self> {
         let mut hdr = [0u8; HEADER_LEN as usize];
         hdr[0..4].copy_from_slice(MAGIC);
         hdr[4] = 1;
-        let cipher = key.map(|k| {
+        let cipher = key.map(|(epoch, k)| {
+            hdr[6..10].copy_from_slice(&epoch.to_le_bytes());
             getrandom::fill(&mut hdr[FILE_ID]).expect("OS random source");
             hdr[5] |= FLAG_SEALED;
             k.file_cipher(&hdr[FILE_ID], INFO)
@@ -127,9 +134,14 @@ pub fn list(path: &Path) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-/// The JPEG of one entry of `path`. Fails if the file is sealed and `key`
-/// can't open it (wrong key, or the record was altered or moved).
+/// The JPEG of one entry of `path` using a single key (epoch 0).
 pub fn read(path: &Path, key: Option<&RecordingKey>, e: &Entry) -> io::Result<Vec<u8>> {
+    let ring = key.cloned().map(RecordingKeyring::single);
+    read_keyring(path, ring.as_ref(), e)
+}
+
+/// The JPEG of one entry of `path` using an epoch keyring.
+pub fn read_keyring(path: &Path, keyring: Option<&RecordingKeyring>, e: &Entry) -> io::Result<Vec<u8>> {
     let mut f = File::open(path)?;
     let mut hdr = [0u8; HEADER_LEN as usize];
     f.read_exact(&mut hdr)?;
@@ -143,7 +155,10 @@ pub fn read(path: &Path, key: Option<&RecordingKey>, e: &Entry) -> io::Result<Ve
     if hdr[5] & FLAG_SEALED == 0 {
         return Ok(data);
     }
-    let key = key.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "sealed thumbnail and no key"))?;
+    let epoch = u32::from_le_bytes(hdr[6..10].try_into().expect("4 bytes"));
+    let key = keyring
+        .and_then(|kr| kr.get(epoch))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "sealed thumbnail and no matching epoch key"))?;
     let body = data.len().checked_sub(TAG_LEN).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short record"))?;
     let tag: [u8; TAG_LEN] = data[body..].try_into().expect("16 bytes");
     data.truncate(body);

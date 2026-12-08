@@ -8,7 +8,7 @@ use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 use wb_core::{AudioSink, Ptz};
-use wb_device_t31::{AudioSettings, Config, PanV3};
+use wb_device_t31::{AudioSettings, Config, T31Camera};
 
 const SR: f32 = 16_000.0;
 
@@ -38,7 +38,7 @@ struct Cue {
 }
 
 fn run() -> wb_core::Result<()> {
-    let mut cam = PanV3::open(&Config {
+    let mut cam = T31Camera::open(&Config {
         ptz: true,
         speaker: Some(AudioSettings { volume: Some(100), ..AudioSettings::default() }),
         ..Default::default()

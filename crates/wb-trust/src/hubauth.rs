@@ -22,9 +22,11 @@ const CAMERA_CONTEXT: &[u8] = b"whitebox.v2 camera-auth\0";
 /// Largest clock difference the hub accepts.
 pub const MAX_SKEW_MS: u64 = 5 * 60 * 1000;
 
-/// What a token is for: the WebSocket (`/api/ws`) or TURN credentials (`/api/ice`).
+/// What a token is for: the WebSocket (`/api/ws`), TURN credentials (`/api/ice`),
+/// or E2E cloud recording storage (`/api/cloud/*`).
 pub const PURPOSE_WS: &str = "ws";
 pub const PURPOSE_ICE: &str = "ice";
+pub const PURPOSE_CLOUD: &str = "cloud";
 
 #[derive(Serialize, Deserialize)]
 struct Payload {

@@ -2,6 +2,8 @@
 import type { NightMode } from "./NightMode";
 import type { OtaStatus } from "./OtaStatus";
 import type { PtzState } from "./PtzState";
+import type { StorageConfig } from "./StorageConfig";
+import type { StorageStats } from "./StorageStats";
 
 export type CameraState = { 
 /**
@@ -60,4 +62,12 @@ standby?: boolean,
 /**
  * On-camera object detection (person / pet / vehicle) is active.
  */
-detection?: boolean, };
+detection?: boolean, 
+/**
+ * Configurable smart local retention & E2E R2 cloud backup settings.
+ */
+storage?: StorageConfig | null, 
+/**
+ * Snapshot of local SD and cloud R2 storage usage.
+ */
+storage_stats?: StorageStats | null, };

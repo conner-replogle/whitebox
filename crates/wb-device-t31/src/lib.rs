@@ -1,6 +1,6 @@
-//! The Wyze Cam Pan v3 behind the `wb-core` traits.
+//! Ingenic T31 camera behind the `wb-core` traits.
 //!
-//! [`PanV3::open`] brings the whole device up in the vendor's required order
+//! [`T31Camera::open`] brings the whole device up in the vendor's required order
 //! and [`Drop`] takes it down in reverse. Subsystems are opt-in so a tool can
 //! open just what it needs (e.g. PTZ without video).
 #![forbid(unsafe_code)]
@@ -15,12 +15,12 @@ mod video;
 
 use wb_core::{Result, VideoCodec};
 
-pub use audio::{AudioSettings, PanV3Mic, PanV3PcmFrame, PanV3Speaker};
-pub use motion::{MotionSettings, PanV3Motion, THUMB_QUALITY};
-pub use night::PanV3Night;
+pub use audio::{AudioSettings, T31Mic, T31PcmFrame, T31Speaker};
+pub use motion::{MotionSettings, T31Motion, THUMB_QUALITY};
+pub use night::T31Night;
 pub use owners::{audio_owners, hardware_owners};
-pub use ptz::PanV3Ptz;
-pub use video::{PanV3Frame, PanV3Video};
+pub use ptz::T31Ptz;
+pub use video::{T31Frame, T31Video};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VideoSettings {
@@ -67,18 +67,18 @@ pub struct Config {
 
 /// The device. Field order is drop order: streams first, then auxiliary
 /// hardware, then the libimp system root last.
-pub struct PanV3 {
-    video: Option<PanV3Video>,
-    motion: Option<PanV3Motion>,
-    mic: Option<PanV3Mic>,
-    speaker: Option<PanV3Speaker>,
-    night: Option<PanV3Night>,
-    ptz: Option<PanV3Ptz>,
+pub struct T31Camera {
+    video: Option<T31Video>,
+    motion: Option<T31Motion>,
+    mic: Option<T31Mic>,
+    speaker: Option<T31Speaker>,
+    night: Option<T31Night>,
+    ptz: Option<T31Ptz>,
     system: Option<imp::System>,
 }
 
-impl PanV3 {
-    pub fn open(cfg: &Config) -> Result<PanV3> {
+impl T31Camera {
+    pub fn open(cfg: &Config) -> Result<T31Camera> {
         let needs_imp = cfg.video.is_some() || cfg.night_vision || cfg.motion.is_some();
         let system = if needs_imp {
             owners::ensure_free()?;
@@ -94,28 +94,28 @@ impl PanV3 {
             None
         };
         let video = match (&system, cfg.video) {
-            (Some(sys), Some(v)) => Some(PanV3Video::open(sys, &v)?),
+            (Some(sys), Some(v)) => Some(T31Video::open(sys, &v)?),
             _ => None,
         };
         let motion = match (&system, cfg.motion) {
-            (Some(sys), Some(m)) => Some(PanV3Motion::open(sys, &m)?),
+            (Some(sys), Some(m)) => Some(T31Motion::open(sys, &m)?),
             _ => None,
         };
         let night = match (&system, cfg.night_vision) {
-            (Some(sys), true) => Some(PanV3Night::open(sys.isp())?),
+            (Some(sys), true) => Some(T31Night::open(sys.isp())?),
             _ => None,
         };
         if cfg.mic.is_some() || cfg.speaker.is_some() {
             owners::ensure_audio_free()?;
         }
-        let mic = cfg.mic.map(|a| PanV3Mic::open(&a)).transpose()?;
-        let speaker = cfg.speaker.map(|a| PanV3Speaker::open(&a)).transpose()?;
+        let mic = cfg.mic.map(|a| T31Mic::open(&a)).transpose()?;
+        let speaker = cfg.speaker.map(|a| T31Speaker::open(&a)).transpose()?;
         let ptz = if cfg.ptz {
-            Some(PanV3Ptz::open()?)
+            Some(T31Ptz::open()?)
         } else {
             None
         };
-        Ok(PanV3 {
+        Ok(T31Camera {
             video,
             motion,
             mic,
@@ -126,22 +126,22 @@ impl PanV3 {
         })
     }
 
-    pub fn video(&mut self) -> Option<&mut PanV3Video> {
+    pub fn video(&mut self) -> Option<&mut T31Video> {
         self.video.as_mut()
     }
-    pub fn motion(&mut self) -> Option<&mut PanV3Motion> {
+    pub fn motion(&mut self) -> Option<&mut T31Motion> {
         self.motion.as_mut()
     }
-    pub fn mic(&mut self) -> Option<&mut PanV3Mic> {
+    pub fn mic(&mut self) -> Option<&mut T31Mic> {
         self.mic.as_mut()
     }
-    pub fn speaker(&mut self) -> Option<&mut PanV3Speaker> {
+    pub fn speaker(&mut self) -> Option<&mut T31Speaker> {
         self.speaker.as_mut()
     }
-    pub fn night(&mut self) -> Option<&mut PanV3Night> {
+    pub fn night(&mut self) -> Option<&mut T31Night> {
         self.night.as_mut()
     }
-    pub fn ptz(&self) -> Option<&PanV3Ptz> {
+    pub fn ptz(&self) -> Option<&T31Ptz> {
         self.ptz.as_ref()
     }
     /// Direct ISP access for tuning not covered by the traits.
@@ -150,7 +150,7 @@ impl PanV3 {
     }
 }
 
-impl Drop for PanV3 {
+impl Drop for T31Camera {
     fn drop(&mut self) {
         // Explicit, readable order (fields would drop in this order anyway).
         drop(self.video.take());
@@ -160,6 +160,6 @@ impl Drop for PanV3 {
         drop(self.night.take());
         drop(self.ptz.take());
         drop(self.system.take());
-        log::debug!("pan-v3: closed");
+        log::debug!("t31: closed");
     }
 }

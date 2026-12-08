@@ -6,7 +6,7 @@
 //! into the camera's base (bottom of tilt travel) so anyone in the room can
 //! see the camera isn't looking, and comes back where it was afterwards.
 use wb_core::Ptz;
-use wb_device_t31::PanV3;
+use wb_device_t31::T31Camera;
 
 use crate::prefs::{Pose, PrefsFile};
 
@@ -14,7 +14,7 @@ use crate::prefs::{Pose, PrefsFile};
 /// changes even if saving fails (the error says it won't survive a restart).
 /// `home_pose` overrides the current motor position when turning privacy on
 /// while motion tracking has temporarily displaced the camera.
-pub fn set(cam: &mut PanV3, prefs: &mut PrefsFile, on: bool, home_pose: Option<Pose>) -> std::io::Result<()> {
+pub fn set(cam: &mut T31Camera, prefs: &mut PrefsFile, on: bool, home_pose: Option<Pose>) -> std::io::Result<()> {
     if prefs.prefs.privacy == on {
         return Ok(());
     }
@@ -35,7 +35,7 @@ pub fn set(cam: &mut PanV3, prefs: &mut PrefsFile, on: bool, home_pose: Option<P
 /// At startup: in privacy mode, turn the lens away again (the motor may have
 /// re-centred); out of it, return to the last saved user pose (or finish
 /// turning back from privacy mode if that was cut short).
-pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
+pub fn startup(cam: &mut T31Camera, prefs: &mut PrefsFile) {
     let save = if prefs.prefs.privacy {
         log::info!("privacy: on (kept from before the restart)");
         let noted = prefs.prefs.privacy_return.is_none() && remember(cam, prefs, None);
@@ -70,7 +70,7 @@ pub fn startup(cam: &mut PanV3, prefs: &mut PrefsFile) {
 
 /// Note where the lens looks, unless it is already turned away (keeps the
 /// pose from before). Whether it noted one.
-fn remember(cam: &mut PanV3, prefs: &mut PrefsFile, home_pose: Option<Pose>) -> bool {
+fn remember(cam: &mut T31Camera, prefs: &mut PrefsFile, home_pose: Option<Pose>) -> bool {
     let at = home_pose
         .filter(|a| a.tilt > 0)
         .or_else(|| {
@@ -87,7 +87,7 @@ fn remember(cam: &mut PanV3, prefs: &mut PrefsFile, home_pose: Option<Pose>) -> 
 }
 
 /// Turn the lens down into the base.
-fn hide(cam: &mut PanV3) {
+fn hide(cam: &mut T31Camera) {
     let Some(p) = cam.ptz() else { return };
     let pan = p.position().map(|a| a.pan).unwrap_or(0);
     if let Err(e) = p.move_to(pan, 0) {

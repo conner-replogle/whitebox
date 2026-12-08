@@ -1,0 +1,1 @@
+{"v":2,"id":42,"type":"set_storage_config","config":{"smart_retention":true,"hot_window_hours":12,"hot_reserve_pct":15,"context_pad_secs":15,"cloud_enabled":true,"cloud_mode":"continuous","cloud_max_mb":20480,"cloud_retention_days":30,"cloud_smart_retention":true,"cloud_pause_on_live":true}}

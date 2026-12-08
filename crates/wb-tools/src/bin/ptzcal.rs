@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use wb_core::{Ptz, VideoSource};
-use wb_device_t31::{Config, PanV3, VideoSettings};
+use wb_device_t31::{Config, T31Camera, VideoSettings};
 
 /// Downscale factor of the matched pictures (1920x1080 → 240x135).
 const DS: usize = 8;
@@ -28,7 +28,7 @@ struct Pic {
 }
 
 fn run(pan: i32, tilt: i32) -> wb_core::Result<()> {
-    let mut cam = PanV3::open(&Config {
+    let mut cam = T31Camera::open(&Config {
         video: Some(VideoSettings::h264_1080p(30, 2000)),
         ptz: true,
         ..Default::default()
@@ -71,7 +71,7 @@ fn run(pan: i32, tilt: i32) -> wb_core::Result<()> {
 }
 
 /// Keep the encoder drained for `d`.
-fn idle(cam: &mut PanV3, d: Duration) -> wb_core::Result<()> {
+fn idle(cam: &mut T31Camera, d: Duration) -> wb_core::Result<()> {
     let t = Instant::now();
     while t.elapsed() < d {
         let v = cam.video().unwrap();
@@ -81,7 +81,7 @@ fn idle(cam: &mut PanV3, d: Duration) -> wb_core::Result<()> {
     Ok(())
 }
 
-fn snap(cam: &mut PanV3) -> wb_core::Result<Pic> {
+fn snap(cam: &mut T31Camera) -> wb_core::Result<Pic> {
     let mut buf = Vec::new();
     let (w, h) = cam.video().unwrap().snap_luma(&mut buf)?;
     let (w, h) = (w as usize, h as usize);

@@ -1,4 +1,4 @@
-//! whiteboxd: the whitebox camera daemon for the Wyze Cam Pan v3.
+//! whiteboxd: the whitebox camera daemon for Ingenic T31 cameras.
 //!
 //! Live 1080p H.264 + Opus to paired iPhones over P2P WebRTC (str0m),
 //! signaling through the cloud hub in sealed boxes (wb-proto `whitebox.v2`,
@@ -15,6 +15,7 @@
 #[global_allocator]
 static ALLOC: wb_os::ProbeAlloc = wb_os::ProbeAlloc;
 
+mod cloud;
 mod detect;
 mod devmode;
 mod media;
@@ -34,7 +35,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use media::Options;
-use wb_device_t31::{AudioSettings, Config, MotionSettings, PanV3, VideoSettings};
+use wb_device_t31::{AudioSettings, Config, MotionSettings, T31Camera, VideoSettings};
 use wb_media::{Recorder, RecorderConfig};
 use wb_proto::NightMode;
 
@@ -56,6 +57,7 @@ struct Settings {
     speaker_volume: i32,
     speaker_gain: i32,
     rec: Option<RecorderConfig>,
+    rec_keyring: Option<(std::sync::Arc<std::sync::Mutex<wb_media::RecordingKeyring>>, PathBuf)>,
     options: Options,
 }
 
@@ -100,23 +102,63 @@ impl Settings {
             if !on("WB_REC_ON_ROOTFS", false) {
                 c.guard_dev = std::fs::metadata("/").ok().map(|m| m.dev());
             }
+            // Bounded tmpfs RAM spool used automatically when no SD card is mounted and cloud backup is on.
+            let spool_mb = num("WB_SPOOL_MB", 14);
+            if spool_mb > 0 {
+                c.spool = Some(wb_media::SpoolConfig {
+                    dir: PathBuf::from(env("WB_SPOOL_DIR").unwrap_or_else(|| "/tmp/whitebox-spool".into())),
+                    segment: Duration::from_secs(num("WB_SPOOL_SECS", 20)),
+                    max_bytes: spool_mb << 20,
+                    min_free_bytes: num("WB_SPOOL_FREE_MB", 16) << 20,
+                });
+            }
             c
         });
-        // Recordings are sealed with a key kept on the flash (never on the
-        // card): a card taken from the camera can't be watched.
+        // Recordings are sealed with an epoch keyring kept on the flash (never
+        // on the card), auto-migrating legacy `/etc/whitebox/recording.key` into epoch 0.
         let mut rec = rec;
-        if let Some(c) = rec.as_mut() {
-            let path = env("WB_REC_KEY").unwrap_or_else(|| "/etc/whitebox/recording.key".into());
-            let (key, created) =
-                wb_media::RecordingKey::load_or_create(std::path::Path::new(&path)).map_err(|e| format!("{path}: {e}"))?;
-            if created {
-                log::info!("recorder: new recording key in {path}");
-            }
-            c.key = Some(key);
+        let prefs_path: PathBuf = env("WB_PREFS").unwrap_or_else(|| "/etc/whitebox/prefs.json".into()).into();
+        let mut initial_prefs = prefs::PrefsFile::load(&prefs_path);
+        // Optional env overrides for smart retention & E2E cloud backup.
+        if let Some(v) = env("WB_SMART_RETENTION") {
+            initial_prefs.prefs.storage.smart_retention = !matches!(v.as_str(), "0" | "false" | "off");
         }
+        if let Some(v) = env("WB_CLOUD_REC") {
+            initial_prefs.prefs.storage.cloud_enabled = !matches!(v.as_str(), "0" | "false" | "off");
+        }
+        if let Some(v) = env("WB_CLOUD_MODE") {
+            initial_prefs.prefs.storage.cloud_mode = match v.as_str() {
+                "off" => wb_proto::CloudMode::Off,
+                "events" => wb_proto::CloudMode::Events,
+                _ => wb_proto::CloudMode::Continuous,
+            };
+        }
+        if let Some(mb) = env("WB_CLOUD_MAX_MB").and_then(|v| v.parse::<u64>().ok()) {
+            initial_prefs.prefs.storage.cloud_max_mb = mb;
+        }
+        if let Some(days) = env("WB_CLOUD_DAYS").and_then(|v| v.parse::<u32>().ok()) {
+            initial_prefs.prefs.storage.cloud_retention_days = days;
+        }
+        let rec_keyring = if let Some(c) = rec.as_mut() {
+            let legacy = env("WB_REC_KEY").unwrap_or_else(|| "/etc/whitebox/recording.key".into());
+            let kr_path: PathBuf = env("WB_REC_KEYRING").unwrap_or_else(|| "/etc/whitebox/recording-keys.json".into()).into();
+            let (ring, created) = wb_media::RecordingKeyring::load_or_create(&kr_path, Some(std::path::Path::new(&legacy)))
+                .map_err(|e| format!("{}: {e}", kr_path.display()))?;
+            if created {
+                log::info!("recorder: initialized epoch recording keyring in {} (epoch {})", kr_path.display(), ring.current_epoch());
+            }
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(ring));
+            c.keyring = Some(shared.clone());
+            c.retention = cloud::local_retention_policy(&initial_prefs.prefs.storage);
+            c.cloud_active = initial_prefs.prefs.storage.cloud_enabled && initial_prefs.prefs.storage.cloud_mode != wb_proto::CloudMode::Off;
+            Some((shared, kr_path))
+        } else {
+            None
+        };
+        let rec_max_bytes = rec.as_ref().map_or(0, |r| r.max_bytes);
         Ok(Self {
             server,
-            name: env("WB_NAME").unwrap_or_else(|| "Pan v3".into()),
+            name: env("WB_NAME").unwrap_or_else(|| "Camera".into()),
             identity: env("WB_IDENTITY").unwrap_or_else(|| "/etc/whitebox/identity.json".into()).into(),
             devices: env("WB_DEVICES").unwrap_or_else(|| "/etc/whitebox/devices.json".into()).into(),
             token,
@@ -144,9 +186,11 @@ impl Settings {
                 night,
                 stun_server: env("WB_STUN").unwrap_or_else(|| "stun.cloudflare.com:3478".into()),
                 rec_dir: rec.as_ref().map(|r| r.dir.clone()),
-                rec_key: rec.as_ref().and_then(|r| r.key.clone()),
+                rec_keyring: rec_keyring.as_ref().map(|(k, _)| k.clone()),
+                rec_max_bytes,
+                initial_storage: initial_prefs.prefs.storage,
                 stall_after: Some(num("WB_STALL_SECS", 10)).filter(|&n| n > 0).map(Duration::from_secs),
-                prefs: env("WB_PREFS").unwrap_or_else(|| "/etc/whitebox/prefs.json".into()).into(),
+                prefs: prefs_path,
                 // Recording thumbnails (scrubbing, motion events, alert pictures); WB_THUMB_SECS=0: off.
                 thumbs_every: Some(num("WB_THUMB_SECS", 10)).filter(|&n| n > 0).map(Duration::from_secs),
                 // On-camera object detection (YOLO11n INT8 MXU2); WB_DETECT=0: off.
@@ -158,6 +202,7 @@ impl Settings {
                 ota: ota::OtaConfig::from_env(rec.as_ref().map(|r| r.dir.clone())),
             },
             rec,
+            rec_keyring,
         })
     }
 
@@ -207,19 +252,53 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
         night_vision: true,
         ptz: true,
     };
-    let cam = match PanV3::open(&cfg) {
+    let cam = match T31Camera::open(&cfg) {
         Ok(c) => c,
         Err(wb_core::Error::Busy(what)) if what.contains("motor") => {
             log::warn!("{what}; running without PTZ");
             cfg.ptz = false;
-            PanV3::open(&cfg)?
+            T31Camera::open(&cfg)?
         }
         Err(e) => return Err(e.into()),
     };
     lock.outlive_hardware()?;
     // After vendor init: libimp/libalog may install their own handlers.
     let stop = wb_os::stop_flag();
-    let recorder = s.rec.clone().map(Recorder::spawn).transpose()?;
+    let (identity, created) = wb_trust::Identity::load_or_create(&s.identity)?;
+    if created {
+        log::info!("trust: new camera identity {} in {}", identity.id(), s.identity.display());
+    }
+    let trust = wb_trust::Trust::new(identity, s.name.clone(), Some(s.devices.clone()))?;
+    log::info!(
+        "trust: camera {} with {} paired device(s){}",
+        trust.identity().id(),
+        trust.hub_devices().len(),
+        if trust.has_owner() { "" } else { "; no owner yet: show it a setup code from the app" }
+    );
+    let trust = std::sync::Arc::new(std::sync::Mutex::new(trust));
+
+    let mut rec_cfg = s.rec.clone();
+    let spool_info = rec_cfg.as_ref().and_then(|c| c.spool.as_ref()).map(|sp| (sp.dir.clone(), sp.max_bytes));
+    let cloud = match (s.options.rec_dir.as_ref(), s.rec_keyring.as_ref()) {
+        (Some(dir), Some((kr, kr_path))) => {
+            let (sync, seg_tx) = cloud::CloudSync::spawn(
+                s.server.clone(),
+                s.token.clone(),
+                dir.clone(),
+                spool_info,
+                trust.clone(),
+                kr.clone(),
+                kr_path.clone(),
+                s.options.initial_storage.clone(),
+            )?;
+            if let Some(c) = rec_cfg.as_mut() {
+                c.on_segment_closed = Some(seg_tx);
+            }
+            Some(sync)
+        }
+        _ => None,
+    };
+    let recorder = rec_cfg.map(Recorder::spawn).transpose()?;
     // Index older segments (no .wbidx) so seeking into them is fast too. Off the
     // media loop and the recorder thread; after startup has settled.
     if let Some(dir) = s.rec.as_ref().map(|r| r.dir.clone()) {
@@ -233,21 +312,9 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    let (identity, created) = wb_trust::Identity::load_or_create(&s.identity)?;
-    if created {
-        log::info!("trust: new camera identity {} in {}", identity.id(), s.identity.display());
-    }
-    let trust = wb_trust::Trust::new(identity, s.name.clone(), Some(s.devices.clone()))?;
-    log::info!(
-        "trust: camera {} with {} paired device(s){}",
-        trust.identity().id(),
-        trust.hub_devices().len(),
-        if trust.has_owner() { "" } else { "; no owner yet: show it a setup code from the app" }
-    );
-    let trust = std::sync::Arc::new(std::sync::Mutex::new(trust));
     let notify = s.devices.with_file_name("notify.json");
     let sig = signaling::spawn(&s.server, s.token.clone(), s.capabilities(), trust.clone(), notify)?;
-    media::run(cam, sig, trust, recorder, s.options, stop)?;
+    media::run(cam, sig, trust, recorder, cloud, s.options, stop)?;
     drop(lock);
     Ok(())
 }

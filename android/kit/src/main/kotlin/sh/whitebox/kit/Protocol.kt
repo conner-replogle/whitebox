@@ -122,6 +122,10 @@ data class CameraState(
     val otaRepo: String? = null,
     /** A firmware update that is running or failed. */
     val ota: OtaStatus? = null,
+    /** Configurable smart local retention & E2E cloud storage settings. */
+    val storage: StorageConfig? = null,
+    /** Live local SD + cloud R2 usage snapshot. */
+    val storageStats: StorageStats? = null,
 ) {
     fun json() = buildJsonObject {
         put("version", version)
@@ -140,6 +144,8 @@ data class CameraState(
         put("firmware", firmware)
         put("ota_repo", otaRepo)
         put("ota", ota?.json())
+        put("storage", storage?.json())
+        put("storage_stats", storageStats?.json())
     }
 
     companion object {
@@ -160,6 +166,123 @@ data class CameraState(
             firmware = o.optStr("firmware"),
             otaRepo = o.optStr("ota_repo"),
             ota = if (o.has("ota")) OtaStatus.from(o.obj("ota")) else null,
+            storage = if (o.has("storage")) StorageConfig.from(o.obj("storage")) else null,
+            storageStats = if (o.has("storage_stats")) StorageStats.from(o.obj("storage_stats")) else null,
+        )
+    }
+}
+
+enum class CloudMode(val wire: String, val label: String) {
+    OFF("off", "Off"),
+    EVENTS("events", "Events Only"),
+    CONTINUOUS("continuous", "24/7 Continuous"),
+    UNKNOWN("unknown", "Unknown");
+
+    companion object {
+        val choices = listOf(CONTINUOUS, EVENTS, OFF)
+        fun of(s: String) = entries.firstOrNull { it.wire == s } ?: UNKNOWN
+    }
+}
+
+data class StorageConfig(
+    val smartRetention: Boolean = true,
+    val hotWindowHours: Int = 12,
+    val hotReservePct: Int = 15,
+    val contextPadSecs: Int = 15,
+    val cloudEnabled: Boolean = false,
+    val cloudMode: CloudMode = CloudMode.CONTINUOUS,
+    val cloudMaxMb: Long = 10_240,
+    val cloudRetentionDays: Int = 30,
+    val cloudSmartRetention: Boolean = true,
+    val cloudPauseOnLive: Boolean = true,
+) {
+    fun json() = buildJsonObject {
+        put("smart_retention", smartRetention)
+        put("hot_window_hours", hotWindowHours)
+        put("hot_reserve_pct", hotReservePct)
+        put("context_pad_secs", contextPadSecs)
+        put("cloud_enabled", cloudEnabled)
+        put("cloud_mode", cloudMode.wire)
+        put("cloud_max_mb", cloudMaxMb)
+        put("cloud_retention_days", cloudRetentionDays)
+        put("cloud_smart_retention", cloudSmartRetention)
+        put("cloud_pause_on_live", cloudPauseOnLive)
+    }
+
+    companion object {
+        fun from(o: JsonObject) = StorageConfig(
+            smartRetention = if (o.has("smart_retention")) o.bool("smart_retention") else true,
+            hotWindowHours = if (o.has("hot_window_hours")) o.int("hot_window_hours") else 12,
+            hotReservePct = if (o.has("hot_reserve_pct")) o.int("hot_reserve_pct") else 15,
+            contextPadSecs = if (o.has("context_pad_secs")) o.int("context_pad_secs") else 15,
+            cloudEnabled = if (o.has("cloud_enabled")) o.bool("cloud_enabled") else false,
+            cloudMode = o.optStr("cloud_mode")?.let(CloudMode::of) ?: CloudMode.CONTINUOUS,
+            cloudMaxMb = if (o.has("cloud_max_mb")) o.long("cloud_max_mb") else 10_240L,
+            cloudRetentionDays = if (o.has("cloud_retention_days")) o.int("cloud_retention_days") else 30,
+            cloudSmartRetention = if (o.has("cloud_smart_retention")) o.bool("cloud_smart_retention") else true,
+            cloudPauseOnLive = if (o.has("cloud_pause_on_live")) o.bool("cloud_pause_on_live") else true,
+        )
+    }
+}
+
+data class StorageStats(
+    val localUsedBytes: Long = 0,
+    val localBudgetBytes: Long = 0,
+    val localFreeBytes: Long? = null,
+    val localSegments: Int = 0,
+    val localOldestMs: Long? = null,
+    val localNewestMs: Long? = null,
+    val localIdleBytes: Long = 0,
+    val localMotionBytes: Long = 0,
+    val localObjectBytes: Long = 0,
+    val cloudUsedBytes: Long = 0,
+    val cloudQuotaBytes: Long = 0,
+    val cloudSegments: Int = 0,
+    val cloudPendingUploads: Int = 0,
+    val cloudOldestMs: Long? = null,
+    val cloudNewestMs: Long? = null,
+    val cloudUploading: Boolean = false,
+    val cloudLastError: String? = null,
+) {
+    fun json() = buildJsonObject {
+        put("local_used_bytes", localUsedBytes)
+        put("local_budget_bytes", localBudgetBytes)
+        put("local_free_bytes", localFreeBytes)
+        put("local_segments", localSegments)
+        put("local_oldest_ms", localOldestMs)
+        put("local_newest_ms", localNewestMs)
+        put("local_idle_bytes", localIdleBytes)
+        put("local_motion_bytes", localMotionBytes)
+        put("local_object_bytes", localObjectBytes)
+        put("cloud_used_bytes", cloudUsedBytes)
+        put("cloud_quota_bytes", cloudQuotaBytes)
+        put("cloud_segments", cloudSegments)
+        put("cloud_pending_uploads", cloudPendingUploads)
+        put("cloud_oldest_ms", cloudOldestMs)
+        put("cloud_newest_ms", cloudNewestMs)
+        if (cloudUploading) put("cloud_uploading", true)
+        put("cloud_last_error", cloudLastError)
+    }
+
+    companion object {
+        fun from(o: JsonObject) = StorageStats(
+            localUsedBytes = if (o.has("local_used_bytes")) o.long("local_used_bytes") else 0L,
+            localBudgetBytes = if (o.has("local_budget_bytes")) o.long("local_budget_bytes") else 0L,
+            localFreeBytes = o.optLong("local_free_bytes"),
+            localSegments = if (o.has("local_segments")) o.int("local_segments") else 0,
+            localOldestMs = o.optLong("local_oldest_ms"),
+            localNewestMs = o.optLong("local_newest_ms"),
+            localIdleBytes = if (o.has("local_idle_bytes")) o.long("local_idle_bytes") else 0L,
+            localMotionBytes = if (o.has("local_motion_bytes")) o.long("local_motion_bytes") else 0L,
+            localObjectBytes = if (o.has("local_object_bytes")) o.long("local_object_bytes") else 0L,
+            cloudUsedBytes = if (o.has("cloud_used_bytes")) o.long("cloud_used_bytes") else 0L,
+            cloudQuotaBytes = if (o.has("cloud_quota_bytes")) o.long("cloud_quota_bytes") else 0L,
+            cloudSegments = if (o.has("cloud_segments")) o.int("cloud_segments") else 0,
+            cloudPendingUploads = if (o.has("cloud_pending_uploads")) o.int("cloud_pending_uploads") else 0,
+            cloudOldestMs = o.optLong("cloud_oldest_ms"),
+            cloudNewestMs = o.optLong("cloud_newest_ms"),
+            cloudUploading = if (o.has("cloud_uploading")) o.bool("cloud_uploading") else false,
+            cloudLastError = o.optStr("cloud_last_error"),
         )
     }
 }
@@ -630,6 +753,9 @@ sealed interface ControlMsg {
 
     /** Thumbnails near these times; one `ThumbReply` each follows on the thumbs channel. */
     data class Thumbs(val req: Long, val timesMs: List<Long>, val toleranceMs: Long) : ControlMsg
+    data class SetStorageConfig(val config: StorageConfig) : ControlMsg
+    data object GetStorageStats : ControlMsg
+    data class PinSegment(val startMs: Long, val pinned: Boolean) : ControlMsg
 
     // camera → device
     data class Ack(val ok: Boolean, val code: ErrorCode?, val message: String?) : ControlMsg
@@ -649,6 +775,8 @@ sealed interface ControlMsg {
     data class Name(val name: String) : ControlMsg
     data class UpdateInfo(val current: String, val available: OtaRelease?, val upToDate: Boolean) : ControlMsg
     data class OtaProgress(val status: OtaStatus) : ControlMsg
+    data class StorageConfigMsg(val config: StorageConfig) : ControlMsg
+    data class StorageStatsMsg(val stats: StorageStats) : ControlMsg
     data object Unknown : ControlMsg
 
     /** The `type` this message travels as (for messages about it). */
@@ -682,6 +810,9 @@ sealed interface ControlMsg {
             is Thumbs -> {
                 put("type", "thumbs"); put("req", m.req); putList("times_ms", m.timesMs) { JsonPrimitive(it) }; put("tolerance_ms", m.toleranceMs)
             }
+            is SetStorageConfig -> { put("type", "set_storage_config"); put("config", m.config.json()) }
+            GetStorageStats -> put("type", "get_storage_stats")
+            is PinSegment -> { put("type", "pin_segment"); put("start_ms", m.startMs); put("pinned", m.pinned) }
             is Ack -> { put("type", "ack"); put("ok", m.ok); put("code", m.code?.wire); put("message", m.message) }
             is State -> { put("type", "state"); put("state", m.state.json()) }
             is Recordings -> {
@@ -699,6 +830,8 @@ sealed interface ControlMsg {
             is JoinRequest -> { put("type", "join_request"); put("request", m.request.json()) }
             is UpdateInfo -> { put("type", "update_info"); put("current", m.current); put("available", m.available?.json()); put("up_to_date", m.upToDate) }
             is OtaProgress -> { put("type", "ota_progress"); put("status", m.status.json()) }
+            is StorageConfigMsg -> { put("type", "storage_config"); put("config", m.config.json()) }
+            is StorageStatsMsg -> { put("type", "storage_stats"); put("stats", m.stats.json()) }
             Unknown -> put("type", "unknown")
         }
     }
@@ -729,6 +862,9 @@ sealed interface ControlMsg {
             "privacy" -> Privacy(o.bool("on"))
             "name" -> Name(o.str("name"))
             "thumbs" -> Thumbs(o.long("req"), o.arr("times_ms").map { it.jsonPrimitive.long }, o.long("tolerance_ms"))
+            "set_storage_config" -> SetStorageConfig(StorageConfig.from(o.obj("config")))
+            "get_storage_stats" -> GetStorageStats
+            "pin_segment" -> PinSegment(o.long("start_ms"), o.bool("pinned"))
             "ack" -> Ack(o.bool("ok"), o.optStr("code")?.let(ErrorCode::of), o.optStr("message"))
             "state" -> State(CameraState.from(o.obj("state")))
             "recordings" -> Recordings(o.list("spans", RecordingSpan::from), o.list("motion", MotionSpan::from), o.long("now_ms"))
@@ -742,6 +878,8 @@ sealed interface ControlMsg {
             "join_request" -> JoinRequest(PendingJoin.from(o.obj("request")))
             "update_info" -> UpdateInfo(o.str("current"), if (o.has("available")) OtaRelease.from(o.obj("available")) else null, o.bool("up_to_date"))
             "ota_progress" -> OtaProgress(OtaStatus.from(o.obj("status")))
+            "storage_config" -> StorageConfigMsg(StorageConfig.from(o.obj("config")))
+            "storage_stats" -> StorageStatsMsg(StorageStats.from(o.obj("stats")))
             else -> Unknown
         }
     }

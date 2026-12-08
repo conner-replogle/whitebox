@@ -30,11 +30,11 @@ const TOOLCHAIN_URL: &str = "https://github.com/themactep/thingino-firmware/rele
 const TOOLCHAIN_DIR: &str = ".toolchain/mipsel-thingino-linux-uclibc_sdk-buildroot";
 /// The thingino commit the firmware is built from (and tested on).
 const THINGINO_REV: &str = "00414a19d";
-const THINGINO_CAMERA: &str = "wyze_campan3_t31x_gc2053_atbm6031";
+const DEFAULT_THINGINO_CAMERA: &str = "t31x_gc2053_atbm6031";
 /// Fixed rootfs partition size (KiB, 64 KiB-aligned) so OTA updates can flash
 /// kernel + rootfs in place without moving `/overlay` (`data`, 4096 KiB).
 const ROOTFS_PARTITION_KB: u32 = 10240;
-const OTA_REPO: &str = "conner-replogle/whitebox-wyze";
+const OTA_REPO: &str = "conner-replogle/whitebox";
 const HEADERS_REPO: &str = "https://github.com/gtxaspec/ingenic-headers.git";
 const NCNN_REPO: &str = "https://github.com/Tencent/ncnn.git";
 
@@ -390,17 +390,48 @@ fn deploy(bin: &str, host: &str) {
     println!("[xtask] deployed /tmp/{bin} to {host}");
 }
 
-/// Build the whitebox firmware image (firmware/README.md): thingino for the
-/// Pan v3 with whiteboxd in the rootfs and nothing else listening, then check
-/// what the build can't: the SD clock override took, and the libimp in the
-/// image is the one whiteboxd was linked against.
+fn thingino_camera() -> String {
+    std::env::var("THINGINO_CAMERA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_THINGINO_CAMERA.to_string())
+}
+
+/// Prepare a `THINGINO_USER_DIR` for `camera`: uses `firmware/thingino/<camera>`
+/// if present, otherwise stages the generic `firmware/thingino/t31` template
+/// under `target/thingino-user/<camera>`.
+fn prepare_thingino_user_dir(root: &Path, camera: &str) -> PathBuf {
+    let base = root.join("firmware/thingino");
+    if base.join(camera).is_dir() {
+        return base;
+    }
+    let tmpl = base.join("t31");
+    let staged_root = root.join("target/thingino-user");
+    let staged_cam = staged_root.join(camera);
+    let _ = std::fs::remove_dir_all(&staged_cam);
+    std::fs::create_dir_all(&staged_cam).expect("mkdir target/thingino-user/<camera>");
+    for name in ["local.fragment", "local.mk"] {
+        let src = tmpl.join(name);
+        if src.exists() {
+            std::fs::copy(&src, staged_cam.join(name)).expect("copy thingino template");
+        }
+    }
+    staged_root
+}
+
+/// Build the whitebox firmware image (firmware/README.md): thingino for an
+/// Ingenic T31 camera with whiteboxd in the rootfs and nothing else listening,
+/// then check what the build can't: the SD clock override took, and the libimp
+/// in the image is the one whiteboxd was linked against.
 fn firmware(version_override: Option<&str>) {
     let root = workspace_root();
+    let camera = thingino_camera();
     let version = version_override
         .map(str::to_string)
         .or_else(|| std::env::var("WHITEBOX_VERSION").ok().filter(|v| !v.is_empty()))
         .unwrap_or_else(default_firmware_version);
-    println!("[xtask] firmware version: {version}");
+    println!("[xtask] firmware camera: {camera}, version: {version}");
     let thingino = std::env::var("THINGINO_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| root.parent().unwrap().join("thingino-firmware"));
@@ -426,8 +457,8 @@ fn firmware(version_override: Option<&str>) {
     // thingino only repacks when an image file is missing, and its rootfs
     // (where post-build.sh puts whiteboxd) only when no package changed:
     // remove them so this build's whiteboxd and scripts always go in.
-    let out = thingino.join(format!("output/master/{THINGINO_CAMERA}-3.10.14-uclibc"));
-    for f in ["rootfs.squashfs", "data.jffs2", &format!("thingino-{THINGINO_CAMERA}.bin")] {
+    let out = thingino.join(format!("output/master/{camera}-3.10.14-uclibc"));
+    for f in ["rootfs.squashfs", "data.jffs2", &format!("thingino-{camera}.bin")] {
         let _ = std::fs::remove_file(out.join("images").join(f));
     }
 
@@ -469,11 +500,11 @@ fn firmware(version_override: Option<&str>) {
         let _ = std::fs::remove_dir_all(out.join("per-package/thingino-webui"));
     }
 
-    let user = root.join("firmware/thingino");
+    let user = prepare_thingino_user_dir(&root, &camera);
     let mut make = Command::new("make");
     make.current_dir(&thingino)
         .env("GROUP", "exp")
-        .env("CAMERA", THINGINO_CAMERA)
+        .env("CAMERA", &camera)
         .env("WORKFLOW", "1")
         .env("ROOTFS_PARTITION_KB", ROOTFS_PARTITION_KB.to_string())
         .env("THINGINO_USER_DIR", &user)
@@ -557,16 +588,14 @@ fn firmware(version_override: Option<&str>) {
         eprintln!("[xtask] libalog.so in the image lacks {missing:?} (needed: {from_alog:?})");
         exit(1);
     }
-    // First install on a stock Wyze Pan v3 goes through joeblack2k/wyze-v3-ota
-    // (`flash --image <this>`): it wants exactly 16 MiB with the squashfs at
-    // 0x200000 and writes every byte (bootloader and layout included).
-    let image = out.join(format!("images/thingino-{THINGINO_CAMERA}.bin"));
+    // Verify the full NOR flash image is 16 MiB with the squashfs rootfs at 0x200000.
+    let image = out.join(format!("images/thingino-{camera}.bin"));
     let bytes = std::fs::read(&image).unwrap_or_else(|e| {
         eprintln!("[xtask] {}: {e}", image.display());
         exit(1)
     });
     if bytes.len() != 16 << 20 || bytes.get(0x200000..0x200004) != Some(b"hsqs".as_slice()) {
-        eprintln!("[xtask] {} is not a 16 MiB image with squashfs at 0x200000: wyze-v3-ota can't install it", image.display());
+        eprintln!("[xtask] {} is not a 16 MiB image with squashfs at 0x200000", image.display());
         exit(1);
     }
     let rootfs_len = std::fs::metadata(out.join("images/rootfs.squashfs")).map(|m| m.len()).unwrap_or(0);
@@ -576,12 +605,12 @@ fn firmware(version_override: Option<&str>) {
         exit(1);
     }
     let tjson = std::fs::read_to_string(out.join("target/etc/thingino.json")).unwrap_or_default();
-    if !tjson.contains("\"gpio_tilt\": \"59 61 62 63\"") {
-        eprintln!("[xtask] target/etc/thingino.json does not have gpio_tilt = \"59 61 62 63\"");
+    if tjson.contains("\"gpio_tilt\": \"63 62 61 59\"") {
+        eprintln!("[xtask] target/etc/thingino.json still has inverted gpio_tilt = \"63 62 61 59\"");
         exit(1);
     }
-    println!("[xtask] SD clock 24 MHz, tilt phases 59 61 62 63, rootfs {rootfs_len}/{max_rootfs} B, libimp matches .sdk, libalog has {from_alog:?}");
-    println!("[xtask] stock Wyze -> whitebox: wyze-v3-ota flash --image {} (no --ssid/--psk: Wi-Fi comes from the setup code)", image.display());
+    println!("[xtask] SD clock 24 MHz, rootfs {rootfs_len}/{max_rootfs} B, libimp matches .sdk, libalog has {from_alog:?}");
+    println!("[xtask] full image: {}", image.display());
     println!("[xtask] images:");
     let _ = Command::new("sh")
         .arg("-c")
@@ -703,17 +732,18 @@ fn release(args: &[String]) {
         firmware(Some(&tag));
     }
 
+    let camera = thingino_camera();
     let thingino = std::env::var("THINGINO_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| root.parent().unwrap().join("thingino-firmware"));
-    let images = thingino.join(format!("output/master/{THINGINO_CAMERA}-3.10.14-uclibc/images"));
+    let images = thingino.join(format!("output/master/{camera}-3.10.14-uclibc/images"));
     let stage = root.join("target/release-ota").join(&tag);
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).expect("stage dir");
 
-    let full_name = format!("whitebox-pan3-{tag}.bin");
-    let kernel_name = format!("whitebox-pan3-{tag}-kernel.uimage");
-    let rootfs_name = format!("whitebox-pan3-{tag}-rootfs.squashfs");
+    let full_name = format!("whitebox-t31-{tag}.bin");
+    let kernel_name = format!("whitebox-t31-{tag}-kernel.uimage");
+    let rootfs_name = format!("whitebox-t31-{tag}-rootfs.squashfs");
 
     let copy_asset = |src: PathBuf, name: &str| -> wb_trust::ota::ReleaseAsset {
         let dst = stage.join(name);
@@ -729,7 +759,7 @@ fn release(args: &[String]) {
         wb_trust::ota::ReleaseAsset { asset: name.to_string(), size, sha256 }
     };
 
-    let full = copy_asset(images.join(format!("thingino-{THINGINO_CAMERA}.bin")), &full_name);
+    let full = copy_asset(images.join(format!("thingino-{camera}.bin")), &full_name);
     let kernel = copy_asset(images.join("uImage"), &kernel_name);
     let rootfs = copy_asset(images.join("rootfs.squashfs"), &rootfs_name);
 
@@ -742,7 +772,7 @@ fn release(args: &[String]) {
 
     let manifest = wb_trust::ota::ReleaseManifest {
         version: tag.clone(),
-        camera: wb_trust::ota::PAN3_CAMERA.into(),
+        camera: wb_trust::ota::T31_CAMERA.into(),
         published_at,
         notes: notes.clone(),
         rootfs_partition_kb: ROOTFS_PARTITION_KB,
@@ -754,7 +784,7 @@ fn release(args: &[String]) {
     let sig_b64u = key.sign_manifest(&manifest_bytes);
 
     // Self-verify against the baked-in public key before uploading anything.
-    wb_trust::ota::verify_manifest(repo_pub.trim(), &manifest_bytes, &sig_b64u, wb_trust::ota::PAN3_CAMERA)
+    wb_trust::ota::verify_manifest(repo_pub.trim(), &manifest_bytes, &sig_b64u, wb_trust::ota::T31_CAMERA)
         .unwrap_or_else(|e| {
             eprintln!("[xtask] manifest self-verification failed: {e}");
             exit(1);
@@ -865,7 +895,7 @@ fn harden(host: &str) {
            [ -x \"$s\" ] && { $s stop >/dev/null 2>&1 || true; chmod -x \"$s\"; echo \"disabled $s\"; }; done; \
          killall wsd_simple_server onvif_notify_server 2>/dev/null || true; \
          d=/etc/default/uhttpd; \
-         if ! grep -q '^UHTTPD_HTTP_LISTEN=\"127.0.0.1:80\"' $d || ! grep -q '^UHTTPD_HTTPS_LISTEN=\"127.0.0.1:443\"' $d; then \
+         if [ -f $d ] && ( ! grep -q '^UHTTPD_HTTP_LISTEN=\"127.0.0.1:80\"' $d || ! grep -q '^UHTTPD_HTTPS_LISTEN=\"127.0.0.1:443\"' $d ); then \
            sed -i -e '/^UHTTPD_HTTP_LISTEN=/d' -e '/^UHTTPD_HTTPS_LISTEN=/d' $d; \
            printf 'UHTTPD_HTTP_LISTEN=\"127.0.0.1:80\"\\nUHTTPD_HTTPS_LISTEN=\"127.0.0.1:443\"\\n' >> $d; \
            [ -f /run/portal_mode ] || { /etc/init.d/S60uhttpd stop >/dev/null 2>&1 || true; killall uhttpd 2>/dev/null || true; sleep 1; /etc/init.d/S60uhttpd start >/dev/null 2>&1 || true; }; \
@@ -877,7 +907,7 @@ fn harden(host: &str) {
            sed -i 's/^DAEMON_ARGS=\"-k -K 300 -R -s\"$/DAEMON_ARGS=\"-k -K 300 -R\"/' /etc/init.d/S30dropbear; \
            kill $(cat /run/dropbear.pid) 2>/dev/null || true; sleep 1; /etc/init.d/S30dropbear start >/dev/null 2>&1; \
            echo 'ssh: passwords allowed (only a developer-mode one can match)'; fi; \
-         if ! grep -q '^thingino:!' /etc/shadow; then passwd -l thingino >/dev/null 2>&1; grep -q '^thingino:!' /etc/shadow && echo 'thingino account: locked'; fi; \
+         if grep -q '^thingino:' /etc/shadow && ! grep -q '^thingino:!' /etc/shadow; then passwd -l thingino >/dev/null 2>&1; grep -q '^thingino:!' /etc/shadow && echo 'thingino account: locked'; fi; \
          mkdir -p /etc/sysctl.d; \
          printf '%s\\n' '# whitebox (cargo xtask harden): no netfilter in this kernel, so at least' \
            '# refuse spoofed sources, ICMP redirects and source routing.' \

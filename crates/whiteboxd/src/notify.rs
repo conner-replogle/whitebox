@@ -89,10 +89,17 @@ impl Notify {
 
     /// A paired device's new settings (already checked with [`check`]).
     pub fn set(&mut self, device: &str, settings: NotifySettings) {
-        let e = self.devices.entry(device.to_string()).or_insert(Entry { settings: settings.clone(), home: None, home_ts: 0 });
-        if e.settings != settings {
-            e.settings = settings;
-            self.save();
+        match self.devices.get_mut(device) {
+            Some(e) => {
+                if e.settings != settings {
+                    e.settings = settings;
+                    self.save();
+                }
+            }
+            None => {
+                self.devices.insert(device.to_string(), Entry { settings, home: None, home_ts: 0 });
+                self.save();
+            }
         }
     }
 
@@ -280,6 +287,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut n = Notify::load(Some(path.clone()));
         n.set("me", settings(NotifyMode::Always));
+        // A brand-new device's settings must be persisted immediately even before any presence report.
+        assert!(Notify::load(Some(path.clone())).entry("me").is_some());
         report(&mut n, "me", true, 1).unwrap();
         let again = Notify::load(Some(path.clone()));
         assert_eq!(again.entry("me").unwrap().home, Some(true));

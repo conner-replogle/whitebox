@@ -136,6 +136,7 @@ fun CameraScreen(app: WhiteboxApp, session: CameraSession, onBack: () -> Unit) {
     var showPhotos by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showDevMode by remember { mutableStateOf(false) }
+    var showStorage by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var tagging by remember { mutableStateOf(prefs.getBoolean(Prefs.MOTION_TAGGING, true)) }
 
@@ -227,6 +228,7 @@ fun CameraScreen(app: WhiteboxApp, session: CameraSession, onBack: () -> Unit) {
                                 )
                             }
                             DropdownMenuItem({ Text("Photos") }, { menu = false; showPhotos = true }, leadingIcon = { Icon(Icons.Outlined.PhotoLibrary, null) })
+                            DropdownMenuItem({ Text("Storage & Cloud") }, { menu = false; showStorage = true }, leadingIcon = { Icon(Icons.Outlined.Settings, null) })
                             DropdownMenuItem({ Text("Settings") }, { menu = false; showSettings = true }, leadingIcon = { Icon(Icons.Outlined.Settings, null) })
                             if (session.isOwner) {
                                 DropdownMenuItem(
@@ -265,6 +267,7 @@ fun CameraScreen(app: WhiteboxApp, session: CameraSession, onBack: () -> Unit) {
     if (showPhotos) PhotosSheet(app) { showPhotos = false }
     if (showSettings) SettingsSheet(app) { showSettings = false }
     if (showDevMode) DeveloperModeSheet(session) { showDevMode = false }
+    if (showStorage) StorageSettingsSheet(session) { showStorage = false }
 }
 
 @Composable

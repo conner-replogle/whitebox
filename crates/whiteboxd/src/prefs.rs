@@ -25,6 +25,9 @@ pub struct Prefs {
     /// Last user-aimed pan/tilt position, restored on boot (outside privacy mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pose: Option<Pose>,
+    /// Smart local retention and E2E cloud storage configuration.
+    #[serde(default)]
+    pub storage: wb_proto::StorageConfig,
 }
 
 /// A pan/tilt position, in motor steps.

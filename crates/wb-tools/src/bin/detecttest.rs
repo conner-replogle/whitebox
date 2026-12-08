@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use wb_device_t31::{Config, PanV3};
+use wb_device_t31::{Config, T31Camera};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,7 +31,7 @@ fn main() {
     cfg.mic = None;
     cfg.speaker = None;
     cfg.night_vision = false;
-    let mut cam = PanV3::open(&cfg).unwrap_or_else(|e| {
+    let mut cam = T31Camera::open(&cfg).unwrap_or_else(|e| {
         eprintln!("camera: open failed: {e}");
         std::process::exit(1);
     });

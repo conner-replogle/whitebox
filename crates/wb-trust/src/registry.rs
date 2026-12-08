@@ -240,6 +240,14 @@ impl Trust {
         self.devices.iter().map(|d| HubDevice { id: d.info.id.clone(), sig_pub: d.info.sig_pub.clone() }).collect()
     }
 
+    /// Paired devices' `(device_id, raw_kem_pub)` for wrapping E2E cloud keyrings.
+    pub fn paired_kem_keys(&self) -> Vec<(String, Vec<u8>)> {
+        self.devices
+            .iter()
+            .filter_map(|d| from_b64u(&d.info.kem_pub).ok().map(|k| (d.info.id.clone(), k)))
+            .collect()
+    }
+
     pub fn role(&self, device_id: &str) -> Option<DeviceRole> {
         self.find(device_id).map(|d| d.role)
     }
@@ -650,7 +658,7 @@ mod tests {
     }
 
     fn paired_owner() -> (Trust, Phone) {
-        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        let mut cam = Trust::new(Identity::generate(), "Camera", None).unwrap();
         cam.set_hub_id("pan");
         let owner = Phone::new("owner");
         let a = setup_by(&mut cam, &owner, 1000);
@@ -661,7 +669,7 @@ mod tests {
 
     #[test]
     fn guests_are_expected_only_with_something_open() {
-        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        let mut cam = Trust::new(Identity::generate(), "Camera", None).unwrap();
         assert!(!cam.accepting_guests(0));
         cam.start_setup(SECRET.into()).unwrap();
         assert!(cam.accepting_guests(0), "a read setup code waits for its claim");
@@ -696,7 +704,7 @@ mod tests {
 
     #[test]
     fn claims_need_the_secret_the_camera_read() {
-        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        let mut cam = Trust::new(Identity::generate(), "Camera", None).unwrap();
         let p = Phone::new("p");
         // Not in setup at all.
         let (enc, ct) = p.send(&cam, SealedMsg::Claim { secret: SECRET.into(), device: p.info() });
@@ -715,12 +723,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wb-trust-setup-{}", b64u(&crate::random::<6>())));
         let registry = dir.join("devices.json");
         let id = || Identity::load_or_create(&dir.join("identity.json")).unwrap().0;
-        let mut cam = Trust::new(id(), "Pan v3", Some(registry.clone())).unwrap();
+        let mut cam = Trust::new(id(), "Camera", Some(registry.clone())).unwrap();
         cam.start_setup(SECRET.into()).unwrap();
         for _ in 0..30 {
             cam.setup_hello().unwrap();
         }
-        let mut again = Trust::new(id(), "Pan v3", Some(registry)).unwrap();
+        let mut again = Trust::new(id(), "Camera", Some(registry)).unwrap();
         assert!(again.setup_pending());
         let left = std::iter::from_fn(|| again.setup_hello()).count();
         let _ = std::fs::remove_dir_all(&dir);
@@ -732,7 +740,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wb-trust-replay-{}", b64u(&crate::random::<6>())));
         let registry = dir.join("devices.json");
         let id = || Identity::load_or_create(&dir.join("identity.json")).unwrap().0;
-        let mut cam = Trust::new(id(), "Pan v3", Some(registry.clone())).unwrap();
+        let mut cam = Trust::new(id(), "Camera", Some(registry.clone())).unwrap();
         let owner = Phone::new("owner");
         setup_by(&mut cam, &owner, 1000);
         let offer = || SealedMsg::Offer { session: "s".into(), sdp: "v=0".into(), standby: false };
@@ -746,7 +754,7 @@ mod tests {
         let late = owner.send_at(&cam, offer(), t0 + 15 * 60 * 1000);
         assert!(cam.receive(&owner.id.id(), &late.0, &late.1, 0).is_ok());
         // Restart: the nonce memory is gone, but the old box is still refused.
-        let mut again = Trust::new(id(), "Pan v3", Some(registry)).unwrap();
+        let mut again = Trust::new(id(), "Camera", Some(registry)).unwrap();
         let r = again.receive(&owner.id.id(), &recorded.0, &recorded.1, 0);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(r.unwrap_err(), Error::Replay);
@@ -754,7 +762,7 @@ mod tests {
 
     #[test]
     fn hellos_give_up() {
-        let mut cam = Trust::new(Identity::generate(), "Pan v3", None).unwrap();
+        let mut cam = Trust::new(Identity::generate(), "Camera", None).unwrap();
         cam.start_setup(SECRET.into()).unwrap();
         let n = std::iter::from_fn(|| cam.setup_hello()).count();
         assert_eq!(n as u32, SETUP_HELLOS);
@@ -882,14 +890,14 @@ mod tests {
         let path = dir.join("devices.json");
         let identity = Identity::generate();
         let (s, k) = identity.secrets();
-        let mut cam = Trust::new(identity, "Pan v3", Some(path.clone())).unwrap();
+        let mut cam = Trust::new(identity, "Camera", Some(path.clone())).unwrap();
         // Read a code, then reboot onto new Wi-Fi: still saying hello afterwards.
         cam.start_setup(SECRET.into()).unwrap();
-        let mut again = Trust::new(Identity::from_secrets(&s, &k).unwrap(), "Pan v3", Some(path.clone())).unwrap();
+        let mut again = Trust::new(Identity::from_secrets(&s, &k).unwrap(), "Camera", Some(path.clone())).unwrap();
         assert!(again.setup_hello().is_some());
         let owner = Phone::new("owner");
         setup_by(&mut again, &owner, 0);
-        let third = Trust::new(Identity::from_secrets(&s, &k).unwrap(), "Pan v3", Some(path)).unwrap();
+        let third = Trust::new(Identity::from_secrets(&s, &k).unwrap(), "Camera", Some(path)).unwrap();
         assert_eq!(third.role(&owner.id.id()), Some(DeviceRole::Owner));
         std::fs::remove_dir_all(dir).unwrap();
     }

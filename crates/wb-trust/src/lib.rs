@@ -16,6 +16,7 @@
 //! implementation produces (`proto/fixtures/crypto/`).
 #![forbid(unsafe_code)]
 
+pub mod cloud;
 pub mod hubauth;
 mod keys;
 pub mod ota;

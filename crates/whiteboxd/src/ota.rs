@@ -16,10 +16,10 @@ use std::time::Duration;
 use wb_proto::{OtaRelease, OtaStatus};
 use wb_trust::ota::{
     is_valid_tag, sha256_file, sha256_prefix, verify_manifest, ReleaseAsset, ReleaseManifest, MANIFEST_ASSET,
-    PAN3_CAMERA, SIGNATURE_ASSET,
+    SIGNATURE_ASSET, T31_CAMERA,
 };
 
-pub const DEFAULT_REPO: &str = "conner-replogle/whitebox-wyze";
+pub const DEFAULT_REPO: &str = "conner-replogle/whitebox";
 const BAKED_PUBKEY: &str = include_str!("../../../firmware/ota-signing.pub");
 const VERSION_FILE: &str = "/etc/whitebox-version";
 const APPLY_SCRIPT: &str = "/usr/sbin/whitebox-ota-apply";
@@ -247,7 +247,7 @@ fn fetch_verified_manifest(cfg: &OtaConfig, requested_tag: Option<&str>) -> Resu
     let manifest_bytes = curl_bytes(&format!("{base}/{MANIFEST_ASSET}"), 64 * 1024).map_err(FetchError::Other)?;
     let sig_bytes = curl_bytes(&format!("{base}/{SIGNATURE_ASSET}"), 1024).map_err(FetchError::Other)?;
     let sig_str = String::from_utf8(sig_bytes).map_err(|_| FetchError::Other("signature is not utf-8".into()))?;
-    let manifest = verify_manifest(&cfg.pubkey, &manifest_bytes, sig_str.trim(), PAN3_CAMERA)
+    let manifest = verify_manifest(&cfg.pubkey, &manifest_bytes, sig_str.trim(), T31_CAMERA)
         .map_err(|e| FetchError::Other(format!("release signature verification failed: {e}")))?;
     Ok((tag, manifest))
 }
@@ -537,7 +537,7 @@ mtd6: 01000000 00008000 \"all\"
 
     #[test]
     fn validates_repo_and_versions() {
-        assert!(is_valid_repo("conner-replogle/whitebox-wyze"));
+        assert!(is_valid_repo("conner-replogle/whitebox"));
         assert!(!is_valid_repo("https://evil.com/a/b"));
         assert!(!is_valid_repo("../foo/bar"));
         assert!(versions_equal("v0.2.0", "0.2.0"));

@@ -10,10 +10,11 @@
 //! joined, so the loop cannot wait on an in-progress SD read.
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wb_media::{FrameKind, MediaFrame, Player, RecordingKey};
+use wb_media::{FrameKind, MediaFrame, Player, RecordingKeyring};
 
 /// Above this speed only keyframes are sent (and no audio): fast-forward costs
 /// a frame every few seconds of recording instead of `speed` × the bitrate.
@@ -47,12 +48,19 @@ pub struct Feed {
 }
 
 impl Feed {
-    pub fn start(dir: PathBuf, key: Option<RecordingKey>, start_ms: u64, speed: f32, ack: Option<u32>) -> std::io::Result<Feed> {
+    pub fn start(
+        dirs: Vec<PathBuf>,
+        keyring: Option<Arc<Mutex<RecordingKeyring>>>,
+        start_ms: u64,
+        speed: f32,
+        ack: Option<u32>,
+    ) -> std::io::Result<Feed> {
+        let ring = keyring.map(|k| k.lock().unwrap_or_else(|p| p.into_inner()).clone());
         let (cmd, cmd_rx) = mpsc::channel();
         let (out, rx) = mpsc::sync_channel(QUEUE);
         thread::Builder::new().name("playback".into()).spawn(move || {
             wb_os::set_thread_nice(5);
-            run(dir, key, start_ms, speed, cmd_rx, out)
+            run(dirs, ring, start_ms, speed, cmd_rx, out)
         })?;
         Ok(Feed { cmd, rx, pending_ack: Some(ack), opened: false })
     }
@@ -69,8 +77,8 @@ fn wanted(f: &MediaFrame, speed: f32) -> bool {
     }
 }
 
-fn run(dir: PathBuf, key: Option<RecordingKey>, start_ms: u64, speed: f32, cmd: Receiver<Cmd>, out: SyncSender<Item>) {
-    let mut player = match Player::open(&dir, key, start_ms, speed, Instant::now()) {
+fn run(dirs: Vec<PathBuf>, keyring: Option<RecordingKeyring>, start_ms: u64, speed: f32, cmd: Receiver<Cmd>, out: SyncSender<Item>) {
+    let mut player = match Player::open_keyring_live(&dirs, keyring, start_ms, speed, wb_media::now_ms(), Instant::now()) {
         Ok(Some(p)) => p,
         Ok(None) => return drop(out.send(Item::NotFound)),
         Err(e) => return drop(out.send(Item::Failed(e.to_string()))),

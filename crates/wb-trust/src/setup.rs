@@ -168,7 +168,7 @@ mod tests {
 
     fn camera() -> CameraInfo {
         let id = Identity::generate();
-        CameraInfo { id: id.id(), hub_id: "pan".into(), name: "Pan v3".into(), sig_pub: b64u(id.sig_pub()), kem_pub: b64u(id.kem_pub()) }
+        CameraInfo { id: id.id(), hub_id: "pan".into(), name: "Camera".into(), sig_pub: b64u(id.sig_pub()), kem_pub: b64u(id.kem_pub()) }
     }
 
     #[test]

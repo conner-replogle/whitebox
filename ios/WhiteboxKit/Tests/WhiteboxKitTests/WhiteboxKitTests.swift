@@ -225,6 +225,27 @@ func party(_ k: SoftwareKeys) -> Party {
         #expect(code.count == 8 && code.allSatisfy(\.isNumber))
         #expect(Trust.formatSafety("12345678") == "1234 5678")
     }
+
+    @Test func cloudVector() throws {
+        struct CloudVector: Decodable {
+            let camera: Party
+            let device: Party
+            let epoch: UInt32
+            let epoch_key: String
+            let keyring: CloudKeyring
+            let manifest: CloudManifest
+            let envelope: CloudManifestEnvelope
+        }
+        let v = try JSONDecoder().decode(CloudVector.self, from: try Data(contentsOf: fixtures.appendingPathComponent("crypto/cloud.json")))
+        let cam = try SoftwareKeys(sigRaw: Data(base64URL: v.camera.sig_priv)!, kemRaw: Data(base64URL: v.camera.kem_priv)!)
+        let dev = try SoftwareKeys(sigRaw: Data(base64URL: v.device.sig_priv)!, kemRaw: Data(base64URL: v.device.kem_priv)!)
+        let epochKey = try #require(Data(base64URL: v.epoch_key))
+
+        let epochs = try CloudCrypto.openKeyring(v.keyring, keys: dev, cameraSigPub: cam.sigPub)
+        #expect(epochs[v.epoch] == epochKey)
+        let opened = try CloudCrypto.openManifest(v.envelope, cameraSigPub: cam.sigPub, epochKey: epochKey)
+        #expect(opened == v.manifest)
+    }
 }
 
 @Suite struct Links {

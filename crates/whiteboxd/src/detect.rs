@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
-use wb_device_t31::PanV3;
+use wb_device_t31::T31Camera;
 use wb_proto::{DetectClass, MotionBox};
 
 /// How often to snap a frame while motion is active (never overlaps in-flight work).
@@ -345,7 +345,7 @@ impl DetectorCtl {
     pub fn tick(
         &mut self,
         now: Instant,
-        cam: &mut PanV3,
+        cam: &mut T31Camera,
         active: bool,
         blocked: bool,
         motor_busy: bool,

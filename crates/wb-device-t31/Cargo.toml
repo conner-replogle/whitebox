@@ -2,7 +2,7 @@
 name = "wb-device-t31"
 version = "0.1.0"
 edition.workspace = true
-description = "The Wyze Cam Pan v3 (Ingenic T31X) as a wb-core device. The only crate that composes imp + t31-hal."
+description = "Ingenic T31 camera as a wb-core device. The only crate that composes imp + t31-hal."
 
 [dependencies]
 wb-core = { path = "../wb-core" }

@@ -8,6 +8,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var renaming: PairedCamera?
     @State private var removing: PairedCamera?
+    @State private var showFeedback = false
     @AppStorage(Prefs.motionTagging) private var tagging = true
 
     var body: some View {
@@ -49,6 +50,13 @@ struct SettingsView: View {
                             }
                     }
                 }
+                Section("Support & Diagnostics") {
+                    Button {
+                        showFeedback = true
+                    } label: {
+                        Label("Send Feedback & Debug Logs", systemImage: "ladybug")
+                    }
+                }
                 Section("Privacy") {
                     Label("Only iPhones you approve can watch, play recordings or control a camera.", systemImage: "person.badge.shield.checkmark")
                     Label("Video, audio, photos and controls are end-to-end encrypted. The relay only forwards sealed messages.", systemImage: "lock.shield")
@@ -61,6 +69,7 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .cameraManagement(renaming: $renaming, removing: $removing)
+            .sheet(isPresented: $showFeedback) { FeedbackView() }
         }
     }
 }
@@ -101,6 +110,11 @@ struct AlertsSection: View {
                     }
                 }
                 Toggle("Include a Picture", isOn: Binding(get: { alerts.images }, set: { alerts.images = $0 }))
+                if alerts.home == nil && model.cameras.contains(where: { let m = alerts.mode($0.id); return m == .away || m == .everyoneAway }) {
+                    Label("Set your Home location below so \"Away\" modes stay quiet while you're home.", systemImage: "house.slash")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
             }
         } header: {
             Text("Motion Alerts")
@@ -142,6 +156,19 @@ struct HomeSection: View {
                         }
                         .font(.footnote)
                     }
+                } else if !alerts.hasPreciseLocation {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Turn on Precise Location in Settings so Whitebox can detect when you're home.", systemImage: "location.slash")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                        .font(.footnote)
+                    }
+                }
+                if let err = alerts.lastPresenceError {
+                    Text("Couldn't update presence: \(err)").font(.footnote).foregroundStyle(.red)
                 }
                 Button {
                     Task { await alerts.setHomeHere() }
@@ -162,6 +189,7 @@ struct HomeSection: View {
         } footer: {
             Text("Within about \(Int(Alerts.homeRadius)) m of home counts as home. Your location stays on this iPhone: cameras only learn whether you're home, and the relay can't read even that.")
         }
+        .onAppear { alerts.reconcilePresence() }
         .confirmationDialog("Remove home?", isPresented: $confirmRemove, titleVisibility: .visible) {
             Button("Remove Home", role: .destructive) { alerts.clearHome() }
         } message: {

@@ -401,8 +401,8 @@ class SoftwareKeys(
 // MARK: - Hub auth
 
 object HubAuth {
-    /** What a token is for (`p`): the WebSocket or TURN credentials. */
-    enum class Purpose(val wire: String) { WS("ws"), ICE("ice") }
+    /** What a token is for (`p`): the WebSocket, TURN credentials, or E2E cloud storage. */
+    enum class Purpose(val wire: String) { WS("ws"), ICE("ice"), CLOUD("cloud") }
 
     /** `b64u({"d":id,"t":ms,"c":camera,"p":purpose,"n":nonce}) "." b64u(sig)`
      *  (wb-trust hubauth.rs). Good for one request to one camera's endpoint:

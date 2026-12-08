@@ -275,7 +275,7 @@ fn boxes_into(
 #[derive(Debug, Clone, Copy)]
 pub struct TrackerConfig {
     /// Motor steps that move the picture by one frame width / height
-    /// (measured on a Pan v3 with `ptzcal`: ~1100 and ~736).
+    /// (measured on reference T31 hardware with `ptzcal`: ~1100 and ~736).
     pub pan_steps_per_frame: f32,
     pub tilt_steps_per_frame: f32,
     /// Horizontal deadband before tracking starts moving, and tighter deadband

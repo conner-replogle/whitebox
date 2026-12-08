@@ -81,10 +81,13 @@ import sh.whitebox.app.alerts.Notifications
 import sh.whitebox.app.model.CameraSession
 import sh.whitebox.app.model.Prefs
 import sh.whitebox.app.store.PairedCamera
+import sh.whitebox.kit.CloudMode
 import sh.whitebox.kit.DevMode
 import sh.whitebox.kit.DeviceRole
 import sh.whitebox.kit.NotifyMode
+import sh.whitebox.kit.StorageConfig
 import android.graphics.BitmapFactory
+import androidx.compose.material3.LinearProgressIndicator
 
 private val Red = Color(0xFFFF6961)
 
@@ -374,5 +377,167 @@ fun DeveloperModeSheet(session: CameraSession, onDismiss: () -> Unit) {
             }
             error?.let { Text(it, color = Red, modifier = Modifier.padding(horizontal = 28.dp, vertical = 8.dp)) }
         }
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kib = bytes / 1024.0
+    if (kib < 1024.0) return "%.1f KB".format(kib)
+    val mib = kib / 1024.0
+    if (mib < 1024.0) return "%.1f MB".format(mib)
+    return "%.2f GB".format(mib / 1024.0)
+}
+
+@Composable
+fun StorageSettingsSheet(session: CameraSession, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val stats = session.storageStats ?: session.state?.storageStats
+    val usage = session.cloudUsage
+    val camCloud = usage?.cameras?.firstOrNull { it.camera == session.paired.camera.hubId || it.camera == session.id }
+    var draft by remember { mutableStateOf(session.state?.storage ?: StorageConfig()) }
+    var saving by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        session.state?.storage?.let { draft = it }
+        session.refreshStorageStats()
+        session.refreshCloudUsage()
+        session.state?.storage?.let { draft = it }
+    }
+
+    fun apply(next: StorageConfig) {
+        draft = next
+        saving = true
+        scope.launch {
+            session.setStorageConfig(next)
+            saving = false
+        }
+    }
+
+    val canEdit = session.isOwner && session.controlReady && !saving
+    val hotChoices = listOf(2, 6, 12, 24, 48)
+    val capChoicesMb = listOf(2_048L to "2 GB", 5_120L to "5 GB", 10_240L to "10 GB", 25_600L to "25 GB", 51_200L to "50 GB", 102_400L to "100 GB")
+    val dayChoices = listOf(7 to "7 days", 14 to "14 days", 30 to "30 days", 60 to "60 days", 90 to "90 days", 0 to "Unlimited")
+
+    Sheet("Storage & Cloud", onDismiss) { pad ->
+        Column(Modifier.padding(pad).verticalScroll(rememberScrollState()).navigationBarsPadding()) {
+            Section(
+                "Local SD Card",
+                "Smart optimization keeps recent footage continuous for the hot window, then deletes older idle clips first while keeping person, pet, vehicle and strong motion clips.",
+            ) {
+                if (stats != null) {
+                    val denom = if (stats.localBudgetBytes == Long.MAX_VALUE || stats.localBudgetBytes <= 0L) {
+                        maxOf(stats.localUsedBytes + (stats.localFreeBytes ?: 0L), 1L)
+                    } else stats.localBudgetBytes
+                    UsageRow("SD Card Used", stats.localUsedBytes, denom, "${stats.localSegments} segments")
+                    HorizontalDivider(color = Fill)
+                    Row2("Objects (Person/Pet/Vehicle)", formatBytes(stats.localObjectBytes))
+                    HorizontalDivider(color = Fill)
+                    Row2("Motion", formatBytes(stats.localMotionBytes))
+                    HorizontalDivider(color = Fill)
+                    Row2("Continuous Idle", formatBytes(stats.localIdleBytes))
+                    stats.localFreeBytes?.let { free ->
+                        HorizontalDivider(color = Fill)
+                        Row2("Free Space", formatBytes(free))
+                    }
+                    HorizontalDivider(color = Fill)
+                }
+                SwitchRow("Smart Local Optimization", draft.smartRetention) { if (canEdit) apply(draft.copy(smartRetention = it)) }
+                if (draft.smartRetention) {
+                    HorizontalDivider(color = Fill)
+                    var open by remember { mutableStateOf(false) }
+                    Box {
+                        Row2("Continuous Hot Window", "${draft.hotWindowHours} hours", Modifier.clickable(enabled = canEdit) { open = true })
+                        DropdownMenu(open, { open = false }) {
+                            hotChoices.forEach { h ->
+                                DropdownMenuItem({ Text("$h hours") }, { open = false; apply(draft.copy(hotWindowHours = h)) })
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section(
+                "Cloud Storage (E2E Encrypted R2)",
+                "Footage and manifests are encrypted on the camera with rotating epoch keys wrapped via HPKE for paired devices. 24/7 Continuous uploads important events first.",
+            ) {
+                val camUsed = camCloud?.usedBytes ?: stats?.cloudUsedBytes ?: 0L
+                val camQuota = camCloud?.quotaBytes ?: stats?.cloudQuotaBytes ?: (draft.cloudMaxMb * 1024L * 1024L)
+                val camSegs = camCloud?.segmentCount ?: (stats?.cloudSegments?.toLong() ?: 0L)
+                val pending = stats?.cloudPendingUploads ?: 0
+                UsageRow(
+                    "This Camera (Cloud)",
+                    camUsed,
+                    maxOf(camQuota, 1L),
+                    if (pending > 0) "$camSegs segments · $pending pending" else "$camSegs segments",
+                )
+                if (usage != null) {
+                    HorizontalDivider(color = Fill)
+                    UsageRow(
+                        "Your Total Cloud Storage",
+                        usage.totalUsedBytes,
+                        maxOf(usage.totalQuotaBytes, 1L),
+                        "${usage.cameras.size} camera${if (usage.cameras.size == 1) "" else "s"}",
+                    )
+                }
+                stats?.cloudLastError?.takeIf { it.isNotEmpty() }?.let { err ->
+                    HorizontalDivider(color = Fill)
+                    Text(err, color = Red, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                }
+                HorizontalDivider(color = Fill)
+                SwitchRow("Cloud Backup (R2)", draft.cloudEnabled) { if (canEdit) apply(draft.copy(cloudEnabled = it)) }
+                if (draft.cloudEnabled) {
+                    HorizontalDivider(color = Fill)
+                    var modeMenu by remember { mutableStateOf(false) }
+                    Box {
+                        Row2("Backup Mode", draft.cloudMode.label, Modifier.clickable(enabled = canEdit) { modeMenu = true })
+                        DropdownMenu(modeMenu, { modeMenu = false }) {
+                            CloudMode.choices.forEach { m ->
+                                DropdownMenuItem({ Text(m.label) }, { modeMenu = false; apply(draft.copy(cloudMode = m)) })
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = Fill)
+                    var capMenu by remember { mutableStateOf(false) }
+                    Box {
+                        val capLabel = capChoicesMb.firstOrNull { it.first == draft.cloudMaxMb }?.second ?: formatBytes(draft.cloudMaxMb * 1024L * 1024L)
+                        Row2("Cloud Storage Limit", capLabel, Modifier.clickable(enabled = canEdit) { capMenu = true })
+                        DropdownMenu(capMenu, { capMenu = false }) {
+                            capChoicesMb.forEach { (mb, label) ->
+                                DropdownMenuItem({ Text(label) }, { capMenu = false; apply(draft.copy(cloudMaxMb = mb)) })
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = Fill)
+                    var dayMenu by remember { mutableStateOf(false) }
+                    Box {
+                        val dayLabel = dayChoices.firstOrNull { it.first == draft.cloudRetentionDays }?.second ?: "${draft.cloudRetentionDays} days"
+                        Row2("Keep Cloud Footage For", dayLabel, Modifier.clickable(enabled = canEdit) { dayMenu = true })
+                        DropdownMenu(dayMenu, { dayMenu = false }) {
+                            dayChoices.forEach { (d, label) ->
+                                DropdownMenuItem({ Text(label) }, { dayMenu = false; apply(draft.copy(cloudRetentionDays = d)) })
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = Fill)
+                    SwitchRow("Smart Cloud Cleanup", draft.cloudSmartRetention) { if (canEdit) apply(draft.copy(cloudSmartRetention = it)) }
+                    HorizontalDivider(color = Fill)
+                    SwitchRow("Pause Uploads While Viewing Live", draft.cloudPauseOnLive) { if (canEdit) apply(draft.copy(cloudPauseOnLive = it)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsageRow(title: String, used: Long, total: Long, subtitle: String) {
+    val frac = if (total > 0L) (used.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(title)
+            Text("${formatBytes(used)} / ${formatBytes(total)}", color = Secondary, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+        }
+        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+        Text(subtitle, color = Secondary, fontSize = 12.sp)
     }
 }

@@ -1,22 +1,36 @@
 import SwiftUI
 import WhiteboxKit
 
+struct TimelineFocus: Equatable {
+    let id = UUID()
+    let startMs: Double
+    let endMs: Double
+}
+
 /// The last 24 hours: a timeline of pictures under a playhead, playback
 /// controls, and the motion events.
 struct RecordingsPanel: View {
     let session: CameraSession
+    @State private var focus: TimelineFocus?
 
     var body: some View {
         VStack(spacing: 14) {
             if let rec = session.recordings {
-                TimelineBar(session: session, recordings: rec)
+                TimelineBar(session: session, recordings: rec, focus: focus)
                     .padding(.top, 10)
                 PlaybackControls(session: session)
-                MotionList(session: session, motion: rec.motion)
+                MotionList(session: session, motion: rec.motion) { m in
+                    focus = TimelineFocus(startMs: Double(m.startMs), endMs: Double(m.endMs))
+                }
             } else if session.status == .live {
                 ProgressView().padding(.top, 40)
             } else {
-                ContentUnavailableView("Recordings", systemImage: "film.stack", description: Text("Available once the camera is connected."))
+                ContentUnavailableView("Recordings", systemImage: "film.stack", description: Text("No cloud recordings yet. Connect to the camera to view local SD footage."))
+            }
+        }
+        .task {
+            if session.recordings == nil {
+                await session.refreshRecordings()
             }
         }
     }
@@ -36,10 +50,15 @@ struct RecordingsPanel: View {
 struct TimelineBar: View {
     let session: CameraSession
     let recordings: CameraSession.Recordings
+    let focus: TimelineFocus?
 
-    static let presets: [(String, Double)] = [("24h", 86_400_000), ("6h", 21_600_000), ("1h", 3_600_000), ("10m", 600_000)]
+    static let presets: [(String, Double)] = [("24h", 86_400_000), ("6h", 21_600_000), ("1h", 3_600_000), ("10m", 600_000), ("2m", 120_000)]
+    static let speeds: [Double] = [1, 2, 4, 8]
     static let day: Double = 86_400_000
     static let minSpan: Double = 60_000
+    /// At or below this span, the ticks show seconds.
+    static let fineSpan: Double = 300_000
+    static let clipPreroll: Double = 3_000
     /// Narrowest tile, in points (a tile is between this and twice it).
     static let tileWidth: CGFloat = 52
     static let stripHeight: CGFloat = 54
@@ -52,6 +71,17 @@ struct TimelineBar: View {
     static let lead: Double = 0.04
     /// The camera takes a picture every 10 s: no grid finer than that.
     static let finestSlot: Double = 10_000
+    /// An event's picture, uncropped (16:9) and as tall as the strip.
+    static let cardWidth: CGFloat = stripHeight * 16 / 9
+    /// Least room between two event pictures.
+    static let cardGap: CGFloat = 4
+
+    /// A motion event's own picture, drawn whole at its start.
+    struct EventCard {
+        let event: MotionSpan
+        let thumb: ThumbStore.Thumb
+        let rect: CGRect
+    }
 
     typealias Window = (from: Double, to: Double)
 
@@ -65,6 +95,7 @@ struct TimelineBar: View {
     @State private var dragging: DragKind?
     @State private var pinchStart: (span: Double, end: Double?)?
     @State private var tick = 0
+    @State private var playSeq = 0
     @State private var fetched = Date()
 
     enum DragKind {
@@ -76,6 +107,7 @@ struct TimelineBar: View {
         let slot: Int
         let bucket: Int
         let ready: Bool
+        let events: Int
     }
 
     private func nowMs(_ date: Date) -> Double { Double(recordings.nowMs) + date.timeIntervalSince(fetched) * 1000 }
@@ -103,8 +135,8 @@ struct TimelineBar: View {
                         .contentShape(.rect)
                         .gesture(drag(width: w, window: win, head: head, slot: slot))
                         .simultaneousGesture(pinch(width: w, window: win, head: head))
-                        .onTapGesture { p in tap(x: p.x, width: w, window: win, now: now) }
-                        .task(id: FetchKey(slot: Int(slot), bucket: Int((win.from / slot).rounded(.down)), ready: session.thumbnailsReady)) {
+                        .onTapGesture { p in tap(x: p.x, width: w, window: win) }
+                        .task(id: FetchKey(slot: Int(slot), bucket: Int((win.from / slot).rounded(.down)), ready: session.thumbnailsReady, events: recordings.motion.count)) {
                             try? await Task.sleep(for: .milliseconds(150))
                             guard !Task.isCancelled else { return }
                             fetch(window: win, head: head, slot: slot, now: now)
@@ -127,24 +159,52 @@ struct TimelineBar: View {
 
             HStack(spacing: 6) {
                 ForEach(Self.presets, id: \.0) { p in
-                    Button(p.0) { zoom(to: p.1) }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(span == p.1 ? AnyShapeStyle(.tint.opacity(0.3)) : AnyShapeStyle(.white.opacity(0.07)), in: .capsule)
-                        .foregroundStyle(span == p.1 ? .primary : .secondary)
+                    Button { zoom(to: p.1) } label: {
+                        Text(p.0)
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(span == p.1 ? AnyShapeStyle(.tint.opacity(0.3)) : AnyShapeStyle(.white.opacity(0.08)), in: .capsule)
+                            .foregroundStyle(span == p.1 ? .primary : .secondary)
+                    }
                 }
-                Spacer()
-                // Swiped away: back to a range ending now (playback carries on).
+                Menu {
+                    ForEach(Self.speeds, id: \.self) { s in
+                        Button("\(Int(s))×") { session.setSpeed(s) }
+                    }
+                } label: {
+                    let curSpeed = session.playback?.speed ?? session.playbackSpeed
+                    Text("\(Int(curSpeed))×")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(curSpeed > 1 ? AnyShapeStyle(.tint.opacity(0.3)) : AnyShapeStyle(.white.opacity(0.08)), in: .capsule)
+                        .foregroundStyle(curSpeed > 1 ? .primary : .secondary)
+                }
+                .accessibilityLabel("Playback speed \(Int(session.playback?.speed ?? session.playbackSpeed)) times")
                 if end != nil {
-                    Button("Now") { withAnimation(.snappy) { end = nil } }
-                        .font(.caption.weight(.semibold))
+                    Button { withAnimation(.snappy) { end = nil } } label: {
+                        Text("Now")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.12), in: .capsule)
+                            .foregroundStyle(.primary)
+                    }
                 }
             }
             .buttonStyle(.plain)
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
         }
         .onChange(of: recordings) { fetched = Date() }
-        .onChange(of: session.mode) { held = nil }
+        .onChange(of: focus) { _, f in
+            guard let f else { return }
+            focusClip(f)
+        }
+        .onChange(of: session.mode) { _, mode in
+            if mode == .live { held = nil }
+        }
         .onDisappear { session.scrub = nil }
         .sensoryFeedback(.selection, trigger: tick)
     }
@@ -183,14 +243,35 @@ struct TimelineBar: View {
     }
 
     /// Binary search over sorted spans (O(log N) instead of O(N) per tile at 30 fps).
-    private func recorded(_ t: Double, slack: Double) -> Bool {
+    private func recordingSpan(at t: Double, slack: Double) -> RecordingSpan? {
         let spans = recordings.spans
         var lo = 0, hi = spans.count
         while lo < hi {
             let mid = (lo + hi) / 2
             if Double(spans[mid].endMs) + slack < t { lo = mid + 1 } else { hi = mid }
         }
-        return lo < spans.count && Double(spans[lo].startMs) - slack <= t
+        guard lo < spans.count, Double(spans[lo].startMs) - slack <= t else { return nil }
+        return spans[lo]
+    }
+
+    private func recorded(_ t: Double, slack: Double) -> Bool {
+        recordingSpan(at: t, slack: slack) != nil
+    }
+
+    /// Back up by `ms` before `t`, without stepping backward out of the recording span or past 24h.
+    private func preroll(_ t: Double, by ms: Double, now: Double) -> Double {
+        let backed = max(now - Self.day, t - ms)
+        if let s = recordingSpan(at: t, slack: 3000) {
+            return max(Double(s.startMs), backed)
+        }
+        return backed
+    }
+
+    /// The thumbnail drawn for a tile centered at `mid` (this grid's picture, or a coarser one until it arrives).
+    private func tileThumb(at mid: Double, slot: Double) -> ThumbStore.Thumb? {
+        guard mid >= 0 else { return nil }
+        return session.thumbs.nearest(UInt64(mid), within: UInt64(slot / 2))
+            ?? session.thumbs.nearest(UInt64(mid), within: UInt64(slot * 4))
     }
 
     // MARK: pictures
@@ -207,6 +288,13 @@ struct TimelineBar: View {
             .sorted { abs($0 - c) < abs($1 - c) }
             .map { UInt64($0) }
         session.wantThumbs(Array(times.prefix(ThumbReply.maxTimes)), tolerance: UInt64(slot / 2))
+        // Each event's own picture (taken as motion started), labelled and newest first.
+        let events = visibleMotion(window)
+            .filter { !session.thumbs.isAnswered(MotionList.pictureTime($0)) }
+            .sorted(by: Self.cardOrder)
+            .prefix(16)
+            .map(MotionList.pictureTime)
+        if !events.isEmpty { session.wantThumbs(Array(events), tolerance: MotionList.pictureTolerance) }
     }
 
     // MARK: drawing
@@ -230,8 +318,7 @@ struct TimelineBar: View {
             let a = Double(k) * slot, mid = a + slot / 2
             guard a <= now, recorded(mid, slack: slot / 2) else { continue }
             // This grid's picture, or a coarser one until it comes.
-            guard let th = session.thumbs.nearest(UInt64(mid), within: UInt64(slot / 2))
-                ?? session.thumbs.nearest(UInt64(mid), within: UInt64(slot * 4)) else { continue }
+            guard let th = tileThumb(at: mid, slot: slot) else { continue }
             let x0 = x(a, window, size.width), x1 = x(a + slot, window, size.width)
             let rect = CGRect(x: x0, y: strip.minY, width: x1 - x0, height: strip.height)
             var cell = tiles
@@ -281,9 +368,68 @@ struct TimelineBar: View {
     /// points' time had motion; and, where events are sparse enough to tell
     /// apart, a thin mark at each start across the pictures.
     private func drawMotion(_ g: inout GraphicsContext, tiles: inout GraphicsContext, size: CGSize, window: Window) {
+        let visible = visibleMotion(window)
+        guard !visible.isEmpty else { return }
+        let laneY = Self.top + Self.stripHeight + 3
+        // Draw each grouped motion session as one smooth continuous orange capsule.
+        for m in visible {
+            let s = max(Double(m.startMs), window.from)
+            let e = min(max(Double(m.endMs), Double(m.startMs) + 1), window.to)
+            guard e > s else { continue }
+            let x0 = max(0, x(s, window, size.width))
+            let x1 = min(size.width, max(x0 + 3, x(e, window, size.width)))
+            let rect = CGRect(x: x0, y: laneY, width: x1 - x0, height: Self.laneHeight)
+            g.fill(Path(roundedRect: rect, cornerRadius: Self.laneHeight / 2), with: .color(.orange.opacity(0.9)))
+        }
+        // Thin start marks across the filmstrip only while they stay well-spaced.
+        if CGFloat(visible.count) * 10 <= size.width {
+            for m in visible {
+                let mx = x(Double(m.startMs), window, size.width)
+                tiles.fill(Path(CGRect(x: mx - 0.75, y: Self.top, width: 1.5, height: Self.stripHeight)), with: .color(.orange.opacity(0.95)))
+            }
+        }
+
+        // At each event's start where there is room: its own picture, whole,
+        // with what was seen (person, pet…) on it.
+        let cards = eventCards(visible, window: window, width: size.width)
+        for c in cards {
+            let shape = Path(roundedRect: c.rect, cornerRadius: 6)
+            var cell = tiles
+            cell.clip(to: shape)
+            cell.fill(shape, with: .color(.black))
+            cell.draw(Image(uiImage: c.thumb.small), in: c.rect)
+            tiles.stroke(shape, with: .color(.black.opacity(0.5)), lineWidth: 3)
+            tiles.stroke(shape, with: .color(.orange), lineWidth: 1.5)
+            drawBadge(&tiles, labels: c.event.labels, at: CGPoint(x: c.rect.minX + 4, y: c.rect.minY + 4))
+        }
+        // Labelled events with no picture shown: just the badge, at the mark.
+        if CGFloat(visible.count) * 10 <= size.width {
+            let shown = Set(cards.map(\.event.startMs))
+            for m in visible where !shown.contains(m.startMs) && m.labels.contains(where: \.isKnown) {
+                let mx = x(Double(m.startMs), window, size.width)
+                guard !cards.contains(where: { $0.rect.insetBy(dx: -24, dy: 0).contains(CGPoint(x: mx, y: $0.rect.midY)) }) else { continue }
+                drawBadge(&tiles, labels: m.labels, at: CGPoint(x: min(max(mx + 2, 2), size.width - 30), y: Self.top + 4))
+            }
+        }
+    }
+
+    /// Person / pet / vehicle symbols on a dark capsule, its top-left at `p`.
+    private func drawBadge(_ g: inout GraphicsContext, labels: [DetectClass], at p: CGPoint) {
+        let known = labels.filter(\.isKnown)
+        guard !known.isEmpty else { return }
+        let text = known.dropFirst().reduce(Text(Image(systemName: known[0].symbol))) { t, cls in
+            Text("\(t) \(Image(systemName: cls.symbol))")
+        }
+        let resolved = g.resolve(text.font(.system(size: 10, weight: .bold)).foregroundStyle(.white))
+        let ts = resolved.measure(in: CGSize(width: 200, height: 40))
+        let rect = CGRect(x: p.x, y: p.y, width: ts.width + 10, height: max(ts.height, 12) + 4)
+        g.fill(Path(roundedRect: rect, cornerRadius: rect.height / 2), with: .color(.black.opacity(0.65)))
+        g.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
+    }
+
+    /// Motion events overlapping the range (binary search: there may be thousands).
+    private func visibleMotion(_ window: Window) -> ArraySlice<MotionSpan> {
         let all = recordings.motion
-        guard !all.isEmpty else { return }
-        // Binary search to the first motion event that could overlap `window.from`.
         var lo = 0, hi = all.count
         while lo < hi {
             let mid = (lo + hi) / 2
@@ -291,44 +437,44 @@ struct TimelineBar: View {
         }
         var endIdx = lo
         while endIdx < all.count, Double(all[endIdx].startMs) <= window.to { endIdx += 1 }
-        guard endIdx > lo else { return }
-        let visible = all[lo..<endIdx]
-        let bucket: CGFloat = 3
-        let n = Int((size.width / bucket).rounded(.up))
-        let msPerBucket = span / Double(n)
-        var covered = [Double](repeating: 0, count: n)
-        for m in visible {
-            let s = max(Double(m.startMs), window.from), e = min(max(Double(m.endMs), Double(m.startMs) + 1), window.to)
-            guard e > s else { continue }
-            let i0 = max(0, Int((s - window.from) / msPerBucket)), i1 = min(n - 1, Int((e - window.from) / msPerBucket))
-            for i in i0...max(i0, i1) {
-                let bs = window.from + Double(i) * msPerBucket
-                covered[i] += max(0, min(e, bs + msPerBucket) - max(s, bs))
-            }
+        return all[lo..<endIdx]
+    }
+
+    /// People and pets before plain motion, then newest first.
+    static func cardOrder(_ a: MotionSpan, _ b: MotionSpan) -> Bool {
+        let la = a.labels.contains(where: \.isKnown), lb = b.labels.contains(where: \.isKnown)
+        return la != lb ? la : a.startMs > b.startMs
+    }
+
+    /// Where events' own pictures go: starting at each event's start, never
+    /// overlapping; when they don't all fit, people and pets first, then the
+    /// newest. Events whose picture hasn't come yet take no room.
+    private func eventCards(_ visible: ArraySlice<MotionSpan>, window: Window, width: CGFloat) -> [EventCard] {
+        guard width > Self.cardWidth * 1.5 else { return [] }
+        let ranked = visible.sorted(by: Self.cardOrder)
+        var cards: [EventCard] = []
+        for m in ranked {
+            let mx = x(Double(m.startMs), window, width)
+            guard mx >= -Self.cardWidth / 2, mx <= width else { continue }
+            let rect = CGRect(x: min(max(mx, 0), width - Self.cardWidth), y: Self.top, width: Self.cardWidth, height: Self.stripHeight)
+            guard !cards.contains(where: { $0.rect.insetBy(dx: -Self.cardGap, dy: 0).intersects(rect) }) else { continue }
+            guard let th = session.thumbs.eventShot(MotionList.pictureTime(m), within: MotionList.pictureTolerance) else { continue }
+            cards.append(EventCard(event: m, thumb: th, rect: rect))
+            if cards.count >= Int(width / Self.cardWidth) { break }
         }
-        let laneY = Self.top + Self.stripHeight + 3
-        for i in 0..<n where covered[i] > 0 {
-            let frac = min(1, covered[i] / msPerBucket)
-            // Any motion shows; more of it, darker.
-            let opacity = 0.35 + 0.65 * frac
-            g.fill(Path(roundedRect: CGRect(x: CGFloat(i) * bucket, y: laneY, width: bucket, height: Self.laneHeight), cornerRadius: 1), with: .color(.orange.opacity(opacity)))
-        }
-        // Thin marks only while they stay apart (else the lane says it).
-        if CGFloat(visible.count) * 10 <= size.width {
-            for m in visible {
-                let mx = x(Double(m.startMs), window, size.width)
-                tiles.fill(Path(CGRect(x: mx - 0.75, y: Self.top, width: 1.5, height: Self.stripHeight)), with: .color(.orange.opacity(0.95)))
-            }
-        }
+        return cards
     }
 
     private func ticks(window: Window) -> some View {
-        let n = 4
+        let fine = span <= Self.fineSpan
+        let n = fine ? 3 : 4
         return HStack {
             ForEach(0...n, id: \.self) { i in
-                Text(Fmt.time(UInt64(window.from + (window.to - window.from) * Double(i) / Double(n))))
+                let ms = window.from + (window.to - window.from) * Double(i) / Double(n)
+                Text(fine ? Fmt.clock(ms) : Fmt.time(UInt64(max(0, ms))))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
                 if i < n { Spacer(minLength: 0) }
             }
         }
@@ -396,19 +542,43 @@ struct TimelineBar: View {
         end = anchor + (e - anchor) * newSpan / start.span
     }
 
-    /// Play the tapped moment; a tap near a motion mark starts just before it.
-    private func tap(x px: CGFloat, width: CGFloat, window: Window, now: Double) {
-        var t = time(px, window, width)
-        if let m = recordings.motion.min(by: { abs(x(Double($0.startMs), window, width) - px) < abs(x(Double($1.startMs), window, width) - px) }),
-           abs(x(Double(m.startMs), window, width) - px) < 12 {
-            t = Double(m.startMs) - 3000
+    /// Frame `t` in a zoomed-in window (slightly left of center so playback has room ahead).
+    private func focusWindow(on t: Double, span newSpan: Double, now: Double) {
+        let clampedSpan = min(Self.day, max(Self.minSpan, newSpan))
+        let latest = now + clampedSpan * Self.lead
+        let targetEnd = t + clampedSpan * 0.65
+        span = clampedSpan
+        if targetEnd >= now + clampedSpan * Self.lead * 0.5 {
+            end = nil
+        } else {
+            end = min(max(targetEnd, now - Self.day + clampedSpan), latest)
         }
-        play(t, now: now)
+    }
+
+    /// Move the timeline (keeping the current zoom level) to a motion clip selected from the list.
+    private func focusClip(_ f: TimelineFocus) {
+        let now = nowMs(Date())
+        scrubbing = nil
+        session.scrub = nil
+        let target = preroll(f.startMs, by: Self.clipPreroll, now: now)
+        let win = window(now: now)
+        if target < win.from || target > win.to {
+            withAnimation(.snappy) {
+                focusWindow(on: target, span: span, now: now)
+            }
+        }
+        play(target, now: now)
+    }
+
+    /// Play exactly the tapped moment (no snapping to a picture or an event).
+    private func tap(x px: CGFloat, width: CGFloat, window: Window) {
+        play(time(px, window, width), now: nowMs(Date()))
     }
 
     /// Play from `t`; past the end of the recordings (now) means live.
     private func play(_ t: Double, now: Double) {
         if t >= now - 2000 {
+            playSeq &+= 1
             held = nil
             if session.mode == .playback { session.goLive() }
             return
@@ -418,69 +588,55 @@ struct TimelineBar: View {
             session.notice = .init(text: "Nothing recorded then.", isError: false)
             return
         }
+        playSeq &+= 1
+        let seq = playSeq
         tick += 1
         held = t
         Task {
             await session.play(at: t)
-            held = nil
+            if seq == playSeq { held = nil }
         }
     }
 }
 
 struct PlaybackControls: View {
     let session: CameraSession
-    private let speeds: [Double] = [1, 2, 4, 8]
 
     var body: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 24) {
             if let p = session.playback, session.mode == .playback {
+                Button { Task { await session.play(at: p.position(at: Date()) - 30_000) } } label: {
+                    Image(systemName: "gobackward.30")
+                }
+                .accessibilityLabel("Back 30 seconds")
                 Button { Task { await session.play(at: p.position(at: Date()) - 10_000) } } label: {
                     Image(systemName: "gobackward.10")
                 }
                 .accessibilityLabel("Back 10 seconds")
                 Button { session.togglePause() } label: {
-                    Image(systemName: p.paused ? "play.fill" : "pause.fill").frame(width: 28)
+                    Image(systemName: p.paused ? "play.fill" : "pause.fill")
+                        .font(.title)
+                        .frame(width: 36)
                 }
-                .font(.title2)
                 .accessibilityLabel(p.paused ? "Play" : "Pause")
                 Button { Task { await session.play(at: p.position(at: Date()) + 10_000) } } label: {
                     Image(systemName: "goforward.10")
                 }
                 .accessibilityLabel("Forward 10 seconds")
-                Menu {
-                    ForEach(speeds, id: \.self) { s in
-                        Button("\(Int(s))×") { session.setSpeed(s) }
-                    }
-                } label: {
-                    Text("\(Int(p.speed))×")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .frame(minWidth: 34)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(.white.opacity(0.1), in: .capsule)
+                Button { Task { await session.play(at: p.position(at: Date()) + 30_000) } } label: {
+                    Image(systemName: "goforward.30")
                 }
-                .accessibilityLabel("Speed \(Int(p.speed)) times")
-                Spacer()
-                Button {
-                    session.goLive()
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle().fill(.red).frame(width: 7, height: 7)
-                        Text("Live").font(.subheadline.weight(.semibold))
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(.white.opacity(0.1), in: .capsule)
-                }
-                .accessibilityLabel("Back to live")
+                .accessibilityLabel("Forward 30 seconds")
             } else {
                 Text("Drag the playhead or tap a moment to play it.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                Spacer()
             }
         }
         .buttonStyle(.plain)
         .font(.title3)
         .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity)
         .frame(height: 40)
     }
 }
@@ -488,6 +644,7 @@ struct PlaybackControls: View {
 struct MotionList: View {
     let session: CameraSession
     let motion: [MotionSpan]
+    let onSelect: (MotionSpan) -> Void
 
     var body: some View {
         List {
@@ -497,7 +654,7 @@ struct MotionList: View {
                 }
                 ForEach(motion.reversed(), id: \.self) { m in
                     Button {
-                        Task { await session.play(at: Double(m.startMs) - 3000) }
+                        onSelect(m)
                     } label: {
                         HStack(spacing: 12) {
                             if let th = picture(m) {
@@ -511,25 +668,42 @@ struct MotionList: View {
                                     .foregroundStyle(.orange)
                                     .frame(width: 64, height: 36)
                             }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(Fmt.time(m.startMs)).font(.body.monospacedDigit())
+                            VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
-                                    Text(relative(m.startMs)).font(.caption).foregroundStyle(.secondary)
+                                    Text(Fmt.time(m.startMs))
+                                        .font(.body.weight(.medium).monospacedDigit())
+                                        .lineLimit(1)
+                                        .fixedSize()
                                     ForEach(m.labels.filter { $0 != .unknown }, id: \.self) { cls in
-                                        Label(cls.title, systemImage: cls.symbol)
-                                            .font(.caption2.weight(.medium))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(.secondary.opacity(0.18), in: .capsule)
-                                            .foregroundStyle(.primary)
+                                        HStack(spacing: 3) {
+                                            Image(systemName: cls.symbol)
+                                            Text(cls.title)
+                                        }
+                                        .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.white.opacity(0.12), in: .capsule)
+                                        .foregroundStyle(.primary)
                                     }
                                 }
+                                Text(relative(m.startMs))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
-                            Spacer()
-                            Text(Fmt.duration(m.endMs - m.startMs))
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Image(systemName: "play.circle.fill").foregroundStyle(.tint)
+                            Spacer(minLength: 6)
+                            HStack(spacing: 8) {
+                                Text(Fmt.duration(m.endMs - m.startMs))
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Image(systemName: "play.circle.fill")
+                                    .foregroundStyle(.tint)
+                            }
+                            .fixedSize()
                         }
                     }
                     .accessibilityLabel("Motion at \(Fmt.time(m.startMs)), \(Fmt.duration(m.endMs - m.startMs)). Play.")
@@ -553,10 +727,15 @@ struct MotionList: View {
 
     private func picture(_ m: MotionSpan) -> ThumbStore.Thumb? {
         let _ = session.thumbsVersion
-        return session.thumbs.nearest(Self.pictureTime(m), within: Self.pictureTolerance)
+        return session.thumbs.eventShot(Self.pictureTime(m), within: Self.pictureTolerance)
     }
 
     private func relative(_ ms: UInt64) -> String {
         Date(timeIntervalSince1970: Double(ms) / 1000).formatted(.relative(presentation: .named))
     }
+}
+
+extension DetectClass {
+    /// A class the camera named (not `unknown`).
+    var isKnown: Bool { self != .unknown }
 }

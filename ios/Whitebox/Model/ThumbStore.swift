@@ -50,6 +50,17 @@ final class ThumbStore {
         }
     }
 
+    /// Insert a cloud-decrypted thumbnail directly into the in-memory filmstrip cache.
+    func addCloud(wallMs: UInt64, motion: Bool, jpeg: Data, small: UIImage) {
+        let i = index(wallMs)
+        if i < sorted.count, sorted[i].wallMs == wallMs { return }
+        sorted.insert(Thumb(wallMs: wallMs, motion: motion, jpeg: jpeg, small: small), at: i)
+        while sorted.count > Self.capacity {
+            let far = abs(Int64(sorted[0].wallMs) - Int64(wallMs)) > abs(Int64(sorted[sorted.count - 1].wallMs) - Int64(wallMs))
+            sorted.remove(at: far ? 0 : sorted.count - 1)
+        }
+    }
+
     /// First index whose time is ≥ `t`.
     private func index(_ t: UInt64) -> Int {
         var lo = 0, hi = sorted.count
@@ -65,6 +76,20 @@ final class ThumbStore {
         let candidates = [i - 1, i].filter { $0 >= 0 && $0 < sorted.count }.map { sorted[$0] }
         guard let best = candidates.min(by: { $0.wallMs.distance(to: t).magnitude < $1.wallMs.distance(to: t).magnitude }) else { return nil }
         return best.wallMs.distance(to: t).magnitude <= within ? best : nil
+    }
+
+    /// The picture for a motion event: the one the camera took as motion
+    /// started (flagged `motion`) if it is near `t`, else the nearest.
+    func eventShot(_ t: UInt64, within: UInt64) -> Thumb? {
+        let lo = index(t > within ? t - within : 0)
+        var best: Thumb?
+        var i = lo
+        while i < sorted.count, sorted[i].wallMs <= t + within {
+            let th = sorted[i]
+            if th.motion, best.map({ th.wallMs.distance(to: t).magnitude < $0.wallMs.distance(to: t).magnitude }) ?? true { best = th }
+            i += 1
+        }
+        return best ?? nearest(t, within: within)
     }
 
     /// Cached full picture (640x360) if already decoded, never blocking the main thread.

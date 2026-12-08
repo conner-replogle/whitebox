@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use wb_core::{AudioSource, PcmFrame};
-use wb_device_t31::{AudioSettings, Config, PanV3};
+use wb_device_t31::{AudioSettings, Config, T31Camera};
 
 fn cpu_ns() -> u64 {
     let mut ts = libc::timespec {
@@ -31,7 +31,7 @@ fn main() {
 }
 
 fn run(secs: u64, live_cx: u8) -> Result<(), Box<dyn std::error::Error>> {
-    let mut cam = PanV3::open(&Config {
+    let mut cam = T31Camera::open(&Config {
         mic: Some(AudioSettings::default()),
         ..Default::default()
     })?;

@@ -1,4 +1,4 @@
-//! Safe Rust SDK over Ingenic `libimp` (T31, SDK 1.1.6) for the Wyze Cam Pan v3.
+//! Safe Rust SDK over Ingenic `libimp` (T31, SDK 1.1.6).
 //!
 //! # Safety model
 //! * **Ownership graph.** Every handle holds an `Rc` to what it depends on

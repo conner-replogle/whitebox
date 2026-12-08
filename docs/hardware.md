@@ -1,8 +1,8 @@
-# Wyze Cam Pan v3 on thingino: how the hardware actually works
+# Ingenic T31 on thingino: how the hardware actually works
 
-Everything here was verified on the camera unless marked *unverified*.
-Device: Wyze Cam Pan v3, Ingenic T31X, GC2053 sensor, ATBM6031 Wi-Fi,
-thingino master (profile `wyze_campan3_t31x_gc2053_atbm6031`, cameras-exp).
+Everything here was verified on T31 hardware unless marked *unverified*.
+Reference device: Ingenic T31X, GC2053 sensor, ATBM6031 Wi-Fi,
+running thingino master.
 
 ## SoC, OS, toolchain
 
@@ -121,7 +121,7 @@ until a power cycle. Closing the fd stops the motors.
 ### IR-cut, IR LED, status LEDs, button
 * sysfs GPIO only (`/sys/class/gpio`; 3.10 has no gpiochip cdev).
 * IR-cut: H-bridge on GPIO **50 (A)** / **49 (B)**. Day: A=1 B=0; Night: A=0 B=1; hold
-  **100 ms** then both 0 (10 ms is unreliable on some Wyze units). Latching; never leave powered.
+  **100 ms** then both 0 (10 ms is unreliable on some T31 units). Latching; never leave powered.
 * IR 850 nm illuminator: GPIO **60**, active high.
 * Status LEDs: `/sys/class/leds/led_b`, `led_r` (`brightness` 0/1).
 * Reset button: `gpio-keys` → `/dev/input/event0`, `KEY_ENTER` (28), GPIO 6 active-low.
@@ -136,7 +136,7 @@ until a power cycle. Closing the fd stops the motors.
   down.** The new process's sensor registration gets EBUSY (`Failed to register i2c client gc2053
   at 0x37 (-16)`) and it sticks in D state inside `IMP_ISP_Open` until reboot. SIGKILL of a running
   pipeline releases the hardware asynchronously in the kernel, so "pid gone" is not "hardware free".
-  Mitigations in the SDK: `PanV3::open` refuses if any other process holds `/dev/tx-isp`,
+  Mitigations in the SDK: `T31Camera::open` refuses if any other process holds `/dev/tx-isp`,
   `isp-m0`, `avpu`, `rmem`, `framechan*` (or `/dev/dsp` for audio); `whiteboxd` holds an `flock`
   re-homed to fd ≥ 1000 so it is released after the hardware fds at exit, and waits for it at start.
 * Install SIGTERM/SIGINT handlers after vendor init. With that, `whiteboxd` exits in ~1 s

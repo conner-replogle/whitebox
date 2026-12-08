@@ -388,7 +388,7 @@ sealed the offer that created the peer.
 
 * `/etc/whitebox/identity.json`: `{"sig":"<b64u 32-byte scalar>","kem":"<b64u 32-byte scalar>"}`, mode 600.
 * `/etc/whitebox/devices.json`: the registry (atomic replace), and `WB_NAME`
-  (camera name, default `Pan v3`).
+  (camera name, default `Camera`).
 * `/etc/whitebox/setup.json`: the setup secret and the hellos sent so far
   (saved every 15, so restarts don't extend its 15 minutes), between reading a
   code and the claim.
@@ -426,14 +426,44 @@ SSH into the camera as root, for working on it. Off by default.
 
 Segments on the SD card are sealed (`crates/wb-media/src/container.rs`):
 the `.wbrec` layout is unchanged, but each record's data is
-ChaCha20-Poly1305 ciphertext and tag. The segment key is
-`HKDF-SHA256(recording.key, salt = 12-byte random file id in the header,
-info "whitebox.v1 recording")`, the nonce is the record's file offset, and the
-record header is the AAD. Record headers (kind, keyframe flag, time, length)
-stay readable, so indexing, salvage and seeking work without the key; a card
-on its own shows only when and how much was recorded. ChaCha, not AES: the T31
-has no AES hardware (AES-GCM cost about 10% CPU while recording, ChaCha about
-2–3%). Segments from before sealing stay readable until they age out.
+ChaCha20-Poly1305 ciphertext and tag. The camera keeps an epoch-indexed keyring
+in `/etc/whitebox/recording-keys.json` (mode 0600, auto-migrating legacy
+`/etc/whitebox/recording.key` as epoch `0`). Version 1 headers (`32` bytes) use
+epoch `0`; version 2 headers (`36` bytes) append `key_epoch: u32 LE`. The
+segment key is `HKDF-SHA256(epoch_key, salt = 12-byte random file id in the
+header, info "whitebox.v1 recording")`, the nonce is the record's file offset,
+and the record header is the AAD. Record headers (kind, keyframe flag, time,
+length) stay readable, so indexing, salvage and seeking work without the key; a
+card on its own shows only when and how much was recorded. ChaCha, not AES: the
+T31 has no AES hardware (AES-GCM cost about 10% CPU while recording, ChaCha
+about 2–3%). Segments from before sealing stay readable until they age out.
+
+## Cloud storage (Cloudflare R2)
+
+Optional 24/7 continuous or events-only cloud backup uploads the exact sealed
+`.wbrec`, `.wbidx`, and `.wbthm` files straight to Cloudflare R2 (zero
+re-encryption on the camera), plus two E2E-authenticated structures
+(`crates/wb-trust/src/cloud.rs`):
+
+* **Keyring (`<camera>/keyring.json`)**: wraps the camera's epoch keys
+  individually to each paired device's `kem_pub` with the same HPKE + ECDSA
+  sealed box used for signaling, plus a top-level ECDSA signature over the
+  canonical entry digest. Because it lives in R2, paired phones can decrypt
+  cloud recordings even when the camera is offline or stolen. Whenever a device
+  is revoked, the camera rotates to a new `key_epoch` and re-publishes
+  `keyring.json` without the revoked device, guaranteeing forward secrecy.
+* **Hourly manifests (`<camera>/manifests/<bucket>.wbman`)**: segment lists and
+  motion bookmarks/labels sealed with AES-256-GCM under
+  `HKDF-SHA256(epoch_key, info "whitebox.v2 cloud-manifest")` and signed by the
+  camera's `sig` key, so the Worker and R2 never learn motion labels or event
+  counts and cannot forge or swap manifests.
+
+Camera writes require `WhiteboxCamera` signed tokens; device reads require
+`Whitebox` signed tokens (`p: "cloud"`) verified against the camera's device
+registry in the Hub Durable Object. Authoritative per-camera and aggregate user
+storage usage is tracked in the Hub DO's SQLite (`cloud_objects` /
+`cloud_quotas`) and exposed via `GET /api/cloud/usage`. Cross-language vectors
+live in `proto/fixtures/crypto/cloud.json`.
 
 ## Thumbnails
 

@@ -53,7 +53,7 @@ const THUMB_TIMEOUT: Duration = Duration::from_secs(2);
 /// optionally, the block detector (channel 1); and, optionally, IVS group 0
 /// → encoder group 1 → a JPEG channel for thumbnails.
 /// Field order = teardown order after `Drop::drop` stops the detectors + source.
-pub struct PanV3Motion {
+pub struct T31Motion {
     _thumb_bind: Option<imp::Binding>,
     bind: imp::Binding,
     thumb: Option<imp::Encoder>,
@@ -68,7 +68,7 @@ pub struct PanV3Motion {
     height: u32,
 }
 
-impl PanV3Motion {
+impl T31Motion {
     pub(crate) fn open(sys: &imp::System, m: &MotionSettings) -> Result<Self> {
         let fs = imp::FrameSource::new(
             sys,
@@ -96,7 +96,7 @@ impl PanV3Motion {
             {
                 Ok(b) => Some(b),
                 Err(e) => {
-                    log::warn!("pan-v3: block motion detector unavailable: {e}");
+                    log::warn!("t31: block motion detector unavailable: {e}");
                     None
                 }
             }
@@ -108,7 +108,7 @@ impl PanV3Motion {
             Some(q) => match Self::open_thumb(sys, &grp, m, q) {
                 Ok((g, e, b)) => (Some(g), Some(e), Some(b)),
                 Err(e) => {
-                    log::warn!("pan-v3: thumbnail encoder unavailable: {e}");
+                    log::warn!("t31: thumbnail encoder unavailable: {e}");
                     (None, None, None)
                 }
             },
@@ -116,7 +116,7 @@ impl PanV3Motion {
         };
         fs.enable().map_err(error::imp)?; // only after the detectors are registered
         log::info!(
-            "pan-v3: motion {}x{}@{} {}x{} zones, block map {}, thumbnails {}",
+            "t31: motion {}x{}@{} {}x{} zones, block map {}, thumbnails {}",
             m.width,
             m.height,
             m.fps,
@@ -252,7 +252,7 @@ fn drain(enc: &mut imp::Encoder) {
     }
 }
 
-impl Drop for PanV3Motion {
+impl Drop for T31Motion {
     fn drop(&mut self) {
         if let Some(t) = &self.thumb {
             t.stop();
@@ -266,7 +266,7 @@ impl Drop for PanV3Motion {
     }
 }
 
-impl MotionSensor for PanV3Motion {
+impl MotionSensor for T31Motion {
     fn poll(&mut self, timeout_ms: u32) -> Result<Option<MotionSample>> {
         Ok(self
             .det

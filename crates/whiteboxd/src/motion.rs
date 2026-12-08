@@ -11,7 +11,7 @@ use wb_core::{
     HighlightConfig, Highlighter, MotionEvents, MotionEventsConfig, MotionSensor, MotionTransition, Ptz, PtzPosition,
     Rect, Result, TrackDet, TrackMove, Tracker, TrackerConfig,
 };
-use wb_device_t31::PanV3;
+use wb_device_t31::T31Camera;
 use wb_proto::MotionBox;
 
 const PERIOD: Duration = Duration::from_millis(100);
@@ -130,7 +130,7 @@ impl MotionCtl {
     pub fn on_detections(
         &mut self,
         now: Instant,
-        cam: &mut PanV3,
+        cam: &mut T31Camera,
         snapped_at: Instant,
         dets: &[TrackDet],
         hold_still: bool,
@@ -157,7 +157,7 @@ impl MotionCtl {
     /// to the lens). `blind`: see nothing (privacy mode; a motion event in
     /// progress ends as if everything stopped moving). `need_boxes`: at least
     /// one live viewer is watching and wants motion highlight boxes.
-    pub fn tick(&mut self, now: Instant, cam: &mut PanV3, hold_still: bool, blind: bool, need_boxes: bool) -> Result<Tick> {
+    pub fn tick(&mut self, now: Instant, cam: &mut T31Camera, hold_still: bool, blind: bool, need_boxes: bool) -> Result<Tick> {
         if now < self.next {
             return Ok(Tick::default());
         }
@@ -262,7 +262,7 @@ impl MotionCtl {
         Ok(Tick { transition, boxes })
     }
 
-    fn issue_move(&mut self, cam: &mut PanV3, pos: PtzPosition, pan: i32, tilt: i32, source: &str) {
+    fn issue_move(&mut self, cam: &mut T31Camera, pos: PtzPosition, pan: i32, tilt: i32, source: &str) {
         log::info!(
             "motion: tracking ({source}) → pan {pan} tilt {tilt} (from {} {})",
             pos.pan,

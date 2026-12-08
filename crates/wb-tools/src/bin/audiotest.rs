@@ -6,7 +6,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use wb_core::{AudioSink, AudioSource, PcmFrame};
-use wb_device_t31::{AudioSettings, Config, PanV3};
+use wb_device_t31::{AudioSettings, Config, T31Camera};
 
 fn main() {
     wb_core::logger::init();
@@ -22,7 +22,7 @@ fn main() {
 }
 
 fn run(secs: u64, out: &str, beep: bool) -> wb_core::Result<()> {
-    let mut cam = PanV3::open(&Config {
+    let mut cam = T31Camera::open(&Config {
         mic: Some(AudioSettings::default()),
         speaker: beep.then(AudioSettings::default),
         ..Default::default()

@@ -2,14 +2,14 @@
 # Camera builds go through `cargo xtask build` / the `xbuild` alias.
 
 [target.mipsel-thingino-linux-uclibc]
-linker = "/home/therion/Projects/whitebox-wyze/.toolchain/mipsel-thingino-linux-uclibc_sdk-buildroot/bin/mipsel-linux-gcc"
+linker = ".toolchain/mipsel-thingino-linux-uclibc_sdk-buildroot/bin/mipsel-linux-gcc"
 # Linux 3.10 predates getrandom(2): crates that need randomness use our
 # /dev/urandom-backed custom getrandom backend (see crates/camera).
 rustflags = [
     '--cfg', 'getrandom_backend="custom"',
     # libimp's NEEDED libs: uClibc-ng 1.0.59 folds libpthread/libdl into libc;
     # .sdk/lib carries the same compat symlinks the device has.
-    '-C', 'link-arg=-Wl,-rpath-link,/home/therion/Projects/whitebox-wyze/.sdk/lib',
+    '-C', 'link-arg=-Wl,-rpath-link,.sdk/lib',
 ]
 
 [alias]

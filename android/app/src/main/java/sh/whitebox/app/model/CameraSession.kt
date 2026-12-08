@@ -41,6 +41,9 @@ import sh.whitebox.app.webrtc.StreamStats
 import sh.whitebox.kit.CameraChannel
 import sh.whitebox.kit.CameraEvent
 import sh.whitebox.kit.CameraState
+import sh.whitebox.kit.CloudClient
+import sh.whitebox.kit.CloudSegmentMeta
+import sh.whitebox.kit.CloudUsageResponse
 import sh.whitebox.kit.ControlFrame
 import sh.whitebox.kit.ControlMsg
 import sh.whitebox.kit.DeviceKeys
@@ -59,9 +62,12 @@ import sh.whitebox.kit.PendingJoin
 import sh.whitebox.kit.RecordingSpan
 import sh.whitebox.kit.ReplayCache
 import sh.whitebox.kit.SealedMsg
+import sh.whitebox.kit.StorageConfig
+import sh.whitebox.kit.StorageStats
 import sh.whitebox.kit.ThumbReply
 import sh.whitebox.kit.Wire
 import sh.whitebox.kit.b64u
+import sh.whitebox.kit.fromB64u
 import sh.whitebox.kit.randomBytes
 import java.util.UUID
 
@@ -125,6 +131,12 @@ class CameraSession(
     var recordings by mutableStateOf<Recordings?>(null)
         private set
     var playback by mutableStateOf<Playback?>(null)
+        private set
+    var storageStats by mutableStateOf<StorageStats?>(null)
+        private set
+    var cloudUsage by mutableStateOf<CloudUsageResponse?>(null)
+        private set
+    var cloudSegments by mutableStateOf<List<CloudSegmentMeta>>(emptyList())
         private set
     var talking by mutableStateOf(false)
         private set
@@ -565,6 +577,11 @@ class CameraSession(
                 }
             }
             is ControlMsg.JoinRequest -> addPending(m.request)
+            is ControlMsg.StorageConfigMsg -> state = state?.copy(storage = m.config)
+            is ControlMsg.StorageStatsMsg -> {
+                storageStats = m.stats
+                state = state?.copy(storageStats = m.stats)
+            }
             else -> {}
         }
     }
@@ -610,10 +627,77 @@ class CameraSession(
         viewers = Viewers(s.viewers - s.playbackViewers, s.playbackViewers)
     }
 
+    private val cloudClient: CloudClient? by lazy {
+        val sig = paired.camera.sigPub.fromB64u() ?: return@lazy null
+        CloudClient(paired.server, paired.camera.hubId, sig, keys)
+    }
+
     suspend fun refreshRecordings() {
-        val to = System.currentTimeMillis()
-        val r = runCatching { request(ControlMsg.ListRecordings(to - 86_400_000, to)) }.getOrNull() as? ControlMsg.Recordings ?: return
-        recordings = Recordings(r.spans, r.motion, r.nowMs)
+        val nowMs = System.currentTimeMillis()
+        val sinceMs = (nowMs - 86_400_000L).coerceAtLeast(0L)
+        val mergedSpans = ArrayList<RecordingSpan>()
+        val mergedMotion = ArrayList<MotionSpan>()
+        var effectiveNow = nowMs
+
+        if (controlReady) {
+            val r = runCatching { request(ControlMsg.ListRecordings(sinceMs, nowMs)) }.getOrNull() as? ControlMsg.Recordings
+            if (r != null) {
+                mergedSpans.addAll(r.spans)
+                mergedMotion.addAll(r.motion)
+                effectiveNow = r.nowMs
+            }
+        }
+        val cloud = withContext(Dispatchers.IO) { runCatching { cloudClient?.loadTimeline(sinceMs) }.getOrNull() }
+        if (cloud != null) {
+            cloudSegments = cloud.first
+            for (s in cloud.first) mergedSpans.add(RecordingSpan(s.startMs, s.endMs))
+            for (m in cloud.second) {
+                if (mergedMotion.none { kotlin.math.abs(it.startMs - m.startMs) < 2_000L }) {
+                    mergedMotion.add(MotionSpan(m.startMs, m.endMs, m.peak))
+                }
+            }
+        }
+        if (mergedSpans.isNotEmpty() || mergedMotion.isNotEmpty()) {
+            mergedSpans.sortBy { it.startMs }
+            val coalesced = ArrayList<RecordingSpan>()
+            for (s in mergedSpans) {
+                val last = coalesced.lastOrNull()
+                if (last != null && s.startMs <= last.endMs + 3_000L) {
+                    coalesced[coalesced.lastIndex] = last.copy(endMs = maxOf(last.endMs, s.endMs))
+                } else {
+                    coalesced.add(s)
+                }
+            }
+            mergedMotion.sortBy { it.startMs }
+            recordings = Recordings(coalesced, mergedMotion, effectiveNow)
+        }
+    }
+
+    suspend fun setStorageConfig(config: StorageConfig): Boolean {
+        val before = state?.storage
+        state = state?.copy(storage = config)
+        if (run(ControlMsg.SetStorageConfig(config)) != null) {
+            refreshStorageStats()
+            refreshCloudUsage()
+            return true
+        }
+        state = state?.copy(storage = before)
+        return false
+    }
+
+    suspend fun refreshStorageStats() {
+        val reply = runCatching { request(ControlMsg.GetStorageStats) }.getOrNull() as? ControlMsg.StorageStatsMsg ?: return
+        storageStats = reply.stats
+        state = state?.copy(storageStats = reply.stats)
+    }
+
+    suspend fun refreshCloudUsage() {
+        val u = withContext(Dispatchers.IO) { runCatching { cloudClient?.fetchUsage() }.getOrNull() }
+        if (u != null) cloudUsage = u
+    }
+
+    fun pinSegment(startMs: Long, pinned: Boolean) {
+        scope.launch { run(ControlMsg.PinSegment(startMs, pinned)) }
     }
 
     // MARK: thumbnails

@@ -341,6 +341,23 @@ class CryptoTest {
         assertTrue(code.all { it.isDigit() })
         assertEquals("1234 5678", Trust.formatSafety("12345678"))
     }
+
+    @Test
+    fun cloudVector() {
+        val v = vectors("cloud.json")
+        val cam = load(Party(v["camera"]!!.jsonObject))
+        val dev = load(Party(v["device"]!!.jsonObject))
+        val epoch = v["epoch"]!!.jsonPrimitive.content.toInt()
+        val epochKey = v.s("epoch_key").fromB64u()!!
+        val kr = CloudKeyring.from(v["keyring"]!!.jsonObject)
+        val env = CloudManifestEnvelope.from(v["envelope"]!!.jsonObject)
+        val expected = CloudManifest.from(v["manifest"]!!.jsonObject)
+
+        val epochs = CloudCrypto.openKeyring(kr, dev, cam.sigPub)
+        assertArrayEquals(epochKey, epochs[epoch])
+        val opened = CloudCrypto.openManifest(env, cam.sigPub, epochKey)
+        assertEquals(expected, opened)
+    }
 }
 
 class LinksTest {

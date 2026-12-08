@@ -14,13 +14,15 @@
 pub mod container;
 pub mod player;
 pub mod recorder;
+pub mod retention;
 pub mod store;
 pub mod thumbs;
 
-pub use container::{Reader, RecordingKey, Writer};
+pub use container::{Reader, RecordingKey, RecordingKeyring, Writer};
 pub use player::Player;
-pub use recorder::{Recorder, RecorderConfig, RecorderStats};
-pub use store::{list_events, list_segments, MotionBookmark, Segment};
+pub use recorder::{Recorder, RecorderConfig, RecorderStats, SpoolConfig};
+pub use retention::{CloudState, RetentionPolicy, SegmentClass, StorageBreakdown, TrackedSegment};
+pub use store::{list_events, list_segments, list_segments_live, MotionBookmark, Segment};
 pub use thumbs::ThumbIndex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

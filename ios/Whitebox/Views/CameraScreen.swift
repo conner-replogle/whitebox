@@ -61,9 +61,17 @@ struct CameraScreen: View {
                 .accessibilityLabel("Camera Settings")
             }
         }
-        .onAppear { session.setWantsStream(true) }
+        .onAppear {
+            session.setWantsStream(true)
+            if session.pendingAlertPlayMs != nil || session.mode == .playback {
+                tab = .recordings
+            }
+        }
         // Presenting full screen can report a disappear; the stream must survive it.
         .onDisappear { if !fullscreen { session.setWantsStream(false) } }
+        .onChange(of: session.alertPlaybackTrigger) { _, _ in
+            tab = .recordings
+        }
         // What the camera list shows for this camera after leaving.
         .task(id: session.status == .live && session.mode == .live) {
             guard session.status == .live, session.mode == .live else { return }
@@ -183,13 +191,21 @@ struct VideoStage: View {
                 PrivacyCover(session: session)
                     .transition(.opacity)
             }
-            VideoView(track: session.recordedTrack, fill: fill, grabber: grabs && session.mode == .playback ? session.grabber : nil)
-                .opacity(session.mode == .playback ? 1 : 0)
+            VideoView(track: session.recordedTrack, fill: fill, grabber: grabs && session.mode == .playback && !session.isCloudPlayback ? session.grabber : nil)
+                .opacity(session.mode == .playback && !session.isCloudPlayback ? 1 : 0)
+            CloudVideoView(player: session.cloudPlayer, fill: fill)
+                .opacity(session.isCloudPlayback ? 1 : 0)
+            if session.isCloudPlayback, session.cloudPlayer.isLoading {
+                ProgressView()
+                    .tint(.white)
+                    .padding(12)
+                    .background(.black.opacity(0.45), in: .circle)
+            }
             if let scrub = session.scrub {
                 ScrubPreview(session: session, timeMs: scrub.timeMs, within: scrub.within, fill: fill)
                     .transition(.opacity)
             }
-            if session.status != .live {
+            if session.status != .live, !session.isCloudPlayback {
                 StatusOverlay(session: session)
                     .transition(.opacity)
             }
@@ -198,7 +214,7 @@ struct VideoStage: View {
                 HStack(alignment: .top) {
                     ModeBadge(session: session)
                     Spacer()
-                    if session.motion {
+                    if session.mode == .live, session.motion {
                         Label("Motion", systemImage: "figure.walk.motion")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 8).padding(.vertical, 4)
@@ -248,9 +264,19 @@ struct VideoStage: View {
 struct ModeBadge: View {
     let session: CameraSession
 
+    private var visible: Bool { session.status == .live || session.isCloudPlayback }
+
     var body: some View {
         Group {
-            if session.status == .live {
+            if session.isCloudPlayback {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    HStack(spacing: 5) {
+                        Image(systemName: "icloud.fill")
+                        Text(session.playback.map { Fmt.clock($0.position(at: ctx.date)) } ?? "Cloud")
+                            .monospacedDigit()
+                    }
+                }
+            } else if session.status == .live {
                 if session.mode == .live, session.state?.privacy == true {
                     Label("PRIVATE", systemImage: "eye.slash.fill")
                 } else if session.mode == .live {
@@ -272,7 +298,7 @@ struct ModeBadge: View {
         .font(.caption.weight(.bold))
         .padding(.horizontal, 8).padding(.vertical, 4)
         .background(.black.opacity(0.5), in: .capsule)
-        .opacity(session.status == .live ? 1 : 0)
+        .opacity(visible ? 1 : 0)
     }
 }
 

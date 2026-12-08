@@ -10,7 +10,7 @@
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant, SystemTime};
 
-use wb_device_t31::PanV3;
+use wb_device_t31::T31Camera;
 use wb_trust::setup::SetupCode;
 
 /// Touched by thingino-button when the button is held for 5 seconds.
@@ -89,7 +89,7 @@ impl Setup {
 
     /// Run from the media loop. `waiting` says whether the camera wants a
     /// setup code on its own (no owner, and none read yet); asked only when due.
-    pub fn tick(&mut self, now: Instant, cam: &mut PanV3, waiting: impl FnOnce() -> bool) -> Option<Event> {
+    pub fn tick(&mut self, now: Instant, cam: &mut T31Camera, waiting: impl FnOnce() -> bool) -> Option<Event> {
         if let Ok(r) = self.results.try_recv() {
             return Some(match r {
                 Ok(code) => Event::Code(code),
@@ -149,12 +149,12 @@ impl Setup {
     }
 
     /// Setup finished (or was abandoned): leave setup mode.
-    pub fn done(&mut self, cam: &mut PanV3) {
+    pub fn done(&mut self, cam: &mut T31Camera) {
         let _ = std::fs::remove_file(SETUP_FLAG);
         self.restore_exposure(cam);
     }
 
-    fn restore_exposure(&mut self, cam: &mut PanV3) {
+    fn restore_exposure(&mut self, cam: &mut T31Camera) {
         if let (Some(d), Some(isp)) = (self.ae_default.take(), cam.isp()) {
             let _ = isp.set_ae_comp(d);
         }
@@ -262,7 +262,7 @@ impl Tones {
     }
 
     /// Write the next 20 ms when due.
-    pub fn feed(&mut self, now: Instant, cam: &mut PanV3) {
+    pub fn feed(&mut self, now: Instant, cam: &mut T31Camera) {
         if self.queue.is_empty() {
             self.next = None;
             return;

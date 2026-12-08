@@ -16,6 +16,7 @@ final class AppModel {
     /// The camera whose screen is showing (navigation).
     var path: [String] = []
     var removedNotice: String?
+    private(set) var networkType: String = "unknown"
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var lastInterfaces: Set<NWInterface.InterfaceType>?
     @ObservationIgnored private var networkSatisfied = true
@@ -40,8 +41,11 @@ final class AppModel {
             guard let self else { return }
             for s in sessions.values { s.sendNotify() }
         }
-        alerts.onOpenCamera = { [weak self] id in
+        alerts.onOpenCamera = { [weak self] id, alertAtMs in
             guard let self, cameras.contains(where: { $0.id == id }) else { return }
+            if let atMs = alertAtMs {
+                sessions[id]?.requestAlertPlayback(at: atMs)
+            }
             path = [id]
         }
         // One camera: open straight into its live view.
@@ -56,8 +60,23 @@ final class AppModel {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
             let types = Set(path.availableInterfaces.map(\.type))
+            let netName: String = if !satisfied {
+                "offline"
+            } else if path.usesInterfaceType(.wifi) {
+                "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                "ethernet"
+            } else {
+                "other"
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.networkType != netName {
+                    DebugLog.info("app", "Network changed: \(self.networkType) -> \(netName)")
+                    self.networkType = netName
+                }
                 if !satisfied {
                     self.networkSatisfied = false
                     return

@@ -16,9 +16,9 @@ use crate::keys::{point, verify, write_private, PUB_LEN, SIG_LEN};
 use crate::{b64u, from_b64u, Error, Result};
 
 pub const RELEASE_DOMAIN: &[u8] = b"whitebox.v2 release\0";
-pub const PAN3_CAMERA: &str = "wyze_campan3_t31x_gc2053_atbm6031";
-pub const MANIFEST_ASSET: &str = "whitebox-pan3-manifest.json";
-pub const SIGNATURE_ASSET: &str = "whitebox-pan3-manifest.sig";
+pub const T31_CAMERA: &str = "ingenic_t31";
+pub const MANIFEST_ASSET: &str = "whitebox-t31-manifest.json";
+pub const SIGNATURE_ASSET: &str = "whitebox-t31-manifest.sig";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseAsset {
@@ -208,22 +208,22 @@ mod tests {
     fn sample_manifest() -> ReleaseManifest {
         ReleaseManifest {
             version: "v0.2.0".into(),
-            camera: PAN3_CAMERA.into(),
+            camera: T31_CAMERA.into(),
             published_at: Some("2026-12-04T23:30:00Z".into()),
             notes: Some("Fix tilt direction and add OTA updates".into()),
             rootfs_partition_kb: 10240,
             full: ReleaseAsset {
-                asset: "whitebox-pan3-v0.2.0.bin".into(),
+                asset: "whitebox-t31-v0.2.0.bin".into(),
                 size: 16 << 20,
                 sha256: "a".repeat(64),
             },
             kernel: ReleaseAsset {
-                asset: "whitebox-pan3-v0.2.0-kernel.uimage".into(),
+                asset: "whitebox-t31-v0.2.0-kernel.uimage".into(),
                 size: 1_353_724,
                 sha256: "b".repeat(64),
             },
             rootfs: ReleaseAsset {
-                asset: "whitebox-pan3-v0.2.0-rootfs.squashfs".into(),
+                asset: "whitebox-t31-v0.2.0-rootfs.squashfs".into(),
                 size: 7_270_400,
                 sha256: "c".repeat(64),
             },
@@ -235,7 +235,7 @@ mod tests {
         let key = OtaSigningKey::generate();
         let bytes = serde_json::to_vec_pretty(&sample_manifest()).unwrap();
         let sig = key.sign_manifest(&bytes);
-        let parsed = verify_manifest(&key.pub_key_b64u(), &bytes, &sig, PAN3_CAMERA).unwrap();
+        let parsed = verify_manifest(&key.pub_key_b64u(), &bytes, &sig, T31_CAMERA).unwrap();
         assert_eq!(parsed.version, "v0.2.0");
     }
 
@@ -246,12 +246,12 @@ mod tests {
         let mut bytes = serde_json::to_vec(&sample_manifest()).unwrap();
         let sig = key.sign_manifest(&bytes);
         assert!(matches!(
-            verify_manifest(&other.pub_key_b64u(), &bytes, &sig, PAN3_CAMERA),
+            verify_manifest(&other.pub_key_b64u(), &bytes, &sig, T31_CAMERA),
             Err(Error::BadSignature)
         ));
         bytes[10] ^= 1;
         assert!(matches!(
-            verify_manifest(&key.pub_key_b64u(), &bytes, &sig, PAN3_CAMERA),
+            verify_manifest(&key.pub_key_b64u(), &bytes, &sig, T31_CAMERA),
             Err(Error::BadSignature)
         ));
     }
@@ -264,7 +264,7 @@ mod tests {
         let bytes = serde_json::to_vec(&m).unwrap();
         let sig = key.sign_manifest(&bytes);
         assert!(matches!(
-            verify_manifest(&key.pub_key_b64u(), &bytes, &sig, PAN3_CAMERA),
+            verify_manifest(&key.pub_key_b64u(), &bytes, &sig, T31_CAMERA),
             Err(Error::Rejected(_))
         ));
 
@@ -273,7 +273,7 @@ mod tests {
         let bytes2 = serde_json::to_vec(&m2).unwrap();
         let sig2 = key.sign_manifest(&bytes2);
         assert!(matches!(
-            verify_manifest(&key.pub_key_b64u(), &bytes2, &sig2, PAN3_CAMERA),
+            verify_manifest(&key.pub_key_b64u(), &bytes2, &sig2, T31_CAMERA),
             Err(Error::Rejected(_))
         ));
     }

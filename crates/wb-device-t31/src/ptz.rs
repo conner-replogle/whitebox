@@ -3,11 +3,11 @@ use wb_core::{Ptz, PtzPosition, Result};
 use crate::error;
 
 /// Pan/tilt via the in-kernel stepper driver.
-pub struct PanV3Ptz {
+pub struct T31Ptz {
     motors: t31_hal::Motors,
 }
 
-impl PanV3Ptz {
+impl T31Ptz {
     pub(crate) fn open() -> Result<Self> {
         Ok(Self {
             motors: t31_hal::Motors::open()
@@ -16,7 +16,7 @@ impl PanV3Ptz {
     }
 }
 
-impl Ptz for PanV3Ptz {
+impl Ptz for T31Ptz {
     fn position(&self) -> Result<PtzPosition> {
         let s = self.motors.status()?;
         Ok(PtzPosition {

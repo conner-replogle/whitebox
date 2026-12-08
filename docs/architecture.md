@@ -1,6 +1,6 @@
 # Architecture
 
-whitebox-wyze is our own end-to-end stack for a Wyze Cam Pan v3: a Rust camera
+whitebox is an end-to-end stack for Ingenic T31 cameras: a Rust camera
 daemon on thingino's kernel, a Cloudflare Workers relay, and a native iPhone app.
 Only paired iPhones can view or control a camera, end to end encrypted
 (docs/security.md).
@@ -10,7 +10,7 @@ Only paired iPhones can view or control a camera, end to end encrypted
 ```
 L5  apps        whiteboxd (daemon)          wb-tools (bring-up/diagnostics)
 L4  services    wb-media (recording/playback)   wb-trust (paired devices, sealed boxes)
-L3  device      wb-device-t31  ── the Pan v3 as a wb-core device
+L3  device      wb-device-t31  ── Ingenic T31 camera as a wb-core device
 L2  contract    wb-core        ── traits + types + pure policy, no unsafe
 L1  drivers     imp (safe libimp)   t31-hal (kernel)   opus (libopus)   wb-os (poll/signals/lock/entropy)
 L0  ffi         imp-sys (bindgen over vendor headers)
@@ -45,7 +45,7 @@ Rules:
 
 ## Device composition (L3)
 
-`wb_device_t31::PanV3::open(&Config)` brings up only the requested subsystems:
+`wb_device_t31::T31Camera::open(&Config)` brings up only the requested subsystems:
 
 | Subsystem | Pipeline | Trait |
 |---|---|---|

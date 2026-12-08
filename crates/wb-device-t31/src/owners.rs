@@ -65,7 +65,7 @@ pub(crate) fn ensure_free() -> Result<()> {
         return Ok(());
     }
     for (pid, comm) in &owners {
-        log::error!("pan-v3: video hardware held by pid {pid} ({comm})");
+        log::error!("t31: video hardware held by pid {pid} ({comm})");
     }
     Err(Error::Busy(
         "ISP/encoder in use by another process (stop raptor / other instance)",
@@ -78,7 +78,7 @@ pub(crate) fn ensure_audio_free() -> Result<()> {
         return Ok(());
     }
     for (pid, comm) in &owners {
-        log::error!("pan-v3: audio device held by pid {pid} ({comm})");
+        log::error!("t31: audio device held by pid {pid} ({comm})");
     }
     Err(Error::Busy("audio device in use by another process"))
 }

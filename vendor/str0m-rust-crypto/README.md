@@ -29,7 +29,7 @@ let rtc = Rtc::builder()
 ```
 
 ---
-**whitebox-wyze patch** (vendored from crates.io 0.7.0): dimpl is built without
+**whitebox patch** (vendored from crates.io 0.7.0): dimpl is built without
 `rcgen`, and the DTLS certificate is generated in `src/selfsigned.rs` with pure
 RustCrypto. Reason: `rcgen` hard-wires aws-lc-rs, whose entropy gate
 (RNDGETENTCNT ≥ 256 on /dev/urandom) blocks forever on the camera's Linux 3.10.

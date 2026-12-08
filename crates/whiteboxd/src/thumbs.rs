@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wb_device_t31::PanV3Motion;
-use wb_media::{RecordingKey, ThumbIndex};
+use wb_device_t31::T31Motion;
+use wb_media::{RecordingKeyring, ThumbIndex};
 use wb_proto::ThumbReply;
 
 /// After motion starts, wait this long for the picture: whatever moved is
@@ -75,7 +75,7 @@ impl Capture {
     }
 
     /// `allowed`: not in setup mode. `recording`: periodic pictures are wanted.
-    pub fn tick(&mut self, now: Instant, cam: Option<&mut PanV3Motion>, allowed: bool, recording: bool, out: &mut Vec<Taken>) {
+    pub fn tick(&mut self, now: Instant, cam: Option<&mut T31Motion>, allowed: bool, recording: bool, out: &mut Vec<Taken>) {
         let Some(cam) = cam.filter(|c| c.has_thumbnails() && allowed) else {
             // No pictures now: an alert waiting for one goes without.
             if let Some((_, at_ms)) = self.motion.take() {
@@ -150,7 +150,7 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn spawn(dir: PathBuf, key: Option<RecordingKey>) -> std::io::Result<Server> {
+    pub fn spawn(dir: PathBuf, keyring: Option<Arc<Mutex<RecordingKeyring>>>) -> std::io::Result<Server> {
         let (tx, req_rx) = mpsc::channel();
         // Small: back-pressure from a slow viewer lands on the thread.
         let (out, rx) = mpsc::sync_channel(4);
@@ -158,7 +158,7 @@ impl Server {
         let latest_srv = latest.clone();
         thread::Builder::new().name("thumbs".into()).spawn(move || {
             wb_os::lower_thread_priority();
-            serve(ThumbIndex::new(dir), latest_srv, key, req_rx, out)
+            serve(ThumbIndex::new(dir), latest_srv, keyring, req_rx, out)
         })?;
         Ok(Server { tx, rx, latest })
     }
@@ -186,7 +186,7 @@ struct Item {
 fn serve(
     mut index: ThumbIndex,
     latest: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
-    key: Option<RecordingKey>,
+    keyring: Option<Arc<Mutex<RecordingKeyring>>>,
     rx: Receiver<Request>,
     out: SyncSender<Reply>,
 ) {
@@ -218,7 +218,8 @@ fn serve(
             }));
         }
         let Some(i) = queue.pop_front() else { continue };
-        let reply = lookup(&mut index, &latest, key.as_ref(), i.req, i.t, i.tolerance);
+        let ring_snap = keyring.as_ref().map(|k| k.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        let reply = lookup(&mut index, &latest, ring_snap.as_ref(), i.req, i.t, i.tolerance);
         if out.send(Reply { device: i.device, session: i.session, data: reply.encode() }).is_err() {
             return;
         }
@@ -228,7 +229,7 @@ fn serve(
 fn lookup(
     index: &mut ThumbIndex,
     latest: &Mutex<Option<(u64, Vec<u8>)>>,
-    key: Option<&RecordingKey>,
+    keyring: Option<&RecordingKeyring>,
     req: u32,
     t: u64,
     tolerance: u64,
@@ -242,7 +243,7 @@ fn lookup(
     let mut disk: Option<(u64, bool, Vec<u8>)> = None;
     for _ in 0..2 {
         let Some(f) = index.nearest(t, tolerance, wb_media::now_ms()) else { break };
-        match wb_media::thumbs::read(&f.path, key, &f.entry) {
+        match wb_media::thumbs::read_keyring(&f.path, keyring, &f.entry) {
             Ok(jpeg) => {
                 disk = Some((f.entry.wall_ms, f.entry.flags & wb_media::thumbs::MOTION != 0, jpeg));
                 break;
@@ -275,7 +276,7 @@ mod tests {
     fn serves_the_nearest_picture_or_none() {
         let dir = std::env::temp_dir().join(format!("wb-thumbserve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let key = RecordingKey::generate();
+        let key = wb_media::RecordingKey::generate();
         let start = 1_700_000_000_000u64;
         let b = wb_media::store::bucket_dir(&dir, start);
         std::fs::create_dir_all(&b).unwrap();
@@ -284,7 +285,7 @@ mod tests {
             w.append(start + i * 10_000, (i == 3) as u8, format!("pic {i}").as_bytes()).unwrap();
         }
         drop(w);
-        let srv = Server::spawn(dir.clone(), Some(key)).unwrap();
+        let srv = Server::spawn(dir.clone(), Some(Arc::new(Mutex::new(RecordingKeyring::single(key))))).unwrap();
         let ask = |req, times: Vec<u64>| Request { device: "d".into(), session: "s".into(), req, times_ms: times, tolerance_ms: 4_000 };
         srv.request(ask(1, vec![start + 31_000, start + 100_000]));
         let a = ThumbReply::decode(&srv.rx.recv_timeout(Duration::from_secs(5)).unwrap().data).unwrap();

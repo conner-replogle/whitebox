@@ -9,6 +9,7 @@ struct HomeView: View {
     @State private var pasting = false
     @State private var showPhotos = false
     @State private var showSettings = false
+    @State private var showFeedback = false
     @State private var renaming: PairedCamera?
     @State private var removing: PairedCamera?
     /// Every camera live at once, instead of the list.
@@ -25,8 +26,12 @@ struct HomeView: View {
         .navigationTitle("Cameras")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button { showSettings = true } label: { Image(systemName: "gearshape") }
-                    .accessibilityLabel("Settings")
+                HStack(spacing: 12) {
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                        .accessibilityLabel("Settings")
+                    Button { showFeedback = true } label: { Image(systemName: "ladybug") }
+                        .accessibilityLabel("Send Feedback")
+                }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { withAnimation { grid.toggle() } } label: {
@@ -50,6 +55,7 @@ struct HomeView: View {
         .sheet(isPresented: $pasting) { PasteLinkSheet() }
         .sheet(isPresented: $showPhotos) { PhotosView() }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showFeedback) { FeedbackView() }
         .cameraManagement(renaming: $renaming, removing: $removing)
     }
 

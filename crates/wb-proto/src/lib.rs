@@ -617,6 +617,18 @@ pub enum ControlMsg {
         #[cfg_attr(feature = "ts", ts(type = "number"))]
         tolerance_ms: u64,
     },
+    /// Owner only: update smart local retention and E2E cloud storage settings.
+    /// Kept across restarts; pushed to every viewer via [`ControlMsg::StorageConfig`].
+    SetStorageConfig { config: StorageConfig },
+    /// Query current local SD and E2E cloud storage usage (answered with
+    /// [`ControlMsg::StorageStats`]).
+    GetStorageStats,
+    /// Pin or unpin a recorded segment by `start_ms` so smart retention protects it.
+    PinSegment {
+        #[cfg_attr(feature = "ts", ts(type = "number"))]
+        start_ms: u64,
+        pinned: bool,
+    },
 
     // camera → viewer
     Ack {
@@ -677,6 +689,10 @@ pub enum ControlMsg {
     },
     /// Pushed to every connected viewer as an OTA update progresses.
     OtaProgress { status: OtaStatus },
+    /// Pushed to every connected viewer when storage/cloud settings change.
+    StorageConfig { config: StorageConfig },
+    /// Answer to [`ControlMsg::GetStorageStats`].
+    StorageStats { stats: StorageStats },
 
     #[serde(other)]
     Unknown,
@@ -752,6 +768,156 @@ pub struct CameraState {
     /// On-camera object detection (person / pet / vehicle) is active.
     #[serde(default, skip_serializing_if = "is_false")]
     pub detection: bool,
+    /// Configurable smart local retention & E2E R2 cloud backup settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageConfig>,
+    /// Snapshot of local SD and cloud R2 storage usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_stats: Option<StorageStats>,
+}
+
+/// Which footage the camera backs up to Cloudflare R2 (E2E encrypted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudMode {
+    /// Cloud uploads paused.
+    Off,
+    /// Only motion/AI-detected segments (plus boundary context pads).
+    Events,
+    /// 24/7 continuous cloud backup (important events uploaded first).
+    #[default]
+    Continuous,
+    #[serde(other)]
+    Unknown,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_hot_window_hours() -> u32 {
+    12
+}
+fn default_hot_reserve_pct() -> u8 {
+    15
+}
+fn default_context_pad_secs() -> u32 {
+    15
+}
+fn default_cloud_max_mb() -> u64 {
+    10_240
+}
+fn default_cloud_retention_days() -> u32 {
+    30
+}
+
+/// Configurable local smart retention + E2E cloud backup policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct StorageConfig {
+    /// Use smart importance-based eviction locally (`false` = FIFO oldest-first).
+    #[serde(default = "default_true")]
+    pub smart_retention: bool,
+    /// Protect the newest N hours of continuous local footage from smart pruning.
+    #[serde(default = "default_hot_window_hours")]
+    pub hot_window_hours: u32,
+    /// Minimum % of local SD budget reserved for recent continuous footage.
+    #[serde(default = "default_hot_reserve_pct")]
+    pub hot_reserve_pct: u8,
+    /// Pre/post-roll boundary context pad (seconds) around important events.
+    #[serde(default = "default_context_pad_secs")]
+    pub context_pad_secs: u32,
+    /// Enable E2E encrypted backup to Cloudflare R2.
+    #[serde(default)]
+    pub cloud_enabled: bool,
+    /// What to upload when `cloud_enabled` is true (`continuous` = 24/7, `events`, `off`).
+    #[serde(default)]
+    pub cloud_mode: CloudMode,
+    /// Cloud storage cap for this camera in MiB (enforced by smart cloud retention + hub quota).
+    #[serde(default = "default_cloud_max_mb")]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub cloud_max_mb: u64,
+    /// Maximum cloud age in days (`0` = unlimited, bounded only by `cloud_max_mb`).
+    #[serde(default = "default_cloud_retention_days")]
+    pub cloud_retention_days: u32,
+    /// Use smart importance-based eviction for R2 cloud archive (`false` = FIFO).
+    #[serde(default = "default_true")]
+    pub cloud_smart_retention: bool,
+    /// Pause background cloud uploads while live viewers are streaming to protect 2.4 GHz uplink.
+    #[serde(default = "default_true")]
+    pub cloud_pause_on_live: bool,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            smart_retention: default_true(),
+            hot_window_hours: default_hot_window_hours(),
+            hot_reserve_pct: default_hot_reserve_pct(),
+            context_pad_secs: default_context_pad_secs(),
+            cloud_enabled: false,
+            cloud_mode: CloudMode::Continuous,
+            cloud_max_mb: default_cloud_max_mb(),
+            cloud_retention_days: default_cloud_retention_days(),
+            cloud_smart_retention: default_true(),
+            cloud_pause_on_live: default_true(),
+        }
+    }
+}
+
+/// Live local SD and Cloudflare R2 cloud storage usage snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts", derive(TS), ts(export))]
+pub struct StorageStats {
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub local_used_bytes: u64,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub local_budget_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub local_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub local_segments: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub local_oldest_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub local_newest_ms: Option<u64>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub local_idle_bytes: u64,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub local_motion_bytes: u64,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub local_object_bytes: u64,
+    /// True when no SD card is mounted and footage is staging in a bounded RAM spool for cloud upload.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_using_spool: bool,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub cloud_used_bytes: u64,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub cloud_quota_bytes: u64,
+    #[serde(default)]
+    pub cloud_segments: u32,
+    #[serde(default)]
+    pub cloud_pending_uploads: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub cloud_oldest_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub cloud_newest_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cloud_uploading: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_last_error: Option<String>,
 }
 
 /// A verified GitHub Release ready for the camera to install.

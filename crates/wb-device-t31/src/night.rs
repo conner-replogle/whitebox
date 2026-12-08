@@ -3,17 +3,17 @@ use wb_core::{DayNight, LightLevel, NightVision, Result};
 use crate::error;
 
 /// IR-cut filter + 850 nm illuminator + ISP running mode, switched together.
-pub struct PanV3Night {
+pub struct T31Night {
     ircut: t31_hal::IrCut,
     illuminator: t31_hal::Led,
     isp: imp::Isp,
     mode: Option<DayNight>,
 }
 
-impl PanV3Night {
+impl T31Night {
     pub(crate) fn open(isp: imp::Isp) -> Result<Self> {
         Ok(Self {
-            ircut: t31_hal::IrCut::pan_v3()?,
+            ircut: t31_hal::IrCut::t31()?,
             illuminator: t31_hal::Led::ir_illuminator()?,
             isp,
             mode: None,
@@ -21,7 +21,7 @@ impl PanV3Night {
     }
 }
 
-impl NightVision for PanV3Night {
+impl NightVision for T31Night {
     fn set_mode(&mut self, mode: DayNight) -> Result<()> {
         match mode {
             // Night: filter out, then IR on, then ISP night processing.

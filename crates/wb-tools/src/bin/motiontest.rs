@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use wb_core::{EncodedFrame, MotionEvents, MotionEventsConfig, MotionSensor, VideoSource};
-use wb_device_t31::{Config, MotionSettings, PanV3, VideoSettings};
+use wb_device_t31::{Config, MotionSettings, T31Camera, VideoSettings};
 
 fn main() {
     wb_core::logger::init();
@@ -19,7 +19,7 @@ fn main() {
 }
 
 fn run(secs: u64) -> wb_core::Result<()> {
-    let mut cam = PanV3::open(&Config {
+    let mut cam = T31Camera::open(&Config {
         video: Some(VideoSettings::h264_1080p(30, 2000)),
         motion: Some(MotionSettings::default()),
         ..Default::default()

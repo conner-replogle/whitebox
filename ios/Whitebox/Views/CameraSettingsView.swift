@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WhiteboxKit
 
 /// Settings for one camera: name, motion tracking, per-camera alerts, paired
@@ -9,8 +10,10 @@ struct CameraSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(Alerts.self) private var alerts
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var renaming: PairedCamera?
     @State private var removing: PairedCamera?
+    @State private var showFeedback = false
 
     private var versionLabel: String? {
         session.state?.firmware ?? session.state?.version
@@ -56,12 +59,63 @@ struct CameraSettingsView: View {
                             .disabled(!session.controlReady)
                         }
                         if alertsEnabled {
-                            Picker(selection: Binding(get: { alerts.mode(session.id) }, set: { alerts.setMode($0, for: session.id) })) {
+                            let currentMode = alerts.mode(session.id)
+                            Picker(selection: Binding(get: { currentMode }, set: { alerts.setMode($0, for: session.id) })) {
                                 ForEach(NotifyMode.choices) { Text($0.label).tag($0) }
                             } label: {
                                 Label("Motion Alerts", systemImage: "bell")
                             }
-                            if session.state?.detection == true && alerts.mode(session.id) != .off {
+                            if currentMode == .away || currentMode == .everyoneAway {
+                                if alerts.home == nil {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Label("Set your Home location so Whitebox knows when you're away.", systemImage: "house.slash")
+                                            .font(.footnote)
+                                            .foregroundStyle(.orange)
+                                        Button {
+                                            Task { await alerts.setHomeHere() }
+                                        } label: {
+                                            HStack {
+                                                Text("Set Home to Current Location")
+                                                if alerts.locating { Spacer(); ProgressView() }
+                                            }
+                                        }
+                                        .font(.footnote)
+                                        .disabled(alerts.locating)
+                                        if let err = alerts.error {
+                                            Text(err).font(.footnote).foregroundStyle(.red)
+                                        }
+                                    }
+                                } else {
+                                    LabeledContent("This iPhone", value: alerts.isHome == true ? "Home" : alerts.isHome == false ? "Away" : "Checking…")
+                                    if !alerts.hasAlwaysLocation {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            Label("Set Location access to Always so Whitebox notices when you leave or come home.", systemImage: "location.slash")
+                                                .font(.footnote)
+                                                .foregroundStyle(.orange)
+                                            Button("Open Settings") {
+                                                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                                            }
+                                            .font(.footnote)
+                                        }
+                                    } else if !alerts.hasPreciseLocation {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            Label("Turn on Precise Location so Whitebox can detect when you're home.", systemImage: "location.slash")
+                                                .font(.footnote)
+                                                .foregroundStyle(.orange)
+                                            Button("Open Settings") {
+                                                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                                            }
+                                            .font(.footnote)
+                                        }
+                                    }
+                                    if let err = alerts.lastPresenceError {
+                                        Text("Couldn't update presence: \(err)")
+                                            .font(.footnote)
+                                            .foregroundStyle(.red)
+                                    }
+                                }
+                            }
+                            if session.state?.detection == true && currentMode != .off {
                                 ForEach(DetectClass.choices) { cls in
                                     Toggle(isOn: Binding(
                                         get: { alerts.classes(session.id).contains(cls) },
@@ -79,6 +133,21 @@ struct CameraSettingsView: View {
                             Text("Turn on specific object types to filter alerts, or leave all off to alert on any motion.")
                         } else if session.state?.tracking != nil {
                             Text("Motion tracking turns the camera automatically to follow movement.")
+                        }
+                    }
+                }
+
+                Section("Storage & Cloud") {
+                    NavigationLink {
+                        StorageSettingsView(session: session)
+                    } label: {
+                        HStack {
+                            Label("Storage & Cloud Backup", systemImage: "externaldrive.badge.icloud")
+                            Spacer()
+                            if let cfg = session.state?.storage {
+                                Text(cfg.cloudEnabled ? cfg.cloudMode.label : (cfg.smartRetention ? "Smart SD" : "SD"))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -128,6 +197,14 @@ struct CameraSettingsView: View {
                     }
                 }
 
+                Section("Support & Diagnostics") {
+                    Button {
+                        showFeedback = true
+                    } label: {
+                        Label("Send Feedback & Debug Logs", systemImage: "ladybug")
+                    }
+                }
+
                 Section {
                     Button(role: .destructive) {
                         removing = session.paired
@@ -146,6 +223,8 @@ struct CameraSettingsView: View {
             .cameraManagement(renaming: $renaming, removing: $removing) {
                 dismiss()
             }
+            .sheet(isPresented: $showFeedback) { FeedbackView(preselectedCameraID: session.id) }
+            .onAppear { alerts.reconcilePresence() }
         }
     }
 
