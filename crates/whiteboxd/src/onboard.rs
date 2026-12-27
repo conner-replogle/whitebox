@@ -32,6 +32,8 @@ use crate::wifi;
 
 const EVERY: Duration = Duration::from_secs(2);
 pub const WIFI_WAIT: Duration = Duration::from_secs(45);
+/// Minimum wait before acting on `wpa_supplicant`'s `[TEMP-DISABLED]` fast-fail.
+const FAST_FAIL_MIN: Duration = Duration::from_secs(6);
 const ADDRESS_WAIT: Duration = Duration::from_secs(30);
 const SERVER_WAIT: Duration = Duration::from_secs(45);
 const REPEAT: Duration = Duration::from_secs(120);
@@ -51,13 +53,15 @@ pub fn spawn(trust: SharedTrust, voice: Voice) {
                 let t = trust.lock().unwrap_or_else(|p| p.into_inner());
                 (t.setup_pending(), t.claims())
             };
+            let trial = wifi::trial();
+            let target = trial.clone().or_else(wifi::configured_ssid);
             let input = Input {
                 now: Instant::now(),
                 pending,
                 claims,
-                trial: wifi::trial(),
+                wifi: if pending || trial.is_some() { wifi::status(target.as_deref()) } else { wifi::Status::default() },
+                trial,
                 online: ONLINE.load(Ordering::Relaxed),
-                wifi: if pending || wifi::trial().is_some() { wifi::status() } else { wifi::Status::default() },
             };
             for act in w.step(&input) {
                 run(act, &trust, &voice);
@@ -184,7 +188,10 @@ impl Watch {
                     out.push(Act::Commit);
                 }
             }
-        } else if !s.wifi_ok && !s.gave_up && i.now.duration_since(since) >= WIFI_WAIT {
+        } else if !s.wifi_ok
+            && !s.gave_up
+            && (i.now.duration_since(since) >= WIFI_WAIT || (i.wifi.temp_disabled && i.now.duration_since(since) >= FAST_FAIL_MIN))
+        {
             s.gave_up = true;
             let ssid = i.trial.clone().or_else(|| i.wifi.ssid.clone()).or_else(wifi::configured_ssid).unwrap_or_default();
             out.push(Act::WifiFailed { ssid });
@@ -206,6 +213,7 @@ impl Watch {
                 if s.next_no_address.is_none_or(|t| i.now >= t) {
                     s.next_no_address = Some(i.now + REPEAT);
                     out.push(error(Phrase::NoAddress));
+                    out.push(Act::Listen);
                 }
             }
             (Some(_), _) => {
@@ -213,6 +221,7 @@ impl Watch {
                 if i.now.duration_since(at) >= SERVER_WAIT && s.next_no_server.is_none_or(|t| i.now >= t) {
                     s.next_no_server = Some(i.now + REPEAT);
                     out.push(error(Phrase::NoServer));
+                    out.push(Act::Listen);
                 }
             }
             _ => {}
@@ -250,7 +259,7 @@ mod tests {
             self.w.step(&self.i)
         }
         fn connect(&mut self, ip: bool) {
-            self.i.wifi = wifi::Status { connected: true, ssid: Some("Home".into()), ip: ip.then(|| "10.0.0.5".into()) };
+            self.i.wifi = wifi::Status { connected: true, ssid: Some("Home".into()), ip: ip.then(|| "10.0.0.5".into()), temp_disabled: false };
         }
     }
 
@@ -289,12 +298,23 @@ mod tests {
     }
 
     #[test]
+    fn temp_disabled_fails_fast() {
+        let mut s = Sim::new();
+        s.at(0);
+        s.i.wifi.temp_disabled = true;
+        // Ignored before FAST_FAIL_MIN in case of stale state.
+        assert!(s.at(4).is_empty());
+        assert_eq!(s.at(6), vec![Act::WifiFailed { ssid: "Home".into() }]);
+        assert!(s.at(8).is_empty());
+    }
+
+    #[test]
     fn old_network_before_the_restart_does_not_commit_the_trial() {
         let mut s = Sim::new();
         // Still on (and online through) the old network: `wlan configure`
         // only rewrote the config; the restart hasn't happened yet.
         s.i.online = true;
-        s.i.wifi = wifi::Status { connected: true, ssid: Some("Old".into()), ip: Some("10.0.0.5".into()) };
+        s.i.wifi = wifi::Status { connected: true, ssid: Some("Old".into()), ip: Some("10.0.0.5".into()), temp_disabled: false };
         for t in (0..60).step_by(2) {
             let a = s.at(t);
             assert!(!a.contains(&Act::Commit), "committed at {t} s");
@@ -323,12 +343,16 @@ mod tests {
         s.connect(false);
         assert!(said(&s.at(5)).is_empty());
         assert!(s.at(30).is_empty());
-        assert_eq!(said(&s.at(35)), vec![Phrase::NoAddress]);
+        let a = s.at(35);
+        assert_eq!(said(&a), vec![Phrase::NoAddress]);
+        assert!(a.contains(&Act::Listen));
         assert!(s.at(100).is_empty());
         assert_eq!(said(&s.at(155)), vec![Phrase::NoAddress]);
         s.connect(true);
         assert!(s.at(160).is_empty());
-        assert_eq!(said(&s.at(205)), vec![Phrase::NoServer]);
+        let a = s.at(205);
+        assert_eq!(said(&a), vec![Phrase::NoServer]);
+        assert!(a.contains(&Act::Listen));
         assert!(s.at(300).is_empty());
         assert_eq!(said(&s.at(325)), vec![Phrase::NoServer]);
     }

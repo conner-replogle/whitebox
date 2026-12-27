@@ -19,25 +19,97 @@ pub struct Status {
     pub connected: bool,
     pub ssid: Option<String>,
     pub ip: Option<String>,
+    /// wpa_supplicant marked the target network `[TEMP-DISABLED]` (typically
+    /// after repeated wrong-password 4-way handshake failures).
+    pub temp_disabled: bool,
 }
 
-/// `wpa_cli status` for wlan0 (all false/None if it can't be asked).
-pub fn status() -> Status {
+/// `wpa_cli status` for wlan0 (all false/None if it can't be asked). When
+/// `target_ssid` is given and not yet connected, also checks `list_networks`
+/// for `[TEMP-DISABLED]` so a wrong password fails fast instead of waiting out
+/// the full timeout.
+pub fn status(target_ssid: Option<&str>) -> Status {
     let out = wpa_cli(&["status"]);
-    parse_status(&out)
+    let mut s = parse_status(&out);
+    if !s.connected {
+        if let Some(target) = target_ssid {
+            s.temp_disabled = parse_temp_disabled(&wpa_cli(&["list_networks"]), target);
+        }
+    }
+    s
 }
 
 fn parse_status(out: &str) -> Status {
     let get = |k: &str| out.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
     Status {
         connected: get("wpa_state=").as_deref() == Some("COMPLETED"),
-        ssid: get("ssid="),
+        ssid: get("ssid=").map(|s| unescape_wpa_ssid(&s)),
         ip: get("ip_address=").filter(|ip| !ip.is_empty() && !ip.starts_with("169.254.")),
+        temp_disabled: false,
     }
 }
 
-/// Whether the last scan saw `ssid` (a hidden network never shows).
+fn parse_temp_disabled(out: &str, ssid: &str) -> bool {
+    // network id / ssid / bssid / flags
+    out.lines().skip(1).any(|l| {
+        let mut cols = l.splitn(4, '\t');
+        let (_id, raw_ssid, _bssid, flags) = match (cols.next(), cols.next(), cols.next(), cols.next()) {
+            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+            _ => return false,
+        };
+        unescape_wpa_ssid(raw_ssid) == ssid && flags.contains("TEMP-DISABLED")
+    })
+}
+
+/// Decode `wpa_supplicant`'s `printf_encode` escapes (`\xHH`, `\\`, `\"`,
+/// `\t`, `\n`, `\r`, `\e`) used by `wpa_cli status`, `scan_results` and
+/// `list_networks` (e.g. smart quotes like `’` encoded as `\xe2\x80\x99`).
+fn unescape_wpa_ssid(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            match b[i + 1] {
+                b'x' if i + 3 < b.len() => {
+                    if let (Some(hi), Some(lo)) = (hex(b[i + 2]), hex(b[i + 3])) {
+                        out.push((hi << 4) | lo);
+                        i += 4;
+                        continue;
+                    }
+                    out.push(b[i]);
+                    i += 1;
+                }
+                b'\\' => { out.push(b'\\'); i += 2; }
+                b'"' => { out.push(b'"'); i += 2; }
+                b't' => { out.push(b'\t'); i += 2; }
+                b'n' => { out.push(b'\n'); i += 2; }
+                b'r' => { out.push(b'\r'); i += 2; }
+                b'e' => { out.push(0x1b); i += 2; }
+                _ => { out.push(b[i]); i += 1; }
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Whether a fresh scan sees `ssid` (a hidden network never shows).
+/// Disconnects first so an active wrong-password retry doesn't make `scan`
+/// return `FAIL-BUSY`.
 pub fn in_range(ssid: &str) -> bool {
+    let _ = wpa_cli(&["disconnect"]);
     let _ = wpa_cli(&["scan"]);
     std::thread::sleep(std::time::Duration::from_secs(4));
     scan_has(&wpa_cli(&["scan_results"]), ssid)
@@ -45,7 +117,7 @@ pub fn in_range(ssid: &str) -> bool {
 
 fn scan_has(results: &str, ssid: &str) -> bool {
     // bssid \t frequency \t signal \t flags \t ssid
-    results.lines().skip(1).any(|l| l.splitn(5, '\t').nth(4) == Some(ssid))
+    results.lines().skip(1).any(|l| l.splitn(5, '\t').nth(4).is_some_and(|raw| unescape_wpa_ssid(raw) == ssid))
 }
 
 fn wpa_cli(args: &[&str]) -> String {
@@ -121,9 +193,11 @@ mod tests {
     #[test]
     fn status_lines() {
         let s = parse_status("bssid=aa:bb\nfreq=2437\nssid=My Home Wifi\nid=0\nmode=station\nwpa_state=COMPLETED\nip_address=192.168.1.20\n");
-        assert_eq!(s, Status { connected: true, ssid: Some("My Home Wifi".into()), ip: Some("192.168.1.20".into()) });
+        assert_eq!(s, Status { connected: true, ssid: Some("My Home Wifi".into()), ip: Some("192.168.1.20".into()), temp_disabled: false });
+        let s = parse_status("wpa_state=COMPLETED\nssid=Conner\\xe2\\x80\\x99s Wi-Fi\n");
+        assert_eq!(s.ssid.as_deref(), Some("Conner’s Wi-Fi"));
         let s = parse_status("wpa_state=4WAY_HANDSHAKE\nip_address=169.254.3.3\n");
-        assert_eq!(s, Status { connected: false, ssid: None, ip: None });
+        assert_eq!(s, Status { connected: false, ssid: None, ip: None, temp_disabled: false });
         assert_eq!(parse_status(""), Status::default());
     }
 
@@ -131,10 +205,22 @@ mod tests {
     fn scan_results() {
         let r = "bssid / frequency / signal level / flags / ssid\n\
                  aa:bb:cc:dd:ee:ff\t2437\t-50\t[WPA2-PSK-CCMP][ESS]\tMy Home Wifi\n\
-                 aa:bb:cc:dd:ee:00\t2412\t-70\t[ESS]\tCafe\n";
+                 aa:bb:cc:dd:ee:00\t2412\t-70\t[ESS]\tCafe\n\
+                 aa:bb:cc:dd:ee:11\t2437\t-60\t[WPA2-PSK-CCMP][ESS]\tConner\\xe2\\x80\\x99s Wi-Fi\n";
         assert!(scan_has(r, "My Home Wifi"));
         assert!(scan_has(r, "Cafe"));
+        assert!(scan_has(r, "Conner’s Wi-Fi"));
         assert!(!scan_has(r, "My Home"));
         assert!(!scan_has("bssid / frequency / signal level / flags / ssid\n", "Cafe"));
+    }
+
+    #[test]
+    fn temp_disabled_network() {
+        let list = "network id / ssid / bssid / flags\n\
+                    0\tConner\\xe2\\x80\\x99s Wi-Fi\tany\t[TEMP-DISABLED]\n\
+                    1\tOther\tany\t[CURRENT]\n";
+        assert!(parse_temp_disabled(list, "Conner’s Wi-Fi"));
+        assert!(!parse_temp_disabled(list, "Other"));
+        assert!(!parse_temp_disabled(list, "Missing"));
     }
 }

@@ -474,6 +474,14 @@ pub fn run(
                     if let Some(c) = cloud.as_ref() {
                         c.on_devices_changed(false);
                     }
+                    // If the camera had re-entered setup mode (e.g. after NoAddress/NoServer)
+                    // and then recovered and got claimed, leave setup mode right away.
+                    if setup.active() {
+                        let t = trust.lock().unwrap_or_else(|p| p.into_inner());
+                        if t.has_owner() && !t.setup_pending() {
+                            setup.done(&mut cam);
+                        }
+                    }
                 }
                 ToMedia::JoinRequested(request) => {
                     let t = trust.lock().unwrap_or_else(|p| p.into_inner());
@@ -954,16 +962,16 @@ pub fn run(
         }
 
         // A code was read but no phone has claimed the camera: give up after
-        // a while (wrong Wi-Fi password, the phone gave up), so an unowned
-        // camera is back in setup mode instead of silent for good. Counted
-        // from this start too: the pending code survives restarts.
+        // a while (wrong Wi-Fi password, broken internet, or the phone gave up)
+        // so setup never stays wedged forever. Counted from this start too:
+        // the pending code survives restarts.
         if now >= next_claim_check {
             next_claim_check = now + Duration::from_secs(5);
             let mut t = trust.lock().unwrap_or_else(|p| p.into_inner());
-            if t.setup_pending() && !t.has_owner() {
+            if t.setup_pending() {
                 let since = *claim_wait.get_or_insert(now);
                 if now.duration_since(since) > CLAIM_WAIT {
-                    log::warn!("setup: no phone claimed the camera in {} min; listening for a new code", CLAIM_WAIT.as_secs() / 60);
+                    log::warn!("setup: no phone claimed the camera in {} min; dropping pending setup", CLAIM_WAIT.as_secs() / 60);
                     t.cancel_setup();
                     claim_wait = None;
                 }

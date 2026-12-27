@@ -264,8 +264,33 @@ impl Worker {
                 backoff = Duration::from_secs(1);
             }
             log::info!("signaling: reconnecting in {backoff:?}");
-            thread::sleep(backoff);
+            if self.sleep_or_wake(backoff) {
+                log::info!("signaling: woken for setup; reconnecting now");
+                backoff = Duration::from_secs(1);
+                continue;
+            }
             backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    /// Sleep up to `dur`, waking early if `sig_wake` fires while a setup code
+    /// is pending (so a 30 s offline backoff never stalls pairing).
+    fn sleep_or_wake(&self, dur: Duration) -> bool {
+        let deadline = Instant::now() + dur;
+        let wake_fd = self.sig_wake.as_raw_fd();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let mut fds = [PollFd::new(wake_fd)];
+            let ms = rem.as_millis().min(i32::MAX as u128) as i32;
+            if wb_os::poll_readable(&mut fds, ms).is_ok() && fds[0].readable {
+                self.drain_sig_wake();
+                if self.trust().setup_pending() {
+                    return true;
+                }
+            }
         }
     }
 

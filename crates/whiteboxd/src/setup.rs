@@ -8,18 +8,21 @@
 //! (rxing, a ZXing port) so video never waits on decoding. The code is
 //! small (QR version 3–5) so a blurry close-up still reads.
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use wb_device_t31::T31Camera;
 use wb_trust::setup::SetupCode;
 
 use crate::voice::{Phrase, Sound, Voice};
 
-/// Touched when the button is held for 5 seconds; setup mode lasts
-/// [`FLAG_FOR`] from then. A file, so `touch` over SSH does the same.
+/// Touched when the button is held for 5 seconds (or by `onboard` / SSH);
+/// consumed on the next tick to arm a monotonic [`FLAG_FOR`] setup window so
+/// NTP wall-clock jumps can never end setup mode early.
 pub const SETUP_FLAG: &str = "/run/whitebox/setup";
 const FLAG_FOR: Duration = Duration::from_secs(5 * 60);
 const SNAP_EVERY: Duration = Duration::from_millis(350);
+/// How long a QR code must leave view before the same text is reported again.
+const QR_REPEAT_COOLDOWN: Duration = Duration::from_secs(4);
 
 pub enum Event {
     Entered,
@@ -42,6 +45,8 @@ struct Frame {
     luma: Vec<u8>,
     width: usize,
     height: usize,
+    /// Clear the last-seen QR dedup cache (setup mode freshly entered).
+    reset_dedup: bool,
 }
 
 pub struct Setup {
@@ -50,6 +55,10 @@ pub struct Setup {
     snap: Vec<u8>,
     next: Instant,
     active: bool,
+    /// Monotonic deadline for a button/request-triggered setup window.
+    flag_until: Option<Instant>,
+    /// Next frame should clear the decoder's duplicate-code cache.
+    reset_dedup: bool,
     /// Exposure: the camera's own AE target, restored when setup ends.
     ae_default: Option<u8>,
     /// Snaps taken in setup mode (cycles the exposure target).
@@ -66,9 +75,12 @@ impl Setup {
         let (result_tx, results) = mpsc::channel();
         std::thread::Builder::new().name("setup-qr".into()).spawn(move || {
             wb_os::lower_thread_priority();
-            let mut last_text = String::new();
+            let mut last_seen: Option<(String, Instant)> = None;
             let mut searched = 0u32;
             for f in frame_rx {
+                if f.reset_dedup {
+                    last_seen = None;
+                }
                 let t = Instant::now();
                 let found = decode(&f);
                 // Diagnostics: `touch /run/whitebox/setup-dump` keeps the last
@@ -83,12 +95,22 @@ impl Setup {
                     log::info!("setup: searching for a code ({}x{} frame in {:?})", f.width, f.height, t.elapsed());
                 }
                 searched = searched.wrapping_add(1);
-                for text in found {
-                    // The same code stays in view for many frames: report it once.
-                    if text == last_text {
-                        continue;
+                let now = Instant::now();
+                if let Some((_, at)) = &last_seen {
+                    if now.duration_since(*at) >= QR_REPEAT_COOLDOWN {
+                        last_seen = None;
                     }
-                    last_text = text.clone();
+                }
+                for text in found {
+                    // The same code stays in view for many frames: report it once
+                    // while continuously visible, then allow re-scanning after a brief break.
+                    if let Some((prev, at)) = &mut last_seen {
+                        if *prev == text {
+                            *at = now;
+                            continue;
+                        }
+                    }
+                    last_seen = Some((text.clone(), now));
                     let r = SetupCode::parse(&text).map_err(|e| match e {
                         wb_trust::Error::Encoding("Wi-Fi name or password") => Reject::BadWifi,
                         e => Reject::NotWhitebox(e.to_string()),
@@ -99,7 +121,7 @@ impl Setup {
                 }
             }
         })?;
-        Ok(Self { frames, results, snap: Vec::new(), next: Instant::now(), active: false, ae_default: None, snaps: 0 })
+        Ok(Self { frames, results, snap: Vec::new(), next: Instant::now(), active: false, flag_until: None, reset_dedup: false, ae_default: None, snaps: 0 })
     }
 
     /// Run from the media loop. `waiting` says whether the camera wants a
@@ -115,10 +137,19 @@ impl Setup {
             return None;
         }
         self.next = now + SNAP_EVERY;
-        let want = waiting() || flag_is_fresh();
+        if consume_flag() {
+            self.flag_until = Some(now + FLAG_FOR);
+        }
+        let flag_active = self.flag_until.is_some_and(|until| now < until);
+        if !flag_active {
+            self.flag_until = None;
+        }
+        let want = waiting() || flag_active;
         if want != self.active {
             self.active = want;
-            if !want {
+            if want {
+                self.reset_dedup = true;
+            } else {
                 self.restore_exposure(cam);
             }
             return Some(if want { Event::Entered } else { Event::Left });
@@ -148,9 +179,12 @@ impl Setup {
                     let (r0, r1) = (&self.snap[2 * y * w..2 * y * w + w], &self.snap[(2 * y + 1) * w..(2 * y + 1) * w + w]);
                     luma.extend((0..hw).map(|x| ((r0[2 * x] as u16 + r0[2 * x + 1] as u16 + r1[2 * x] as u16 + r1[2 * x + 1] as u16) / 4) as u8));
                 }
-                let frame = Frame { luma, width: hw, height: hh };
+                let frame = Frame { luma, width: hw, height: hh, reset_dedup: std::mem::take(&mut self.reset_dedup) };
                 match self.frames.try_send(frame) {
-                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Ok(()) => {}
+                    Err(TrySendError::Full(f)) => {
+                        self.reset_dedup |= f.reset_dedup;
+                    }
                     Err(TrySendError::Disconnected(_)) => log::error!("setup: decoder thread is gone"),
                 }
             }
@@ -165,6 +199,7 @@ impl Setup {
 
     /// Setup finished (or was abandoned): leave setup mode.
     pub fn done(&mut self, cam: &mut T31Camera) {
+        self.flag_until = None;
         let _ = std::fs::remove_file(SETUP_FLAG);
         self.restore_exposure(cam);
     }
@@ -177,22 +212,16 @@ impl Setup {
 }
 
 /// Enter setup mode for [`FLAG_FOR`] (the button was held for 5 s). The media
-/// loop sees it within [`SNAP_EVERY`].
+/// loop consumes the flag within [`SNAP_EVERY`] and arms a monotonic timer.
 pub fn request() {
-    // Recreate rather than truncate, so the modification time is now.
     let _ = std::fs::create_dir_all("/run/whitebox");
-    let _ = std::fs::remove_file(SETUP_FLAG);
     if let Err(e) = std::fs::File::create(SETUP_FLAG) {
         log::error!("setup: {SETUP_FLAG}: {e}");
     }
 }
 
-fn flag_is_fresh() -> bool {
-    std::fs::metadata(SETUP_FLAG)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < FLAG_FOR)
+fn consume_flag() -> bool {
+    std::fs::remove_file(SETUP_FLAG).is_ok()
 }
 
 /// The QR code's text in the frame, if one reads.
@@ -242,7 +271,7 @@ pub fn has_wifi() -> bool {
 /// [`crate::onboard`] says why and goes back to the old one.
 pub fn apply_wifi(ssid: String, password: String, voice: Voice) {
     let _ = std::thread::Builder::new().name("setup-wifi".into()).spawn(move || {
-        let now = crate::wifi::status();
+        let now = crate::wifi::status(None);
         if now.connected && now.ssid.as_deref() == Some(ssid.as_str()) {
             log::info!("setup: already on Wi-Fi '{ssid}'");
             crate::wifi::commit();
