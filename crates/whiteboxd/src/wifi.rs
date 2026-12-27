@@ -89,11 +89,14 @@ pub fn commit() {
     }
 }
 
-/// The new network failed: back to the old one (true) or, with none, keep
-/// the failed settings (false) and just end the trial.
+/// The new network failed: back to the old one (true) or, with none, clear
+/// the failed settings (false) so a retry doesn't back up a broken config.
 pub fn restore() -> bool {
     let _ = std::fs::remove_file(TRIAL);
-    let Ok(old) = std::fs::read(BACKUP) else { return false };
+    let Ok(old) = std::fs::read(BACKUP) else {
+        let _ = std::fs::remove_file(CONF);
+        return false;
+    };
     let ok = write_private(CONF, &old).is_ok();
     let _ = std::fs::remove_file(BACKUP);
     ok

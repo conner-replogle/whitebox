@@ -259,6 +259,14 @@ pub fn run(
     let mut claim_wait: Option<Instant> = None;
     let mut next_claim_check = Instant::now();
     let mut rec_paused = false;
+    // Wait for NTP (/run/sync_success) before writing recording segments so
+    // filenames and bookmarks don't get stamped with the firmware build date.
+    // Bounded so an offline camera still records eventually.
+    const CLOCK_SYNC_FILE: &str = "/run/sync_success";
+    const CLOCK_WAIT_MAX: Duration = Duration::from_secs(180);
+    let mut clock_ok = std::path::Path::new(CLOCK_SYNC_FILE).exists();
+    let mut next_clock_check = Instant::now() + Duration::from_secs(1);
+    let clock_fallback = Instant::now() + CLOCK_WAIT_MAX;
     // Talk-back audio arriving (for the log: start / stop / peak).
     let mut talk_since: Option<Instant> = None;
     let mut talk_last = Instant::now();
@@ -537,13 +545,30 @@ pub fn run(
         }
 
         // No recording while in setup mode (the footage would show the setup
-        // code, and any Wi-Fi password in it, held up to the lens) or privacy mode.
+        // code, and any Wi-Fi password in it, held up to the lens), privacy mode,
+        // or before the wall clock has been synced by NTP.
+        if !clock_ok && now >= next_clock_check {
+            next_clock_check = now + Duration::from_secs(1);
+            if std::path::Path::new(CLOCK_SYNC_FILE).exists() {
+                clock_ok = true;
+                log::info!("media: clock synced; recording allowed");
+            } else if now >= clock_fallback {
+                clock_ok = true;
+                log::warn!("media: clock still unsynced after {} s; allowing recording anyway", CLOCK_WAIT_MAX.as_secs());
+            }
+        }
         let private = prefs.prefs.privacy;
-        let pause = setup.active() || private;
+        let pause = setup.active() || private || !clock_ok;
         let rec_now = rec.as_ref().filter(|_| !pause);
         if pause != rec_paused {
             rec_paused = pause;
-            let why = if setup.active() { "setup" } else { "privacy" };
+            let why = if setup.active() {
+                "setup"
+            } else if private {
+                "privacy"
+            } else {
+                "clock"
+            };
             log::info!("media: recording {}", if rec_paused { format!("paused for {why}") } else { "resumed".into() });
             // Segments must start on a keyframe.
             if !rec_paused {

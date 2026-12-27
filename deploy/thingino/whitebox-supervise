@@ -19,7 +19,6 @@ ENV=/etc/whitebox/env
 HEARTBEAT=$RUN/heartbeat
 HEARTBEAT_MAX=30
 STOP_GRACE=15
-CLOCK_WAIT=180
 
 log() { logger -t whitebox-supervise "$*"; }
 # Pure shell builtin read (avoids fork/exec of `cut` every loop tick on single-core MIPS).
@@ -67,47 +66,36 @@ stop_motors_daemon() {
 # Recording names, motion bookmarks and TLS certificate checks all need the
 # real time. This camera boots with its clock at the firmware build date (not
 # 1970), so "is the year plausible" proves nothing, and neither does the
-# binary's mtime (in a firmware image that is the build date too): wait for
-# thingino's ntpd callback, which touches /run/sync_success on its first real
-# sync (or the one-shot query below). TLS cannot work before it anyway.
-# With no Wi-Fi configured there is nothing to wait for: start at once so a
-# new camera is in setup mode, reading the code that brings the network.
+# binary's mtime (in a firmware image that is the build date too): run a fast
+# one-shot NTP sync in the background as soon as wlan0 has an IPv4 address
+# (thingino's ntpd starts before Wi-Fi is up and backs off for ~1 minute) and
+# touch /run/sync_success once synced. Do not block whiteboxd startup here:
+# voice prompts, the physical button, and Wi-Fi onboarding need whiteboxd
+# running right away; whiteboxd itself holds recording/signaling until
+# /run/sync_success appears.
 clock_ok() { [ -f /run/sync_success ]; }
-has_wifi() { grep -q 'ssid=' /etc/wpa_supplicant.conf 2>/dev/null; }
-wait_clock() {
-	if ! has_wifi; then
-		log "no Wi-Fi configured: starting now, for setup"
-		return
-	fi
-	# thingino's ntpd starts before Wi-Fi has an address; its first sync then
-	# backs off for about a minute. A one-shot query once the network is up
-	# takes a second. `ntpd -q` exits 0 only once it has set the clock, and
-	# runs no callback then: mark the sync here.
-	i=0
-	while ! clock_ok && [ "$i" -lt "$CLOCK_WAIT" ]; do
-		if [ $((i % 5)) -eq 0 ] && ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
+sync_clock_bg() {
+	clock_ok && return 0
+	servers=$(awk '/^server /{printf " -p %s", $2}' /etc/default/ntp.conf 2>/dev/null)
+	while ! clock_ok && [ ! -f "$RUN/stop" ]; do
+		if ip -4 addr show wlan0 2>/dev/null | grep 'inet ' | grep -qv 'inet 169\.254\.'; then
 			# Name the servers: /etc/ntp.conf can be rewritten (DHCP's
 			# NTP option on stock thingino) to a single dead one.
-			servers=$(awk '/^server /{printf " -p %s", $2}' /etc/default/ntp.conf 2>/dev/null)
 			# shellcheck disable=SC2086
 			if timeout 4 ntpd -n -q ${servers:--p time.cloudflare.com} >/dev/null 2>&1; then
 				touch /run/sync_success
-				break
+				log "clock set ($(uptime_s)s after boot)"
+				return 0
 			fi
 		fi
-		sleep 1
-		i=$((i + 1))
+		sleep 2
 	done
-	if clock_ok; then
-		log "clock set after waiting ${i}s ($(uptime_s)s after boot)"
-	else
-		log "clock still not set after ${CLOCK_WAIT}s ($(date)); starting anyway"
-	fi
 }
 
 mkdir -p "$RUN"
 rm -f "$RUN/stop"
-wait_clock
+sync_clock_bg &
+clock_pid=$!
 backoff=1
 
 while [ ! -f "$RUN/stop" ]; do
@@ -156,4 +144,5 @@ while [ ! -f "$RUN/stop" ]; do
 	backoff=$((backoff * 2))
 	[ "$backoff" -gt 60 ] && backoff=60
 done
+kill "$clock_pid" 2>/dev/null
 log "stopped"

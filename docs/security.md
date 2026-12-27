@@ -237,7 +237,7 @@ know; everything after that is bound to it.
    details and the camera is on another network, it runs `wlan configure`
    and restarts. The switch is a trial (`wifi.rs`): the old
    `wpa_supplicant.conf` is kept in `/etc/whitebox/wifi-previous.conf` until
-   the new network connects; if it hasn't within 90 s, the camera says why
+   the new network connects; if it hasn't within 45 s, the camera says why
    (not in range, or the password may be wrong), puts the old network back,
    restarts and listens for a new code. Every step of setup is also said out
    loud through the camera's speaker (`onboard.rs`, `voice.rs`): code read,

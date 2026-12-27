@@ -236,6 +236,22 @@ type Ws = tungstenite::WebSocket<rustls::StreamOwned<rustls::ClientConnection, T
 
 impl Worker {
     fn run(&mut self) {
+        // Wait for NTP (/run/sync_success) before hammering DNS/TLS on boot:
+        // without real time, TLS cert checks and relay timestamp auth fail and
+        // would push reconnect backoff up to 30 s right as Wi-Fi comes up.
+        let sync_file = std::path::Path::new("/run/sync_success");
+        if !sync_file.exists() {
+            log::info!("signaling: waiting for network time (/run/sync_success)");
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while !sync_file.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_secs(1));
+            }
+            if sync_file.exists() {
+                log::info!("signaling: clock synced; connecting");
+            } else {
+                log::warn!("signaling: clock still unsynced after 180 s; trying anyway");
+            }
+        }
         let mut backoff = Duration::from_secs(1);
         loop {
             let started = Instant::now();

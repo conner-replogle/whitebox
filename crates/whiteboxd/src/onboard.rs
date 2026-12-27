@@ -33,7 +33,7 @@ use crate::voice::{Phrase, Sound, Voice};
 use crate::wifi;
 
 const EVERY: Duration = Duration::from_secs(2);
-pub const WIFI_WAIT: Duration = Duration::from_secs(90);
+pub const WIFI_WAIT: Duration = Duration::from_secs(45);
 const ADDRESS_WAIT: Duration = Duration::from_secs(30);
 const SERVER_WAIT: Duration = Duration::from_secs(45);
 const REPEAT: Duration = Duration::from_secs(120);
@@ -296,13 +296,13 @@ mod tests {
     fn wifi_that_never_connects_fails_once() {
         let mut s = Sim::new();
         s.at(0);
-        assert!(s.at(88).is_empty());
-        assert_eq!(s.at(90), vec![Act::WifiFailed { ssid: "Home".into() }]);
-        assert!(s.at(92).is_empty());
+        assert!(s.at(44).is_empty());
+        assert_eq!(s.at(45), vec![Act::WifiFailed { ssid: "Home".into() }]);
+        assert!(s.at(47).is_empty());
         // run() cancels the code and ends the trial: no "timed out" on top.
         s.i.pending = false;
         s.i.trial = None;
-        assert!(s.at(94).is_empty());
+        assert!(s.at(49).is_empty());
     }
 
     #[test]
