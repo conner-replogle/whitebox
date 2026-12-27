@@ -1,25 +1,23 @@
-//! After the camera reads a setup code: follow it onto the network and say
-//! each step out loud, so whoever holds the phone knows where setup is and
-//! what to fix. Its own thread, checking every 2 s (wpa_cli is a fork, kept
-//! off the media loop).
+//! After the camera reads a setup code: follow it onto the network, chime on
+//! completion, and speak out loud only when something goes wrong so whoever
+//! holds the phone knows what to fix. Its own thread, checking every 2 s
+//! (wpa_cli is a fork, kept off the media loop).
 //!
 //! A session runs while a code waits for its phone (`setup_pending`) or a
 //! Wi-Fi switch is on trial ([`crate::wifi`]); both survive the restart a
-//! switch takes. Steps, each said once:
+//! switch takes:
 //!
-//! 1. "Connecting to Wi-Fi" (unless already online).
-//! 2. Wi-Fi joined: "Connected to Wi-Fi", and the trial is kept. Not joined
-//!    within [`WIFI_WAIT`]: "can't find that network" (not in a scan) or
-//!    "the password may be wrong", then back to the old network (restart)
-//!    or, with none, straight back to listening for a new code.
-//! 3. No address from the router within [`ADDRESS_WAIT`]: said, and again
+//! 1. Wi-Fi joined: the trial is kept (silent). Not joined within
+//!    [`WIFI_WAIT`]: "can't find that network" (not in a scan) or "the
+//!    password may be wrong", then back to the old network (restart) or, with
+//!    none, straight back to listening for a new code.
+//! 2. No address from the router within [`ADDRESS_WAIT`]: spoken, and again
 //!    every [`REPEAT`].
-//! 4. Hub not reached within [`SERVER_WAIT`] of having an address: "can't
+//! 3. Hub not reached within [`SERVER_WAIT`] of having an address: "can't
 //!    reach the Whitebox server", again every [`REPEAT`]. (The network is
 //!    right, so the trial is kept: it's the internet, not the password.)
-//! 5. Hub reached: "Finish setup on your phone".
-//! 6. The phone claims the camera: "Setup complete". The code expires
-//!    unclaimed (media.rs `CLAIM_WAIT`): "Setup didn't finish on the phone".
+//! 4. The phone claims the camera: success chime. The code expires unclaimed
+//!    (media.rs `CLAIM_WAIT`): "Setup didn't finish on the phone".
 //!
 //! Every failure ends in setup mode ([`crate::setup::request`]), since each
 //! prompt says to show a new code: an owned camera isn't listening otherwise.
@@ -127,7 +125,6 @@ struct Session {
     wifi_ok: bool,
     connected_at: Option<Instant>,
     address_at: Option<Instant>,
-    server_said: bool,
     next_no_address: Option<Instant>,
     next_no_server: Option<Instant>,
     /// We ended it (Wi-Fi failed): not a timeout.
@@ -146,7 +143,7 @@ impl Watch {
 
     fn step(&mut self, i: &Input) -> Vec<Act> {
         let mut out = Vec::new();
-        let say = |p: Phrase| Act::Say(vec![Sound::Say(p)]);
+        let error = |p: Phrase| Act::Say(vec![Sound::Tone(crate::setup::Tone::Error), Sound::Say(p)]);
 
         if i.claims != self.claims {
             self.claims = i.claims;
@@ -154,14 +151,14 @@ impl Watch {
             if i.trial.is_some() {
                 out.push(Act::Commit);
             }
-            out.push(Act::Say(vec![Sound::Tone(crate::setup::Tone::Success), Sound::Say(Phrase::SetupComplete)]));
+            out.push(Act::Say(vec![Sound::Tone(crate::setup::Tone::Success)]));
             return out;
         }
 
         if !i.pending && i.trial.is_none() {
             if let Some(s) = self.session.take() {
                 if !s.gave_up && s.since.is_some() {
-                    out.push(say(Phrase::SetupTimeout));
+                    out.push(error(Phrase::SetupTimeout));
                     out.push(Act::Listen);
                 }
             }
@@ -169,12 +166,7 @@ impl Watch {
         }
 
         let s = self.session.get_or_insert_with(Session::default);
-        let since = *s.since.get_or_insert_with(|| {
-            if !i.online && !i.wifi.connected {
-                out.push(say(Phrase::ConnectingWifi));
-            }
-            i.now
-        });
+        let since = *s.since.get_or_insert(i.now);
 
         // On trial, only the trial network counts: `wlan configure` just
         // rewrites the config, so until the restart the camera is still on
@@ -191,9 +183,6 @@ impl Watch {
                 if i.trial.is_some() {
                     out.push(Act::Commit);
                 }
-                if !i.online {
-                    out.push(say(Phrase::WifiConnected));
-                }
             }
         } else if !s.wifi_ok && !s.gave_up && i.now.duration_since(since) >= WIFI_WAIT {
             s.gave_up = true;
@@ -209,28 +198,21 @@ impl Watch {
             return out;
         }
 
-        if i.online {
-            if !s.server_said {
-                s.server_said = true;
-                out.push(say(Phrase::ServerConnected));
-            }
-            return out;
-        }
-        if !i.wifi.connected {
+        if i.online || !i.wifi.connected {
             return out;
         }
         match (&i.wifi.ip, s.connected_at) {
             (None, Some(at)) if i.now.duration_since(at) >= ADDRESS_WAIT => {
                 if s.next_no_address.is_none_or(|t| i.now >= t) {
                     s.next_no_address = Some(i.now + REPEAT);
-                    out.push(say(Phrase::NoAddress));
+                    out.push(error(Phrase::NoAddress));
                 }
             }
             (Some(_), _) => {
                 let at = *s.address_at.get_or_insert(i.now);
                 if i.now.duration_since(at) >= SERVER_WAIT && s.next_no_server.is_none_or(|t| i.now >= t) {
                     s.next_no_server = Some(i.now + REPEAT);
-                    out.push(say(Phrase::NoServer));
+                    out.push(error(Phrase::NoServer));
                 }
             }
             _ => {}
@@ -273,22 +255,23 @@ mod tests {
     }
 
     #[test]
-    fn happy_path_says_each_step_once() {
+    fn happy_path_uses_chimes_only() {
         let mut s = Sim::new();
-        assert_eq!(said(&s.at(0)), vec![Phrase::ConnectingWifi]);
+        assert!(s.at(0).is_empty());
         assert!(s.at(2).is_empty());
         s.connect(true);
         let a = s.at(10);
         assert!(a.contains(&Act::Commit));
-        assert_eq!(said(&a), vec![Phrase::WifiConnected]);
+        assert!(said(&a).is_empty());
         assert!(s.at(12).is_empty());
         s.i.online = true;
-        assert_eq!(said(&s.at(14)), vec![Phrase::ServerConnected]);
-        assert!(s.at(16).is_empty());
+        assert!(s.at(14).is_empty());
         s.i.claims = 1;
         s.i.pending = false;
         s.i.trial = None;
-        assert_eq!(said(&s.at(20)), vec![Phrase::SetupComplete]);
+        let a = s.at(20);
+        assert_eq!(a, vec![Act::Say(vec![Sound::Tone(crate::setup::Tone::Success)])]);
+        assert!(said(&a).is_empty());
         assert!(s.at(22).is_empty());
     }
 
@@ -321,16 +304,16 @@ mod tests {
         s.connect(true);
         let a = s.at(62);
         assert!(a.contains(&Act::Commit));
-        assert_eq!(said(&a), vec![Phrase::ServerConnected]);
+        assert!(said(&a).is_empty());
     }
 
     #[test]
-    fn online_already_skips_wifi_talk() {
+    fn online_already_is_silent_until_claim() {
         let mut s = Sim::new();
         s.i.trial = None;
         s.i.online = true;
         s.connect(true);
-        assert_eq!(said(&s.at(0)), vec![Phrase::ServerConnected]);
+        assert!(s.at(0).is_empty());
     }
 
     #[test]
@@ -338,7 +321,7 @@ mod tests {
         let mut s = Sim::new();
         s.at(0);
         s.connect(false);
-        assert_eq!(said(&s.at(5)), vec![Phrase::WifiConnected]);
+        assert!(said(&s.at(5)).is_empty());
         assert!(s.at(30).is_empty());
         assert_eq!(said(&s.at(35)), vec![Phrase::NoAddress]);
         assert!(s.at(100).is_empty());

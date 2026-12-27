@@ -124,8 +124,6 @@ const HEARTBEAT_FILE: &str = "/run/whitebox/heartbeat";
 
 /// How long a read setup code waits for its phone before the camera listens again.
 const CLAIM_WAIT: Duration = Duration::from_secs(15 * 60);
-/// In setup mode, how often to say again how to show the code.
-const SETUP_REMINDER: Duration = Duration::from_secs(60);
 
 /// Extra peer slots reserved for standby connections (ICE/DTLS/SCTP only, no media)
 /// so phones sitting on the camera list stay pre-connected without blocking real viewers.
@@ -247,13 +245,10 @@ pub fn run(
 
     let mut setup = Setup::spawn()?;
     let mut tones = Tones::default();
-    // Spoken prompts (voice.rs): the button, setup mode and onboarding talk.
+    // Spoken prompts (voice.rs): chimes for normal cues, speech for error diagnosis.
     let (voice, voice_pcm) = crate::voice::spawn(crate::voice::DIR);
     crate::button::spawn(voice.clone());
     crate::onboard::spawn(trust.clone(), voice.clone());
-    let mut next_reminder = Instant::now();
-    // Setup mode ended because a code was read (not because it timed out).
-    let mut code_taken = false;
     let mut next_tick = Instant::now();
     // When the camera started waiting for a phone to claim it (setup.rs).
     let mut claim_wait: Option<Instant> = None;
@@ -997,15 +992,10 @@ pub fn run(
                     let _ = n.set_mode(DayNight::Day);
                 }
                 crate::setup::face_forward(&mut cam);
-                voice.play(&[Sound::Tone(Tone::Ready), Sound::Say(Phrase::SetupReady)]);
-                next_reminder = now + SETUP_REMINDER;
-                code_taken = false;
+                voice.play(&[Sound::Tone(Tone::Ready)]);
             }
             Some(crate::setup::Event::Left) => {
                 log::info!("setup: left setup mode");
-                if !std::mem::take(&mut code_taken) {
-                    voice.say(Phrase::SetupEnded);
-                }
                 // Back to the configured mode; auto re-decides within a second.
                 if let Some(n) = cam.night() {
                     let _ = n.set_mode(if night_mode == NightMode::Night { DayNight::Night } else { DayNight::Day });
@@ -1031,8 +1021,7 @@ pub fn run(
                 match started {
                     Ok(()) => {
                         sig.wake();
-                        voice.play(&[Sound::Tone(Tone::Success), Sound::Say(Phrase::CodeRead)]);
-                        code_taken = true;
+                        voice.play(&[Sound::Tone(Tone::Success)]);
                         setup.done(&mut cam);
                         if let Some(w) = code.wifi {
                             crate::setup::apply_wifi(w.ssid, w.password, voice.clone());
@@ -1063,11 +1052,6 @@ pub fn run(
             }
             tones.push(&pcm.samples);
             next_tick = now + Duration::from_secs(3);
-        }
-        // Still looking after a while: say how to show the code.
-        if setup.active() && now >= next_reminder {
-            next_reminder = now + SETUP_REMINDER;
-            voice.say(Phrase::SetupReminder);
         }
         // While looking for a code, a short tick every 3 s says so.
         if setup.active() && now >= next_tick && !tones.pending() {

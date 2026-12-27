@@ -172,7 +172,7 @@ private fun SetupCodeView(flow: SetupFlow, modifier: Modifier, onPaired: (sh.whi
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(horizontal = 8.dp)) {
                     Step(1, "Hold the camera's button until it double-beeps (5 seconds), then let go. A new camera is already listening.")
                     Step(2, "Hold this screen steady, facing the lens, about 30 cm (1 ft) away.")
-                    Step(3, "The camera says when it has read the code, then joins Wi-Fi and may restart.")
+                    Step(3, "The camera chimes when it reads the code, then joins Wi-Fi and may restart.")
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)

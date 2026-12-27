@@ -136,7 +136,7 @@ struct SetupCodeView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     step(1, "Hold the camera's button until it double-beeps (5 seconds), then let go. A new camera is already listening.")
                     step(2, "Hold this screen steady, facing the lens, about 30 cm (1 ft) away.")
-                    step(3, "The camera says when it has read the code, then joins Wi-Fi and may restart.")
+                    step(3, "The camera chimes when it reads the code, then joins Wi-Fi and may restart.")
                 }
                 .padding(.horizontal, 8)
                 HStack(spacing: 8) {

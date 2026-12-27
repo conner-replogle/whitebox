@@ -239,10 +239,11 @@ know; everything after that is bound to it.
    `wpa_supplicant.conf` is kept in `/etc/whitebox/wifi-previous.conf` until
    the new network connects; if it hasn't within 45 s, the camera says why
    (not in range, or the password may be wrong), puts the old network back,
-   restarts and listens for a new code. Every step of setup is also said out
-   loud through the camera's speaker (`onboard.rs`, `voice.rs`): code read,
-   joining Wi-Fi, connected, no address from the router, server unreachable,
-   finish on the phone, setup complete, setup timed out.
+   restarts and listens for a new code. Normal setup and button cues use
+   chimes only; spoken prompts (`onboard.rs`, `voice.rs`) play only to
+   diagnose problems (bad/unusable QR code, network not in range or wrong
+   password, restoring previous Wi-Fi, no router address, server unreachable,
+   or setup timed out).
 4. The phone waits as a guest at the rendezvous (`?guest=1&rendezvous=<rv>`).
    It opens the hello (only a camera that read its code can seal one), pins
    that camera's keys, and sends a normal sealed `claim {secret, device}`.

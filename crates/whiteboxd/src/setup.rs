@@ -262,9 +262,8 @@ pub fn apply_wifi(ssid: String, password: String, voice: Voice) {
             voice.play(&[Sound::Tone(Tone::Error), Sound::Say(Phrase::CodeBadWifi)]);
             return;
         }
-        voice.say(Phrase::JoiningWifi);
-        // Let "got the code" and this finish, and the registry reach flash.
-        std::thread::sleep(voice.duration(Phrase::CodeRead) + voice.duration(Phrase::JoiningWifi) + Duration::from_secs(2));
+        // Let the code-read chime finish and the registry reach flash.
+        std::thread::sleep(Duration::from_secs(1));
         let _ = std::process::Command::new("sync").status();
         let _ = std::process::Command::new("reboot").status();
     });

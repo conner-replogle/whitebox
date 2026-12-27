@@ -3,10 +3,9 @@
 //! that whitebox firmware doesn't have, so a hold made no sound at all).
 //!
 //! * Press: a short blip, so you know the press registered.
-//! * Held 5 s: a double beep and "Let go for setup mode" ([`crate::setup`],
-//!   which then says it's ready and ticks while it looks).
-//! * Held 20 s: three low beeps and "Let go now to erase this camera". Let
-//!   go to factory-reset (`firstboot -f`:
+//! * Held 5 s: a double beep; let go for setup mode ([`crate::setup`], which
+//!   chimes ready and ticks while it looks).
+//! * Held 20 s: three low beeps; let go to factory-reset (`firstboot -f`:
 //!   erases the overlay, so the camera's identity, owner, Wi-Fi and recording
 //!   keys, then reboots).
 //!
@@ -21,7 +20,7 @@ use std::time::{Duration, Instant};
 use wb_device_t31::{Button, ButtonEvent, T31Board};
 
 use crate::setup::Tone;
-use crate::voice::{Phrase, Sound, Voice};
+use crate::voice::{Sound, Voice};
 
 pub const SETUP_HOLD: Duration = Duration::from_secs(5);
 pub const RESET_HOLD: Duration = Duration::from_secs(20);
@@ -113,9 +112,9 @@ pub fn spawn(voice: Voice) {
 fn sounds(c: Cue) -> Vec<Sound> {
     match c {
         Cue::Pressed => vec![Sound::Tone(Tone::ButtonPressed)],
-        Cue::SetupArmed => vec![Sound::Tone(Tone::SetupArmed), Sound::Say(Phrase::ButtonSetup)],
-        Cue::ResetArmed => vec![Sound::Tone(Tone::ResetArmed), Sound::Say(Phrase::ButtonReset)],
-        Cue::Resetting => vec![Sound::Tone(Tone::Resetting), Sound::Say(Phrase::Resetting)],
+        Cue::SetupArmed => vec![Sound::Tone(Tone::SetupArmed)],
+        Cue::ResetArmed => vec![Sound::Tone(Tone::ResetArmed)],
+        Cue::Resetting => vec![Sound::Tone(Tone::Resetting)],
     }
 }
 
@@ -156,7 +155,7 @@ fn run(voice: Voice) {
                     }
                     Outcome::FactoryReset => {
                         cue(Cue::Resetting);
-                        factory_reset(voice.duration(Phrase::Resetting) + Duration::from_secs(1));
+                        factory_reset(Duration::from_secs(1));
                     }
                 },
                 Ok(None) => {}

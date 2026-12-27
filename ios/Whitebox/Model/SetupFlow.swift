@@ -47,7 +47,7 @@ final class SetupFlow {
         timer = Task { [weak self] in
             // (seconds since start, hint while still showing the code; nil: give up)
             let steps: [(Double, String?)] = [
-                (45, "Listen to the camera: it says what it's doing. If it said the code was read, keep this screen open."),
+                (45, "If the camera chimed when it read the code, keep this screen open. If something goes wrong, it will tell you out loud."),
                 (3 * 60, "Still waiting. If the camera said it can't join the Wi-Fi, tap Cancel and check the Wi-Fi name and password."),
                 (20 * 60, nil),
             ]

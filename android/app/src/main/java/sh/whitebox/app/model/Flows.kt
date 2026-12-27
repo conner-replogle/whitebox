@@ -161,7 +161,7 @@ class SetupFlow(private val keys: DeviceKeys, private val device: DeviceInfo, wi
         // Hints, then the give-up, on a clock: the hub may send nothing at all.
         scope.launch {
             val steps = listOf(
-                45_000L to "Listen to the camera: it says what it's doing. If it said the code was read, keep this screen open.",
+                45_000L to "If the camera chimed when it read the code, keep this screen open. If something goes wrong, it will tell you out loud.",
                 3 * 60_000L to "Still waiting. If the camera said it can't join the Wi-Fi, tap Cancel and check the Wi-Fi name and password.",
                 20 * 60_000L to null,
             )

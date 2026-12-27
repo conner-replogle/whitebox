@@ -36,27 +36,15 @@ macro_rules! phrases {
 }
 
 phrases! {
-    SetupReady = "setup_ready",
-    SetupReminder = "setup_reminder",
-    SetupEnded = "setup_ended",
-    CodeRead = "code_read",
-    JoiningWifi = "joining_wifi",
-    ConnectingWifi = "connecting_wifi",
-    WifiConnected = "wifi_connected",
     WifiNotFound = "wifi_not_found",
     WifiWrongPassword = "wifi_wrong_password",
     WifiRestoring = "wifi_restoring",
     NoAddress = "no_address",
     NoServer = "no_server",
-    ServerConnected = "server_connected",
-    SetupComplete = "setup_complete",
     SetupTimeout = "setup_timeout",
     CodeNotWhitebox = "code_not_whitebox",
     CodeBadWifi = "code_bad_wifi",
     CodeNeedsWifi = "code_needs_wifi",
-    ButtonSetup = "button_setup",
-    ButtonReset = "button_reset",
-    Resetting = "resetting",
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,9 +220,9 @@ mod tests {
     #[test]
     fn missing_clip_is_a_tone_and_has_a_duration() {
         let (v, rx) = spawn("/nonexistent");
-        v.say(Phrase::CodeRead);
+        v.say(Phrase::WifiWrongPassword);
         let pcm = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!pcm.samples.is_empty());
-        assert_eq!(v.duration(Phrase::CodeRead), Duration::from_secs(3));
+        assert_eq!(v.duration(Phrase::WifiWrongPassword), Duration::from_secs(3));
     }
 }
