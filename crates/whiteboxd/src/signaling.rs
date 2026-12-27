@@ -30,6 +30,10 @@ use crate::notify::Notify;
 
 pub type SharedTrust = Arc<Mutex<Trust>>;
 
+/// Signed in to the hub right now (welcomed, socket up). Setup reads it to
+/// say whether the camera reached the server.
+pub static ONLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The largest hub frame we accept. Sealed SDP is a few KiB; anything near
 /// this is hostile (a guest's box is relayed as is), and holding several
 /// copies of a huge one would exhaust the camera's memory.
@@ -239,6 +243,7 @@ impl Worker {
                 Ok(()) => log::warn!("signaling: hub closed the connection"),
                 Err(e) => log::warn!("signaling: {e}"),
             }
+            ONLINE.store(false, std::sync::atomic::Ordering::Relaxed);
             if started.elapsed() > Duration::from_secs(60) {
                 backoff = Duration::from_secs(1);
             }
@@ -689,6 +694,7 @@ impl Worker {
             HubMsg::Welcome { peer_id, server, build } => {
                 log::info!("signaling: welcome from {server} as {peer_id} (build {})", build.as_deref().unwrap_or("?"));
                 self.build = build;
+                ONLINE.store(true, std::sync::atomic::Ordering::Relaxed);
                 let mut t = self.trust();
                 t.set_hub_id(peer_id);
                 // The hub keeps the registry, but this may be a new deployment.

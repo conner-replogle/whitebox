@@ -43,6 +43,15 @@ final class PeerConnection {
     private let recAudio: RTCAudioTrack?
     private var lastBytes: Double = 0
     private var lastTs: Double = 0
+    private var lastJitterDelay: Double = 0
+    private var lastJitterEmitted: Double = 0
+    private var lastDecodeTime: Double = 0
+    private var lastFramesDecoded: Double = 0
+    private var lastAssemblyTime: Double = 0
+    private var lastFramesAssembled: Double = 0
+    private var lastJitterBufferMs: Double?
+    private var lastDecodeMs: Double?
+    private var lastAssemblyMs: Double?
 
     private var hasSrflx = false
     private var hasRelay = false
@@ -192,18 +201,89 @@ final class PeerConnection {
         let report: RTCStatisticsReport = await withCheckedContinuation { c in
             pc.statistics { c.resume(returning: $0) }
         }
+        var rttMs: Double?
+        let selectedPairID = report.statistics.values
+            .first { $0.type == "transport" }?
+            .values["selectedCandidatePairId"] as? String
+        if let pairID = selectedPairID, let pair = report.statistics[pairID],
+           let rtt = (pair.values["currentRoundTripTime"] as? NSNumber)?.doubleValue, rtt >= 0 {
+            rttMs = rtt * 1000
+        } else if let pair = report.statistics.values.first(where: {
+            $0.type == "candidate-pair"
+                && ($0.values["state"] as? String) == "succeeded"
+                && ($0.values["nominated"] as? NSNumber)?.boolValue == true
+        }), let rtt = (pair.values["currentRoundTripTime"] as? NSNumber)?.doubleValue, rtt >= 0 {
+            rttMs = rtt * 1000
+        }
         for s in report.statistics.values where s.type == "inbound-rtp" {
             let v = s.values
             guard (v["kind"] as? String) == "video", (v["mid"] as? String) == mid,
                   let bytes = (v["bytesReceived"] as? NSNumber)?.doubleValue, bytes > 0 else { continue }
             let ts = s.timestamp_us / 1000
+
+            let jbDelay = (v["jitterBufferDelay"] as? NSNumber)?.doubleValue
+            let jbEmitted = (v["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue
+            let decTime = (v["totalDecodeTime"] as? NSNumber)?.doubleValue
+            let decoded = (v["framesDecoded"] as? NSNumber)?.doubleValue
+            let asmTime = (v["totalAssemblyTime"] as? NSNumber)?.doubleValue
+            let assembled = (v["framesAssembledFromMultiplePackets"] as? NSNumber)?.doubleValue
+
+            var jitterBufferMs = lastJitterBufferMs
+            if let jbDelay, let jbEmitted {
+                let dEmitted = jbEmitted - lastJitterEmitted
+                let dDelay = jbDelay - lastJitterDelay
+                if lastJitterEmitted > 0, dEmitted > 0, dDelay >= 0 {
+                    jitterBufferMs = (dDelay / dEmitted) * 1000
+                } else if lastJitterEmitted == 0, jbEmitted > 0, jbDelay >= 0 {
+                    jitterBufferMs = (jbDelay / jbEmitted) * 1000
+                }
+                (lastJitterDelay, lastJitterEmitted) = (jbDelay, jbEmitted)
+                lastJitterBufferMs = jitterBufferMs
+            }
+
+            var decodeMs = lastDecodeMs
+            if let decTime, let decoded {
+                let dDecoded = decoded - lastFramesDecoded
+                let dTime = decTime - lastDecodeTime
+                if lastFramesDecoded > 0, dDecoded > 0, dTime >= 0 {
+                    decodeMs = (dTime / dDecoded) * 1000
+                } else if lastFramesDecoded == 0, decoded > 0, decTime >= 0 {
+                    decodeMs = (decTime / decoded) * 1000
+                }
+                (lastDecodeTime, lastFramesDecoded) = (decTime, decoded)
+                lastDecodeMs = decodeMs
+            }
+
+            var assemblyMs = lastAssemblyMs
+            if let asmTime, let assembled {
+                let dAssembled = assembled - lastFramesAssembled
+                let dTime = asmTime - lastAssemblyTime
+                if lastFramesAssembled > 0, dAssembled > 0, dTime >= 0 {
+                    assemblyMs = (dTime / dAssembled) * 1000
+                } else if lastFramesAssembled == 0, assembled > 0, asmTime >= 0 {
+                    assemblyMs = (asmTime / assembled) * 1000
+                }
+                (lastAssemblyTime, lastFramesAssembled) = (asmTime, assembled)
+                lastAssemblyMs = assemblyMs
+            }
+
             defer { (lastBytes, lastTs) = (bytes, ts) }
             guard lastTs > 0, ts > lastTs else { return nil }
+
+            let latencyMs: Double? = if rttMs != nil || jitterBufferMs != nil {
+                (rttMs ?? 0) / 2 + (assemblyMs ?? 0) + (jitterBufferMs ?? 0) + (decodeMs ?? 0)
+            } else {
+                nil
+            }
+
             return StreamStats(
                 width: (v["frameWidth"] as? NSNumber)?.intValue,
                 height: (v["frameHeight"] as? NSNumber)?.intValue,
                 fps: (v["framesPerSecond"] as? NSNumber)?.doubleValue ?? 0,
-                kbps: (bytes - lastBytes) * 8 / (ts - lastTs)
+                kbps: (bytes - lastBytes) * 8 / (ts - lastTs),
+                latencyMs: latencyMs,
+                rttMs: rttMs,
+                jitterBufferMs: jitterBufferMs
             )
         }
         return nil
@@ -211,6 +291,10 @@ final class PeerConnection {
 
     func resetStats() {
         (lastBytes, lastTs) = (0, 0)
+        (lastJitterDelay, lastJitterEmitted) = (0, 0)
+        (lastDecodeTime, lastFramesDecoded) = (0, 0)
+        (lastAssemblyTime, lastFramesAssembled) = (0, 0)
+        (lastJitterBufferMs, lastDecodeMs, lastAssemblyMs) = (nil, nil, nil)
     }
 
     func close() {
@@ -286,6 +370,12 @@ struct StreamStats: Equatable {
     var height: Int?
     var fps: Double
     var kbps: Double
+    /// Estimated live stream latency in milliseconds (one-way network + assembly + jitter buffer + decode).
+    var latencyMs: Double?
+    /// Selected ICE candidate pair round-trip time in milliseconds.
+    var rttMs: Double?
+    /// Current video jitter buffer delay in milliseconds.
+    var jitterBufferMs: Double?
 }
 
 enum CameraError: LocalizedError {

@@ -24,15 +24,16 @@ impl T31Night {
 impl NightVision for T31Night {
     fn set_mode(&mut self, mode: DayNight) -> Result<()> {
         match mode {
-            // Night: filter out, then IR on, then ISP night processing.
+            // Night: ISP monochrome first (avoids a magenta flash), then
+            // remove the IR-cut filter, then turn on the 850 nm illuminator.
             DayNight::Night => {
-                self.ircut.set(t31_hal::FilterMode::Night)?;
-                self.illuminator.set(true)?;
                 self.isp
                     .set_running_mode(imp::RunningMode::Night)
                     .map_err(error::imp)?;
+                self.ircut.set(t31_hal::FilterMode::Night)?;
+                self.illuminator.set(true)?;
             }
-            // Day: IR off first, filter in, colour processing.
+            // Day: IR off first, filter in, then colour processing.
             DayNight::Day => {
                 self.illuminator.set(false)?;
                 self.ircut.set(t31_hal::FilterMode::Day)?;
@@ -51,7 +52,11 @@ impl NightVision for T31Night {
 
     fn light_level(&self) -> Result<LightLevel> {
         let e = self.isp.exposure().map_err(error::imp)?;
+        let wb = self.isp.wb_statis().map_err(error::imp)?;
         Ok(LightLevel {
+            ev: e.ev,
+            rgain: wb.rgain,
+            bgain: wb.bgain,
             luma: e.luma,
             gain: e.total_gain,
         })

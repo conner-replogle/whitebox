@@ -1,0 +1,25 @@
+# Spoken prompts the camera plays through its speaker (whiteboxd voice.rs).
+# One per line: <id>|<text>. The id is the clip's file name (<id>.wbv) and a
+# `Phrase` variant in crates/whiteboxd/src/voice.rs. Regenerate the clips
+# with `cargo xtask voice` after editing (see voice/README.md).
+setup_ready|Setup mode. Open the Whitebox app, and show the setup code to the camera.
+setup_reminder|Still looking for the setup code. Hold your phone about a foot from the lens.
+setup_ended|Setup mode ended.
+code_read|Got the code.
+joining_wifi|Joining your Wi-Fi. The camera will restart.
+connecting_wifi|Connecting to Wi-Fi.
+wifi_connected|Connected to Wi-Fi.
+wifi_not_found|I can't find that Wi-Fi network. Check the network name, and show a new code.
+wifi_wrong_password|I couldn't join the Wi-Fi. The password may be wrong. Check it, and show a new code.
+wifi_restoring|Going back to the previous Wi-Fi network.
+no_address|I joined the Wi-Fi, but the router didn't give me an address.
+no_server|I'm on Wi-Fi, but I can't reach the Whitebox server. Check your internet connection.
+server_connected|Connected. Finish setup on your phone.
+setup_complete|Setup complete. The camera is ready.
+setup_timeout|Setup didn't finish on the phone. Show a new code to try again.
+code_not_whitebox|That isn't a Whitebox setup code.
+code_bad_wifi|The Wi-Fi details in that code can't be used. Check them, and make a new code.
+code_needs_wifi|This camera isn't on Wi-Fi yet. Make a code that includes your Wi-Fi name and password.
+button_setup|Let go for setup mode.
+button_reset|Let go now to erase this camera.
+resetting|Erasing everything and restarting. This takes a minute.

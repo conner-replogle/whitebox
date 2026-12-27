@@ -102,6 +102,9 @@ pub struct Trust {
     pending: Vec<Pending>,
     seen: VecDeque<String>,
     setup: Option<SetupPending>,
+    /// Phones that claimed the camera with a setup code, since start (so the
+    /// camera can say when setup finished).
+    claims: u64,
     /// Newest `ts` seen from each paired device, and as last saved.
     newest: HashMap<String, u64>,
     newest_saved: HashMap<String, u64>,
@@ -131,6 +134,7 @@ impl Trust {
             pending: Vec::new(),
             seen: VecDeque::new(),
             setup: None,
+            claims: 0,
             newest: HashMap::new(),
             newest_saved: HashMap::new(),
         }
@@ -354,6 +358,11 @@ impl Trust {
         self.setup.is_some()
     }
 
+    /// How many setup claims succeeded since start.
+    pub fn claims(&self) -> u64 {
+        self.claims
+    }
+
     /// Give up on the setup code that was read (no phone claimed the camera).
     pub fn cancel_setup(&mut self) {
         if self.setup.take().is_some() {
@@ -402,6 +411,7 @@ impl Trust {
         match self.claim(device.clone(), now_ms) {
             Ok(mut actions) => {
                 self.setup = None;
+                self.claims += 1;
                 self.save_setup();
                 actions.push(Self::reply(hub_id, &device, SealedMsg::Paired { camera: self.camera_info(), role: DeviceRole::Owner }));
                 actions

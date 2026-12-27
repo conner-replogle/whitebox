@@ -202,6 +202,7 @@ impl MotionCtl {
         let pos = cam.ptz().and_then(|p| p.position().ok());
         let moving = pos.is_some_and(|p| p.moving);
         let suppressed = self.tracker.suppressed(rel, moving) || rel < WARMUP || blind;
+        let zone_suppressed = self.tracker.zone_suppressed(rel) || rel < WARMUP || blind;
         let mut track_blobs: Option<Vec<Rect>> = None;
         if suppressed || !want_blocks {
             self.highlighter.reset();
@@ -215,7 +216,7 @@ impl MotionCtl {
             }
             track_blobs = Some(latest_track);
         }
-        let permille = if suppressed { 0 } else { max_permille };
+        let permille = if zone_suppressed { 0 } else { max_permille };
         let transition = self.events.update(rel, permille);
         let active = self.events.is_active();
 

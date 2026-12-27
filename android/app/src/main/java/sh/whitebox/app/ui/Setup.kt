@@ -170,9 +170,9 @@ private fun SetupCodeView(flow: SetupFlow, modifier: Modifier, onPaired: (sh.whi
             SetupFlow.Phase.Showing, is SetupFlow.Phase.Claiming -> {
                 QrCode(flow.text, Modifier.widthIn(max = 330.dp), label = "Setup code for the camera")
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(horizontal = 8.dp)) {
-                    Step(1, "Hold the camera's button for 5 seconds until it beeps. A new camera is already listening.")
+                    Step(1, "Hold the camera's button until it double-beeps (5 seconds), then let go. A new camera is already listening.")
                     Step(2, "Hold this screen steady, facing the lens, about 30 cm (1 ft) away.")
-                    Step(3, "Wait for the chime. The camera joins Wi-Fi and may restart.")
+                    Step(3, "The camera says when it has read the code, then joins Wi-Fi and may restart.")
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -181,6 +181,10 @@ private fun SetupCodeView(flow: SetupFlow, modifier: Modifier, onPaired: (sh.whi
                         if (phase is SetupFlow.Phase.Claiming) "${phase.name} read the code. Finishing…" else "Waiting for the camera…",
                         fontSize = 13.sp, color = Secondary,
                     )
+                }
+                val hint = flow.hint
+                if (phase == SetupFlow.Phase.Showing && hint != null) {
+                    Text(hint, fontSize = 13.sp, color = Secondary, textAlign = TextAlign.Center)
                 }
             }
             is SetupFlow.Phase.Paired -> {

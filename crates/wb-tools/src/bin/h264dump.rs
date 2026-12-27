@@ -45,6 +45,10 @@ fn run(out: &str, frames: u32, night: bool) -> wb_core::Result<()> {
     let t0 = Instant::now();
 
     for i in 0..frames {
+        if night && i > 0 && i % 30 == 0 {
+            let n = cam.night().expect("night vision opened");
+            log::info!("frame {i}: light {:?}", n.light_level()?);
+        }
         if night && (i == frames / 3 || i == 2 * frames / 3) {
             let mode = if i == frames / 3 {
                 DayNight::Night

@@ -46,6 +46,15 @@ pub struct Exposure {
     pub dgain: u32,
 }
 
+/// Global auto-white-balance statistics (`IMP_ISP_Tuning_GetWB_Statis`).
+/// Under pure 850 nm IR illumination, `rgain` and `bgain` settle near a
+/// sensor-specific neutral anchor; visible ambient light pulls them away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WbStatis {
+    pub rgain: u16,
+    pub bgain: u16,
+}
+
 /// Handle to ISP tuning. Keeps the system alive.
 #[derive(Clone)]
 pub struct Isp {
@@ -106,6 +115,17 @@ impl Isp {
         e.again = ev.again;
         e.dgain = ev.dgain;
         Ok(e)
+    }
+
+    pub fn wb_statis(&self) -> Result<WbStatis> {
+        let mut wb = sys::IMPISPWB::default();
+        check("IMP_ISP_Tuning_GetWB_Statis", unsafe {
+            sys::IMP_ISP_Tuning_GetWB_Statis(&mut wb)
+        })?;
+        Ok(WbStatis {
+            rgain: wb.rgain,
+            bgain: wb.bgain,
+        })
     }
 
     pub fn set_flip(&self, flip: Flip) -> Result<()> {

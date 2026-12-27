@@ -98,8 +98,8 @@ Config: `/etc/whitebox/env` (`WB_SERVER`, optional `WB_FPS`, `WB_BITRATE`, `WB_A
 `WB_NIGHT=auto|day|night`, `WB_NAME` (camera name shown in the app), `WB_MAX_VIEWERS` (default 2; a viewer in playback counts and gets no
 live stream; at the cap new viewers are refused with `busy`), `WB_OPUS_COMPLEXITY`, `WB_STUN`). The camera's keys
 are in `/etc/whitebox/identity.json` (made on first start); it signs in to the relay with them. A legacy
-`/etc/whitebox/token`, if present, is used instead (a camera paired under the relay's `CAMERA_ID`). `cargo xtask daemon` deploys and restarts it safely (and points the button's
-5-second hold at setup mode). Setup: the camera reads a QR code from the
+`/etc/whitebox/token`, if present, is used instead (a camera paired under the relay's `CAMERA_ID`). `cargo xtask daemon` deploys and restarts it safely (and removes
+thingino-button: whiteboxd handles the button itself, button.rs). Setup: the camera reads a QR code from the
 iPhone app through its lens (setup.rs, docs/security.md).
 
 Vendored patches (in `vendor/`, see each README): `getrandom` 0.2 uClibc fallback,

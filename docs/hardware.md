@@ -125,6 +125,8 @@ until a power cycle. Closing the fd stops the motors.
 * IR 850 nm illuminator: GPIO **60**, active high.
 * Status LEDs: `/sys/class/leds/led_b`, `led_r` (`brightness` 0/1).
 * Reset button: `gpio-keys` → `/dev/input/event0`, `KEY_ENTER` (28), GPIO 6 active-low.
+  whiteboxd reads it (button.rs): 5 s hold for setup mode, 20 s to factory-reset, with
+  sounds from its own speaker. thingino-button is not in the image.
 * Speaker amp GPIO 7 belongs to the audio driver (`audio spk_gpio=7`); do not touch.
 * Watchdog: `/dev/watchdog` (busybox `watchdog -T 60` holds it today; stop it first).
   MIPS ioctl encoding: `KEEPALIVE = _IOR('W',5,int)`, `SETTIMEOUT = _IOWR('W',6,int)`,

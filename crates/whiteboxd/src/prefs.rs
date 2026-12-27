@@ -2,6 +2,8 @@
 //! (`/etc/whitebox/prefs.json`). Unknown fields are kept out of the way by
 //! serde defaults, so older and newer builds can share the file.
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Sender};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +42,8 @@ pub struct Pose {
 pub struct PrefsFile {
     path: PathBuf,
     pub prefs: Prefs,
+    write_lock: Arc<Mutex<()>>,
+    bg_tx: Option<Sender<Vec<u8>>>,
 }
 
 impl PrefsFile {
@@ -53,13 +57,52 @@ impl PrefsFile {
             }),
             Err(_) => Prefs::default(),
         };
-        Self { path, prefs }
+        let write_lock = Arc::new(Mutex::new(()));
+        let bg_tx = spawn_bg_writer(path.clone(), write_lock.clone());
+        Self { path, prefs, write_lock, bg_tx }
     }
 
-    /// Write the file (beside it, then rename: a power cut keeps the old one).
+    /// Write the file synchronously (beside it, then rename: a power cut keeps the old one).
     pub fn save(&self) -> std::io::Result<()> {
-        write_atomic(&self.path, &serde_json::to_vec(&self.prefs).expect("prefs serialize"))
+        let data = serde_json::to_vec(&self.prefs).expect("prefs serialize");
+        let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        write_atomic(&self.path, &data)
     }
+
+    /// Write the file on a low-priority background thread so JFFS2 NOR flash
+    /// writes never stall the real-time media loop (e.g. debounced PTZ pose).
+    pub fn save_background(&self) {
+        let data = serde_json::to_vec(&self.prefs).expect("prefs serialize");
+        if let Some(tx) = &self.bg_tx {
+            if tx.send(data).is_ok() {
+                return;
+            }
+        }
+        if let Err(e) = self.save() {
+            log::warn!("prefs: background save fallback failed: {e}");
+        }
+    }
+}
+
+fn spawn_bg_writer(path: PathBuf, lock: Arc<Mutex<()>>) -> Option<Sender<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new()
+        .name("prefs-save".into())
+        .spawn(move || {
+            wb_os::lower_thread_priority();
+            while let Ok(mut latest) = rx.recv() {
+                // Coalesce rapid updates: only write the newest snapshot.
+                while let Ok(newer) = rx.try_recv() {
+                    latest = newer;
+                }
+                let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(e) = write_atomic(&path, &latest) {
+                    log::warn!("prefs: background save {}: {e}", path.display());
+                }
+            }
+        })
+        .ok()
+        .map(|_| tx)
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {

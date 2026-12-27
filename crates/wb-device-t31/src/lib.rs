@@ -21,6 +21,8 @@ pub use night::T31Night;
 pub use owners::{audio_owners, hardware_owners};
 pub use ptz::T31Ptz;
 pub use video::{T31Frame, T31Video};
+/// The reset button (evdev); whiteboxd handles it itself (no thingino-button).
+pub use t31_hal::{Button, ButtonEvent, T31Board};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VideoSettings {

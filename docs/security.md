@@ -211,9 +211,11 @@ it. The code carries a 128-bit secret that only the phone and the camera
 know; everything after that is bound to it.
 
 1. The camera is in **setup mode** while it has no owner (and hasn't read a
-   code yet), and for 5 minutes after its button is held for 5 seconds
-   (thingino-button touches `/run/whitebox/setup`; 20 seconds still
-   factory-resets). It beeps, then ticks every 3 s while it looks. It searches
+   code yet), and for 5 minutes after its button is held for 5 seconds and
+   released (whiteboxd's button.rs touches `/run/whitebox/setup`; held 20
+   seconds and released, it factory-resets with `firstboot -f`). The button
+   blips when pressed, double-beeps at 5 s and gives three low beeps at 20 s.
+   Setup mode beeps, then ticks every 3 s while it looks. It searches
    about 3 frames a second (rxing, ~60 ms per 960×540 frame on the T31), holds
    day mode (the IR lights glare off a phone's glass), cycles its exposure
    target darker (a screen in a dark room blows out), and **does not record**
@@ -233,7 +235,14 @@ know; everything after that is bound to it.
    and `hello = nonce[12] ‖ AES-256-GCM(HKDF(secret, info "whitebox.v2 setup key"),
    CameraInfo JSON, aad "whitebox.v2 setup hello")`. If the code has Wi-Fi
    details and the camera is on another network, it runs `wlan configure`
-   and restarts.
+   and restarts. The switch is a trial (`wifi.rs`): the old
+   `wpa_supplicant.conf` is kept in `/etc/whitebox/wifi-previous.conf` until
+   the new network connects; if it hasn't within 90 s, the camera says why
+   (not in range, or the password may be wrong), puts the old network back,
+   restarts and listens for a new code. Every step of setup is also said out
+   loud through the camera's speaker (`onboard.rs`, `voice.rs`): code read,
+   joining Wi-Fi, connected, no address from the router, server unreachable,
+   finish on the phone, setup complete, setup timed out.
 4. The phone waits as a guest at the rendezvous (`?guest=1&rendezvous=<rv>`).
    It opens the hello (only a camera that read its code can seal one), pins
    that camera's keys, and sends a normal sealed `claim {secret, device}`.

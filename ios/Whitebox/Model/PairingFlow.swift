@@ -20,6 +20,8 @@ final class PairingFlow {
     private let device: DeviceInfo
     private var hub: HubClient?
     private var task: Task<Void, Never>?
+    /// The give-up, on a clock: the hub may send nothing at all.
+    private var timer: Task<Void, Never>?
     private var replay = ReplayCache()
 
     init(link: WhiteboxLink, keys: any DeviceKeys, device: DeviceInfo) {
@@ -38,15 +40,16 @@ final class PairingFlow {
         let hub = HubClient(server: link.server, camera: link.hubID, credentials: .guest)
         self.hub = hub
         let msg: SealedMsg = .join(secret: link.secret, device: device)
+        timer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(11 * 60))
+            guard !Task.isCancelled, let self else { return }
+            if case .paired = self.phase { return }
+            self.fail("Timed out. Ask for a new code.")
+        }
         task = Task { [weak self] in
             await hub.start()
-            let deadline = Date().addingTimeInterval(11 * 60)
             for await e in hub.events {
                 guard let self else { return }
-                if Date() > deadline {
-                    self.fail("Timed out. Ask for a new code.")
-                    return
-                }
                 switch e {
                 case .connected:
                     // Every (re)connect: send again. Guest sockets last 3 minutes, and
@@ -113,6 +116,8 @@ final class PairingFlow {
     func stop() {
         task?.cancel()
         task = nil
+        timer?.cancel()
+        timer = nil
         if let hub { Task { await hub.stop() } }
         hub = nil
     }

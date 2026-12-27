@@ -134,9 +134,9 @@ struct SetupCodeView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 12) {
-                    step(1, "Hold the camera's button for 5 seconds until it beeps. A new camera is already listening.")
+                    step(1, "Hold the camera's button until it double-beeps (5 seconds), then let go. A new camera is already listening.")
                     step(2, "Hold this screen steady, facing the lens, about 30 cm (1 ft) away.")
-                    step(3, "Wait for the chime. The camera joins Wi-Fi and may restart.")
+                    step(3, "The camera says when it has read the code, then joins Wi-Fi and may restart.")
                 }
                 .padding(.horizontal, 8)
                 HStack(spacing: 8) {
@@ -144,6 +144,12 @@ struct SetupCodeView: View {
                     Text(status)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+                if case .showing = flow.phase, let hint = flow.hint {
+                    Text(hint)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
             case .paired(let camera):
                 Spacer()

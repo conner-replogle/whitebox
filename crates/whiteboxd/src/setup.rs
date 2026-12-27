@@ -1,7 +1,7 @@
 //! Setup mode: the camera reads a setup code (QR) that a phone holds up to
 //! its lens, joins the Wi-Fi the code names, and makes that phone its owner
 //! (docs/security.md). On while the camera has no owner, or for 5 minutes
-//! after the button is held for 5 s (thingino-button touches [`SETUP_FLAG`]).
+//! after the button is held for 5 s ([`crate::button`] calls [`request`]).
 //!
 //! The media loop snaps a frame about three times a second (a copy, cheap
 //! for it); a low-priority thread searches a half-resolution copy for QR codes
@@ -13,7 +13,10 @@ use std::time::{Duration, Instant, SystemTime};
 use wb_device_t31::T31Camera;
 use wb_trust::setup::SetupCode;
 
-/// Touched by thingino-button when the button is held for 5 seconds.
+use crate::voice::{Phrase, Sound, Voice};
+
+/// Touched when the button is held for 5 seconds; setup mode lasts
+/// [`FLAG_FOR`] from then. A file, so `touch` over SSH does the same.
 pub const SETUP_FLAG: &str = "/run/whitebox/setup";
 const FLAG_FOR: Duration = Duration::from_secs(5 * 60);
 const SNAP_EVERY: Duration = Duration::from_millis(350);
@@ -23,7 +26,16 @@ pub enum Event {
     Left,
     Code(SetupCode),
     /// A QR code that isn't a usable setup code.
-    Rejected(String),
+    Rejected(Reject),
+}
+
+/// Why a QR code was turned down (the camera says which).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reject {
+    /// Some other QR code, or a damaged one.
+    NotWhitebox(String),
+    /// A setup code whose Wi-Fi name or password can't be used.
+    BadWifi,
 }
 
 struct Frame {
@@ -34,7 +46,7 @@ struct Frame {
 
 pub struct Setup {
     frames: SyncSender<Frame>,
-    results: Receiver<Result<SetupCode, String>>,
+    results: Receiver<Result<SetupCode, Reject>>,
     snap: Vec<u8>,
     next: Instant,
     active: bool,
@@ -77,7 +89,10 @@ impl Setup {
                         continue;
                     }
                     last_text = text.clone();
-                    let r = SetupCode::parse(&text).map_err(|e| e.to_string());
+                    let r = SetupCode::parse(&text).map_err(|e| match e {
+                        wb_trust::Error::Encoding("Wi-Fi name or password") => Reject::BadWifi,
+                        e => Reject::NotWhitebox(e.to_string()),
+                    });
                     if result_tx.send(r).is_err() {
                         return;
                     }
@@ -161,6 +176,17 @@ impl Setup {
     }
 }
 
+/// Enter setup mode for [`FLAG_FOR`] (the button was held for 5 s). The media
+/// loop sees it within [`SNAP_EVERY`].
+pub fn request() {
+    // Recreate rather than truncate, so the modification time is now.
+    let _ = std::fs::create_dir_all("/run/whitebox");
+    let _ = std::fs::remove_file(SETUP_FLAG);
+    if let Err(e) = std::fs::File::create(SETUP_FLAG) {
+        log::error!("setup: {SETUP_FLAG}: {e}");
+    }
+}
+
 fn flag_is_fresh() -> bool {
     std::fs::metadata(SETUP_FLAG)
         .and_then(|m| m.modified())
@@ -178,6 +204,31 @@ fn decode(f: &Frame) -> Vec<String> {
     }
 }
 
+/// Tilt that looks about level (Pan v3: +tilt looks up, 0 is inside the base,
+/// travel 0..1580, ~11 steps per degree; estimated from the motion-tracking
+/// calibration, not measured level).
+const LEVEL_TILT: i32 = 950;
+/// Tilts close enough to level to see a phone held in front of the camera.
+const NEAR_LEVEL: std::ops::RangeInclusive<i32> = 650..=1250;
+
+/// Setup mode: the code is shown from in front, so a lens left facing the
+/// ceiling (where a new camera's motors stop) or the floor tilts level.
+pub fn face_forward(cam: &mut T31Camera) {
+    use wb_core::Ptz;
+    let Some(p) = cam.ptz() else { return };
+    match p.position() {
+        Ok(pos) if !NEAR_LEVEL.contains(&pos.tilt) => {
+            let tilt = LEVEL_TILT.min(i32::try_from(pos.tilt_max).unwrap_or(i32::MAX));
+            log::info!("setup: tilting the lens level ({} -> {tilt}) to see the code", pos.tilt);
+            if let Err(e) = p.move_to(pos.pan, tilt) {
+                log::warn!("setup: tilting the lens: {e}");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("setup: lens position: {e}"),
+    }
+}
+
 /// A Wi-Fi network is configured (thingino's wpa_supplicant.conf names one;
 /// the setup hotspot's own config lives in /run).
 pub fn has_wifi() -> bool {
@@ -186,19 +237,19 @@ pub fn has_wifi() -> bool {
 
 /// Join the Wi-Fi network a setup code names, unless already on it. Changing
 /// networks reboots the camera (thingino's own way to bring Wi-Fi up); the
-/// device registry and the pending `paired` announcement are on flash.
-pub fn apply_wifi(ssid: String, password: String) {
+/// device registry and the pending `paired` announcement are on flash. The
+/// switch is a trial ([`crate::wifi`]): if the new network doesn't connect,
+/// [`crate::onboard`] says why and goes back to the old one.
+pub fn apply_wifi(ssid: String, password: String, voice: Voice) {
     let _ = std::thread::Builder::new().name("setup-wifi".into()).spawn(move || {
-        let current = std::process::Command::new("wpa_cli")
-            .args(["-i", "wlan0", "status"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        let connected = current.lines().any(|l| l == "wpa_state=COMPLETED");
-        if connected && current.lines().any(|l| l.strip_prefix("ssid=") == Some(ssid.as_str())) {
+        let now = crate::wifi::status();
+        if now.connected && now.ssid.as_deref() == Some(ssid.as_str()) {
             log::info!("setup: already on Wi-Fi '{ssid}'");
+            crate::wifi::commit();
             return;
+        }
+        if let Err(e) = crate::wifi::begin_trial(&ssid) {
+            log::error!("setup: saving the current Wi-Fi to go back to: {e}");
         }
         log::info!("setup: joining Wi-Fi '{ssid}' (the camera will restart)");
         let ok = std::process::Command::new("/sbin/wlan")
@@ -207,10 +258,14 @@ pub fn apply_wifi(ssid: String, password: String) {
             .is_ok_and(|s| s.success());
         if !ok {
             log::error!("setup: `wlan configure` failed; staying on the current network");
+            crate::wifi::restore();
+            voice.play(&[Sound::Tone(Tone::Error), Sound::Say(Phrase::CodeBadWifi)]);
             return;
         }
-        // Let the tones finish and the registry reach flash.
-        std::thread::sleep(Duration::from_secs(3));
+        voice.say(Phrase::JoiningWifi);
+        // Let "got the code" and this finish, and the registry reach flash.
+        std::thread::sleep(voice.duration(Phrase::CodeRead) + voice.duration(Phrase::JoiningWifi) + Duration::from_secs(2));
+        let _ = std::process::Command::new("sync").status();
         let _ = std::process::Command::new("reboot").status();
     });
 }
@@ -222,7 +277,7 @@ pub struct Tones {
     next: Option<Instant>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     /// Setup mode is on: show the code.
     Ready,
@@ -232,29 +287,58 @@ pub enum Tone {
     Success,
     /// Read a code that can't be used.
     Error,
+    /// The button went down.
+    ButtonPressed,
+    /// The button has been held 5 s: let go for setup mode.
+    SetupArmed,
+    /// The button has been held 20 s: let go to factory-reset.
+    ResetArmed,
+    /// Factory-resetting.
+    Resetting,
 }
 
 const RATE: usize = 16_000;
+
+/// The samples (16 kHz mono) of a tone.
+pub fn tone_pcm(t: Tone) -> Vec<i16> {
+    let notes: &[(f32, u32)] = match t {
+        Tone::Ready => &[(660.0, 120), (0.0, 60), (880.0, 160)],
+        Tone::Tick => &[(1320.0, 40)],
+        Tone::Success => &[(660.0, 110), (0.0, 40), (880.0, 110), (0.0, 40), (1175.0, 220)],
+        Tone::Error => &[(330.0, 180), (0.0, 80), (262.0, 320)],
+        Tone::ButtonPressed => &[(990.0, 50)],
+        Tone::SetupArmed => &[(880.0, 90), (0.0, 50), (880.0, 90)],
+        Tone::ResetArmed => &[(392.0, 220), (0.0, 90), (392.0, 220), (0.0, 90), (392.0, 220)],
+        Tone::Resetting => &[(523.0, 160), (392.0, 160), (262.0, 480)],
+    };
+    let mut out = Vec::new();
+    for &(hz, ms) in notes {
+        let n = RATE * ms as usize / 1000;
+        let fade = (RATE / 100).min(n / 2); // 10 ms
+        for i in 0..n {
+            let env = (i.min(n - 1 - i) as f32 / fade.max(1) as f32).min(1.0);
+            let v = if hz == 0.0 { 0.0 } else { (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() };
+            out.push((v * env * 12000.0) as i16);
+        }
+    }
+    out
+}
 /// 20 ms of samples.
 const CHUNK: usize = RATE / 50;
 
 impl Tones {
     pub fn play(&mut self, t: Tone) {
-        let notes: &[(f32, u32)] = match t {
-            Tone::Ready => &[(660.0, 120), (0.0, 60), (880.0, 160)],
-            Tone::Tick => &[(1320.0, 40)],
-            Tone::Success => &[(660.0, 110), (0.0, 40), (880.0, 110), (0.0, 40), (1175.0, 220)],
-            Tone::Error => &[(330.0, 180), (0.0, 80), (262.0, 320)],
-        };
-        for &(hz, ms) in notes {
-            let n = RATE * ms as usize / 1000;
-            let fade = (RATE / 100).min(n / 2); // 10 ms
-            for i in 0..n {
-                let env = (i.min(n - 1 - i) as f32 / fade.max(1) as f32).min(1.0);
-                let v = if hz == 0.0 { 0.0 } else { (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() };
-                self.queue.push_back((v * env * 12000.0) as i16);
-            }
-        }
+        self.queue.extend(tone_pcm(t));
+    }
+
+    /// Queue ready-made audio (16 kHz mono), e.g. speech from [`crate::voice`].
+    pub fn push(&mut self, pcm: &[i16]) {
+        self.queue.extend(pcm.iter().copied());
+    }
+
+    /// Drop what hasn't played yet (a button sound goes out at once).
+    pub fn clear(&mut self) {
+        self.queue.clear();
     }
 
     pub fn pending(&self) -> bool {

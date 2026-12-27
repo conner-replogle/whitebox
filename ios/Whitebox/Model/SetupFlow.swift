@@ -23,10 +23,14 @@ final class SetupFlow {
     let server: URL
     let code: SetupCode
     private(set) var phase: Phase = .showing
+    /// Extra guidance while still showing the code after a while (nil: none yet).
+    private(set) var hint: String?
     private let keys: any DeviceKeys
     private let device: DeviceInfo
     private var hub: HubClient?
     private var task: Task<Void, Never>?
+    /// Hints, then the give-up, on a clock: the hub may send nothing at all.
+    private var timer: Task<Void, Never>?
     private var replay = ReplayCache()
 
     init(keys: any DeviceKeys, device: DeviceInfo, wifi: SetupCode.Wifi?, server: URL) {
@@ -40,16 +44,31 @@ final class SetupFlow {
         guard task == nil else { return }
         let hub = HubClient(server: server, camera: "", credentials: .setupGuest(rendezvous: code.rendezvous))
         self.hub = hub
-        let deadline = Date().addingTimeInterval(20 * 60)
+        timer = Task { [weak self] in
+            // (seconds since start, hint while still showing the code; nil: give up)
+            let steps: [(Double, String?)] = [
+                (45, "Listen to the camera: it says what it's doing. If it said the code was read, keep this screen open."),
+                (3 * 60, "Still waiting. If the camera said it can't join the Wi-Fi, tap Cancel and check the Wi-Fi name and password."),
+                (20 * 60, nil),
+            ]
+            var elapsed = 0.0
+            for (at, hint) in steps {
+                try? await Task.sleep(for: .seconds(at - elapsed))
+                elapsed = at
+                guard !Task.isCancelled, let self else { return }
+                if case .paired = self.phase { return }
+                guard let hint else {
+                    self.fail("The camera didn't finish setting up. It says what went wrong out loud; fix that and try again.")
+                    return
+                }
+                if case .showing = self.phase { self.hint = hint }
+            }
+        }
         task = Task { [weak self] in
             await hub.start()
             var channel: CameraChannel?
             for await e in hub.events {
                 guard let self else { return }
-                if Date() > deadline {
-                    self.fail("The camera didn't answer. Check it chimed, then try again.")
-                    return
-                }
                 guard case .frame(let f) = e else { continue }
                 switch f.msg {
                 case .setupHello(let hello):
@@ -89,6 +108,8 @@ final class SetupFlow {
     func stop() {
         task?.cancel()
         task = nil
+        timer?.cancel()
+        timer = nil
         if let hub { Task { await hub.stop() } }
         hub = nil
     }

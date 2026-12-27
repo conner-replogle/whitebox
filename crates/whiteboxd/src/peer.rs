@@ -108,10 +108,10 @@ impl Peer {
     }
 
     /// Maximum UDP datagrams transmitted per viewer per loop pass.
-    /// Keeps each pass under ~15 ms on the single MIPS32 core (well below one
-    /// 33 ms video frame) and paces keyframe bursts over the 2.4 GHz Wi-Fi
-    /// SDIO queue so RTCP NACKs/PLIs, talkback, and control stay responsive.
-    const MAX_TX_PER_PASS: usize = 16;
+    /// 24 packets (~6.5 ms SRTP on MIPS32) lets panning P-frames flush in a
+    /// single pass while still pacing 100+ packet keyframes across chunks so
+    /// RTCP NACKs/PLIs, talkback, and control stay responsive over 2.4 GHz Wi-Fi.
+    const MAX_TX_PER_PASS: usize = 24;
 
     /// Drain str0m: send up to `MAX_TX_PER_PASS` UDP transmits directly (zero
     /// intermediate copies) and collect non-transmit events. Returns

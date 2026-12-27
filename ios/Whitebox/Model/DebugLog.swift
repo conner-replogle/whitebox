@@ -76,6 +76,9 @@ struct FeedbackCameraSnapshot: Codable, Sendable {
     var bitrateKbps: Double?
     var fps: Double?
     var resolution: String?
+    var latencyMs: Double?
+    var rttMs: Double?
+    var jitterBufferMs: Double?
     var localUsedBytes: UInt64?
     var localCapBytes: UInt64?
     var localFreeBytes: UInt64?
@@ -177,6 +180,9 @@ enum FeedbackClient {
                 bitrateKbps: st?.kbps,
                 fps: st?.fps,
                 resolution: st.flatMap { s in s.width.flatMap { w in s.height.map { "\(w)x\($0)" } } },
+                latencyMs: st?.latencyMs,
+                rttMs: st?.rttMs,
+                jitterBufferMs: st?.jitterBufferMs,
                 localUsedBytes: stor?.localUsedBytes,
                 localCapBytes: stor?.localBudgetBytes,
                 localFreeBytes: stor?.localFreeBytes,

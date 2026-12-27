@@ -41,7 +41,7 @@ pub use bind::{BindPoint, Binding};
 pub use encoder::{Codec, Encoder, EncoderGroup, Pack, Profile, RateControl, Stream, VideoConfig};
 pub use error::{Error, Result};
 pub use framesource::{FrameSource, FrameSourceConfig};
-pub use isp::{AntiFlicker, Exposure, Flip, Isp, RunningMode};
+pub use isp::{AntiFlicker, Exposure, Flip, Isp, RunningMode, WbStatis};
 pub use ivs::{BlockMap, BlockMotionConfig, BlockMotionDetector, IvsGroup, MotionConfig, MotionDetector, MotionResult, BLOCK, MAX_ZONES};
 pub use sensor::Sensor;
 pub use system::{timestamp_us, version, System, SystemConfig};

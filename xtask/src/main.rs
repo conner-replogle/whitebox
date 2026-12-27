@@ -9,6 +9,8 @@
 //!   daemon [host]         build + deploy whiteboxd, stop the running one (SIGTERM, wait for exit),
 //!                         start it with /etc/whitebox/env, show the first log lines
 //!   proto                 regenerate TypeScript protocol types (proto/ts) from crates/wb-proto
+//!   voice [id,...]        regenerate the camera's spoken prompts (crates/whiteboxd/voice/*.wbv)
+//!                         from phrases.txt: Kokoro-82M via uv, then ffmpeg/libopus
 //!   harden [host]         LAN hardening (install runs it too): ONVIF off, thingino web UI on
 //!                         localhost only, root password only in developer mode, thingino account locked,
 //!                         anti-spoofing sysctls
@@ -97,6 +99,7 @@ fn main() {
                 .expect("write index.ts");
             println!("[xtask] wrote {} protocol types to proto/ts", names.len());
         }
+        "voice" => voice(rest.first().map(String::as_str)),
         "harden" => harden(rest.first().map_or(default_host.as_str(), String::as_str)),
         "stop-stock" => stop_stock(rest.first().map_or(default_host.as_str(), String::as_str)),
         "bench" => bench(
@@ -113,6 +116,33 @@ fn main() {
 fn usage() -> ! {
     eprintln!("usage: cargo xtask [sdk|build|deploy|run|install|bench|stop-stock|proto|firmware|ota-keygen|release] ...  (see xtask/src/main.rs)");
     exit(2)
+}
+
+/// Regenerate the spoken prompts (all, or the comma-separated ids): render
+/// phrases.txt with Kokoro-82M (generate.py, run by uv with its model cache
+/// in .sdk/voice), then pack each WAV into a .wbv clip (pack.py, ffmpeg).
+fn voice(only: Option<&str>) {
+    let root = workspace_root();
+    let dir = root.join("crates/whiteboxd/voice");
+    let cache = root.join(".sdk/voice");
+    let wavs = cache.join("wav");
+    let _ = std::fs::remove_dir_all(&wavs);
+    std::fs::create_dir_all(&wavs).expect(".sdk/voice/wav");
+    let mut gen = Command::new("uv");
+    gen.arg("run").arg(dir.join("generate.py")).arg(&wavs).env("HF_HOME", cache.join("hf")).env("UV_CACHE_DIR", cache.join("uv"));
+    if let Some(ids) = only {
+        gen.args(["--only", ids]);
+    }
+    if !gen.status().is_ok_and(|s| s.success()) {
+        eprintln!("[xtask] generate.py failed (needs uv; downloads Kokoro on first run)");
+        exit(1);
+    }
+    let packed = Command::new("python3").arg("-I").arg(dir.join("pack.py")).arg(&wavs).arg(&dir).status();
+    if !packed.is_ok_and(|s| s.success()) {
+        eprintln!("[xtask] pack.py failed (needs ffmpeg with libopus)");
+        exit(1);
+    }
+    println!("[xtask] voice clips in {} (listen: {})", dir.display(), wavs.display());
 }
 
 fn workspace_root() -> PathBuf {
@@ -545,6 +575,15 @@ fn firmware(version_override: Option<&str>) {
         eprintln!("[xtask] the kernel's MMC0 clock is not 24 MHz: the SD card will fail (firmware/thingino/*/local.mk)");
         exit(1);
     }
+    // whiteboxd reads the button through evdev (button.rs). thingino-button's
+    // package turns these on; its daemon is removed in post-build.sh, so this
+    // catches the package being dropped from the build.
+    for opt in ["CONFIG_INPUT_EVDEV=y", "CONFIG_KEYBOARD_GPIO=y"] {
+        if !kconfig.lines().any(|l| l == opt) {
+            eprintln!("[xtask] the kernel lacks {opt}: the camera's button would do nothing (keep BR2_PACKAGE_THINGINO_BUTTON)");
+            exit(1);
+        }
+    }
     // libimp must be the exact blob whiteboxd was linked against (its ABI is
     // undocumented). libalog may be thingino's newer build, as long as it
     // still defines every symbol libimp and whiteboxd take from it.
@@ -795,8 +834,34 @@ fn release(args: &[String]) {
     std::fs::write(&manifest_path, &manifest_bytes).expect("write manifest");
     std::fs::write(&sig_path, format!("{sig_b64u}\n")).expect("write sig");
 
+    let mut release_files: Vec<String> = vec![
+        full_name.clone(),
+        kernel_name.clone(),
+        rootfs_name.clone(),
+        wb_trust::ota::MANIFEST_ASSET.to_string(),
+        wb_trust::ota::SIGNATURE_ASSET.to_string(),
+    ];
+
+    // Bridge cameras still on <=v0.3.3 (which looked up whitebox-pan3-manifest.json
+    // with camera == "wyze_campan3_t31x_gc2053_atbm6031") onto the unified t31 manifest.
+    if camera == "wyze_campan3_t31x_gc2053_atbm6031" {
+        let mut legacy = manifest.clone();
+        legacy.camera = camera.clone();
+        let legacy_bytes = serde_json::to_vec_pretty(&legacy).expect("legacy manifest json");
+        let legacy_sig = key.sign_manifest(&legacy_bytes);
+        wb_trust::ota::verify_manifest(repo_pub.trim(), &legacy_bytes, &legacy_sig, &camera)
+            .unwrap_or_else(|e| {
+                eprintln!("[xtask] legacy manifest self-verification failed: {e}");
+                exit(1);
+            });
+        std::fs::write(stage.join("whitebox-pan3-manifest.json"), &legacy_bytes).expect("write legacy manifest");
+        std::fs::write(stage.join("whitebox-pan3-manifest.sig"), format!("{legacy_sig}\n")).expect("write legacy sig");
+        release_files.push("whitebox-pan3-manifest.json".into());
+        release_files.push("whitebox-pan3-manifest.sig".into());
+    }
+
     println!("[xtask] staged signed release in {}:", stage.display());
-    for f in [&full_name, &kernel_name, &rootfs_name, wb_trust::ota::MANIFEST_ASSET, wb_trust::ota::SIGNATURE_ASSET] {
+    for f in &release_files {
         let len = std::fs::metadata(stage.join(f)).map(|m| m.len()).unwrap_or(0);
         println!("  {f} ({len} bytes)");
     }
@@ -817,7 +882,7 @@ fn release(args: &[String]) {
     } else {
         gh.arg("--generate-notes");
     }
-    for f in [&full_name, &kernel_name, &rootfs_name, wb_trust::ota::MANIFEST_ASSET, wb_trust::ota::SIGNATURE_ASSET] {
+    for f in &release_files {
         gh.arg(stage.join(f));
     }
     if !gh.status().is_ok_and(|s| s.success()) {
@@ -827,12 +892,10 @@ fn release(args: &[String]) {
     println!("[xtask] published GitHub Release {tag} on {repo}");
 }
 
-/// Install whiteboxd as the boot service. Also points the button's 5-second
-/// hold (thingino: "reset Wi-Fi and reboot") at whitebox setup mode; the
-/// 20-second hold still factory-resets the camera. thingino's init script
-/// records the wrong pid (the pre-fork one), so `restart` would leave the old
-/// daemon running with the old action: kill it by name and check exactly one
-/// copy runs with the new action.
+/// Install whiteboxd as the boot service. whiteboxd handles the camera's
+/// button itself (button.rs), so thingino-button is stopped and removed from
+/// the overlay (the firmware image no longer has it). Its init script records
+/// the pre-fork pid, so it is killed by name and checked gone.
 fn install(host: &str) {
     build(&["whiteboxd".to_string()]);
     let root = workspace_root();
@@ -855,19 +918,32 @@ fn install(host: &str) {
     } else {
         eprintln!("[xtask] warning: .sdk/models/yolo11n_int8.{{param,bin}} missing");
     }
+    let voice_dir = root.join("crates/whiteboxd/voice");
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(&voice_dir)
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wbv")).collect())
+        .unwrap_or_default();
+    clips.sort();
+    if clips.is_empty() {
+        eprintln!("[xtask] warning: no voice clips (cargo xtask voice): setup prompts will be tones");
+    } else {
+        ssh_status(host, "mkdir -p /usr/share/whitebox/voice");
+        for c in &clips {
+            let name = c.file_name().unwrap().to_string_lossy();
+            upload_data(c.to_str().unwrap(), &format!("/usr/share/whitebox/voice/{name}"), host);
+        }
+    }
     ssh_status(
         host,
         "set -e; [ -s /etc/whitebox/env ] || { echo 'no /etc/whitebox/env: create it first (see docs/architecture.md)'; exit 1; }; \
          for s in /etc/init.d/S31raptor /etc/init.d/S32raptor-motion; do \
            [ -x \"$s\" ] && { $s stop >/dev/null 2>&1 || true; chmod -x \"$s\"; echo \"disabled $s\"; }; done; \
-         sed -i 's#^KEY_ENTER TIMED 5 .*#KEY_ENTER TIMED 5 mkdir -p /run/whitebox; touch /run/whitebox/setup#' /etc/thingino-button.conf; \
-         grep -q 'TIMED 5 .*whitebox/setup' /etc/thingino-button.conf || { echo 'thingino-button.conf: 5 s hold not changed'; exit 1; }; \
-         killall thingino-button 2>/dev/null; sleep 1; /etc/init.d/S15thingino-button start >/dev/null 2>&1; sleep 1; \
-         for i in 1 2 3 4 5 6 7 8 9 10; do n=$(ps | grep -v grep | grep -c 'thingino-button'); [ \"$n\" = 1 ] && break; sleep 0.5; done; \
-         [ \"$n\" = 1 ] || { echo \"thingino-button: $n copies running\"; exit 1; }; \
-         logread | grep 'thingino-button' | grep 'TIMED, time=5' | tail -1 | grep -q 'whitebox/setup' || { echo 'thingino-button did not load the setup action'; exit 1; }; \
+         killall thingino-button 2>/dev/null || true; \
+         rm -f /etc/init.d/S15thingino-button /etc/thingino-button.conf /usr/bin/thingino-button; \
+         n=1; for i in 1 2 3 4 5 6 7 8 9 10; do n=$(ps | grep -v grep | grep -c thingino-button || true); [ \"$n\" = 0 ] && break; sleep 0.5; done; \
+         [ \"$n\" = 0 ] || { echo \"thingino-button: $n copies still running\"; exit 1; }; \
          /etc/init.d/S95whitebox restart; rm -f /tmp/whiteboxd /tmp/whiteboxd.log; \
          for i in $(seq 1 40); do logread | grep -q 'whiteboxd.*welcome from' && break; sleep 0.5; done; \
+         logread | grep 'whiteboxd' | grep -q 'button: hold 5 s' || { echo 'whiteboxd is not watching the button'; exit 1; }; \
          /etc/init.d/S95whitebox status; logread | grep whitebox | grep -v 'FPGA\\|Board\\|-----' | tail -12",
     );
 }

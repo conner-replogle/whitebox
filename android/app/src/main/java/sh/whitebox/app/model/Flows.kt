@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import sh.whitebox.app.store.PairedCamera
@@ -58,14 +59,14 @@ class PairingFlow(val link: WhiteboxLink, private val keys: DeviceKeys, private 
         val h = HubClient(link.server, link.hubId, HubClient.Credentials.Guest)
         hub = h
         val msg = SealedMsg.Join(link.secret, device)
-        val deadline = System.currentTimeMillis() + 11 * 60_000
+        // The give-up, on a clock: the hub may send nothing at all.
+        scope.launch {
+            delay(11 * 60_000L)
+            if (phase !is Phase.Paired) fail("Timed out. Ask for a new code.")
+        }
         job = scope.launch {
             h.start()
             h.events.collect { e ->
-                if (System.currentTimeMillis() > deadline) {
-                    fail("Timed out. Ask for a new code.")
-                    return@collect
-                }
                 when (e) {
                     is HubClient.Event.Connected -> {
                         // Every (re)connect: send again. Guest sockets last 3 minutes, and
@@ -144,6 +145,10 @@ class SetupFlow(private val keys: DeviceKeys, private val device: DeviceInfo, wi
     val text: String get() = code.text
     var phase by mutableStateOf<Phase>(Phase.Showing)
         private set
+
+    /** Extra guidance while still showing the code after a while (null: none yet). */
+    var hint by mutableStateOf<String?>(null)
+        private set
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var hub: HubClient? = null
     private var job: Job? = null
@@ -153,15 +158,29 @@ class SetupFlow(private val keys: DeviceKeys, private val device: DeviceInfo, wi
         if (job != null) return
         val h = HubClient(server, "", HubClient.Credentials.SetupGuest(code.rendezvous))
         hub = h
-        val deadline = System.currentTimeMillis() + 20 * 60_000
+        // Hints, then the give-up, on a clock: the hub may send nothing at all.
+        scope.launch {
+            val steps = listOf(
+                45_000L to "Listen to the camera: it says what it's doing. If it said the code was read, keep this screen open.",
+                3 * 60_000L to "Still waiting. If the camera said it can't join the Wi-Fi, tap Cancel and check the Wi-Fi name and password.",
+                20 * 60_000L to null,
+            )
+            var elapsed = 0L
+            for ((at, text) in steps) {
+                delay(at - elapsed)
+                elapsed = at
+                if (phase is Phase.Paired) return@launch
+                if (text == null) {
+                    fail("The camera didn't finish setting up. It says what went wrong out loud; fix that and try again.")
+                    return@launch
+                }
+                if (phase == Phase.Showing) hint = text
+            }
+        }
         var channel: CameraChannel? = null
         job = scope.launch {
             h.start()
             h.events.collect { e ->
-                if (System.currentTimeMillis() > deadline) {
-                    fail("The camera didn't answer. Check it chimed, then try again.")
-                    return@collect
-                }
                 val f = (e as? HubClient.Event.Frame)?.frame ?: return@collect
                 when (val m = f.msg) {
                     is HubMsg.SetupHello -> {

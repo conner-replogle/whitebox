@@ -300,6 +300,10 @@ pub struct TrackerConfig {
     /// After the motor stops, ignore block-diff motion this long (IVS compares
     /// against earlier frames).
     pub settle: Duration,
+    /// After the motor stops, ignore slow IVS zone-motion events this long
+    /// (zone detector skips frames and needs ~2-3 samples to clear pre-move
+    /// reference frames so panning never opens false 1000‰ motion events).
+    pub zone_settle: Duration,
     /// After the motor stops, hold off single-frame YOLO snaps this long
     /// (just enough for mechanical vibration and rolling-shutter blur to clear).
     pub detect_settle: Duration,
@@ -342,6 +346,7 @@ impl Default for TrackerConfig {
             min_step: 35,
             max_step_frac: 0.55,
             settle: Duration::from_millis(380),
+            zone_settle: Duration::from_millis(1200),
             detect_settle: Duration::from_millis(120),
             max_target_area: 0.45,
             min_target_area: 0.01,
@@ -499,6 +504,13 @@ impl Tracker {
             self.motion_history.clear();
         }
         motor_moving || self.last_moving.is_some_and(|t| now.saturating_sub(t) < self.cfg.settle)
+    }
+
+    /// Whether slow IVS zone-motion events should be ignored now: the motor is
+    /// moving or stopped recently enough that the zone detector's skipped-frame
+    /// buffer still compares against pre-move frames.
+    pub fn zone_suppressed(&self, now: Duration) -> bool {
+        self.motor_moving || self.last_moving.is_some_and(|t| now.saturating_sub(t) < self.cfg.zone_settle)
     }
 
     /// Whether single-frame object detection snapshots should be held off
@@ -1173,10 +1185,18 @@ mod tests {
         // At 100 + 120 = 220 ms (120 ms after last_moving=100), detect clears while block motion still settles.
         assert!(!t.detect_suppressed(ms(100 + c.detect_settle.as_millis() as u64)));
         assert!(t.suppressed(ms(100 + c.detect_settle.as_millis() as u64), false));
-        // Once settle elapses, motion resumes.
+        // Once settle elapses, fast block motion resumes while slow IVS zone events
+        // stay suppressed until `zone_settle` clears pre-move reference frames.
         let settled = ms(100 + c.settle.as_millis() as u64);
         assert!(!t.suppressed(settled, false));
+        assert!(t.zone_suppressed(settled));
         assert!(t.update_motion(settled, &pos(1800, 700), Some(&target), true).is_some());
+        // After a manual move, zone_suppressed stays true for the full zone_settle window.
+        t.manual(ms(2000));
+        assert!(t.suppressed(ms(2100), false));
+        assert!(t.zone_suppressed(ms(2500)));
+        assert!(!t.suppressed(ms(2500), false));
+        assert!(!t.zone_suppressed(ms(2000 + c.zone_settle.as_millis() as u64)));
     }
 
     #[test]

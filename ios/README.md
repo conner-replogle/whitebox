@@ -37,7 +37,7 @@ SSH fail with `errSecInternalComponent`; build those from Xcode.
 
 1. **Set Up a Camera**: enter the Wi-Fi details and the app shows a code. A new
    camera is already looking for one; an owned camera needs its button held
-   for 5 seconds (it beeps). Hold the screen 20–30 cm from the lens; the camera
+   until it double-beeps (5 seconds), then let go. Hold the screen 20–30 cm from the lens; the camera
    chimes, joins Wi-Fi and this iPhone becomes its owner.
 2. More iPhones: on an owner phone, **Devices → Add iPhone** shows an invite.
    The new phone scans it (or pastes the shared link), both phones show the

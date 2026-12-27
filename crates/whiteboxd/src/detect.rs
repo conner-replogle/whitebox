@@ -24,6 +24,14 @@ use wb_proto::{DetectClass, MotionBox};
 /// How often to snap a frame while motion is active (never overlaps in-flight work).
 /// Paced at 1 s so ~700 ms YOLO11n INT8 inference always leaves CPU headroom for live video.
 const SNAP_EVERY: Duration = Duration::from_millis(1000);
+/// Minimum idle gap after a YOLO inference completes so back-to-back runs
+/// never saturate the single MIPS core while streaming live video.
+const IDLE_COOLDOWN: Duration = Duration::from_millis(300);
+/// Longer post-inference cooldown while a live viewer is watching and tracking
+/// is off, keeping CPU headroom for smooth 30 fps WebRTC and PTZ response.
+const LIVE_VIEWER_COOLDOWN: Duration = Duration::from_millis(1500);
+/// Post-inference cooldown while both live viewing and motion tracking are active.
+const LIVE_TRACKING_COOLDOWN: Duration = Duration::from_millis(450);
 /// Keep showing the last detected boxes for this long before falling back to motion boxes.
 const BOX_TTL: Duration = Duration::from_millis(2200);
 /// Single-frame confidence high enough to confirm immediately (no 2nd frame needed).
@@ -349,6 +357,8 @@ impl DetectorCtl {
         active: bool,
         blocked: bool,
         motor_busy: bool,
+        live_viewer: bool,
+        tracking: bool,
     ) -> DetectTick {
         let mut out = DetectTick::default();
 
@@ -384,6 +394,13 @@ impl DetectorCtl {
                     }
                     if followup {
                         self.next_snap = now;
+                    } else {
+                        let cooldown = if live_viewer {
+                            if tracking { LIVE_TRACKING_COOLDOWN } else { LIVE_VIEWER_COOLDOWN }
+                        } else {
+                            IDLE_COOLDOWN
+                        };
+                        self.next_snap = self.next_snap.max(now + cooldown);
                     }
                     // Only emit spatial boxes / tracking updates when the camera
                     // is still at the same pose the NV12 frame was snapped in.

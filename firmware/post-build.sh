@@ -31,6 +31,20 @@ rm -f "$TARGET/usr/share/whitebox/fastestdet.param" "$TARGET/usr/share/whitebox/
 install -D -m 0644 "$MODEL_DIR/yolo11n_int8.param" "$TARGET/usr/share/whitebox/yolo11n_int8.param"
 install -D -m 0644 "$MODEL_DIR/yolo11n_int8.bin" "$TARGET/usr/share/whitebox/yolo11n_int8.bin"
 
+# Spoken setup prompts (whiteboxd voice.rs; made by `cargo xtask voice`).
+# Without them setup still works, with tones in place of speech.
+VOICE="$ROOT/crates/whiteboxd/voice"
+rm -rf "$TARGET/usr/share/whitebox/voice"
+if ls "$VOICE"/*.wbv >/dev/null 2>&1; then
+	install -d -m 0755 "$TARGET/usr/share/whitebox/voice"
+	install -m 0644 "$VOICE"/*.wbv "$TARGET/usr/share/whitebox/voice/"
+	n=$(grep -c '^[a-z_]*|' "$VOICE/phrases.txt")
+	m=$(ls "$TARGET/usr/share/whitebox/voice/"*.wbv | wc -l)
+	[ "$n" = "$m" ] || die "voice: $m clips for $n phrases (run cargo xtask voice)"
+else
+	echo "whitebox post-build: WARNING: no voice clips (cargo xtask voice): setup prompts will be tones"
+fi
+
 # Defaults; the camera's own files (identity, devices, prefs, token) are
 # created at runtime in the overlay and survive an OTA that keeps /overlay.
 install -d -m 0700 "$TARGET/etc/whitebox"
@@ -58,13 +72,17 @@ if grep -q '"gpio_tilt":[[:space:]]*"63 62 61 59"' "$tjson"; then
 	grep -q '"gpio_tilt":[[:space:]]*"59 61 62 63"' "$tjson" || die "$tjson: failed to normalize gpio_tilt"
 fi
 
-# Button: a 5 s hold enters whitebox setup mode (thingino: forget Wi-Fi and
-# reboot); the 20 s hold still factory-resets (firstboot -f), which also
-# forgets the camera's identity and owner.
-conf="$TARGET/etc/thingino-button.conf"
-sed -i 's#^KEY_ENTER TIMED 5 .*#KEY_ENTER TIMED 5 mkdir -p /run/whitebox; touch /run/whitebox/setup#' "$conf"
-grep -q '^KEY_ENTER TIMED 5 .*whitebox/setup' "$conf" || die "$conf: 5 s hold not changed"
-grep -q '^KEY_ENTER TIMED 20 firstboot' "$conf" || die "$conf: 20 s factory reset missing"
+# Button: whiteboxd handles it (crates/whiteboxd/src/button.rs), with sounds
+# from its own speaker: 5 s hold for setup mode, 20 s to factory-reset.
+# thingino-button stays selected only for the kernel options it turns on
+# (evdev, gpio-keys); its daemon, init script and config are removed, so
+# nothing else acts on the button. (Its chimes called `play`, which this
+# image doesn't have: a hold was silent.)
+rm -f "$TARGET/usr/bin/thingino-button" "$TARGET/etc/init.d/S15thingino-button" "$TARGET/etc/thingino-button.conf"
+for f in usr/bin/thingino-button etc/init.d/S15thingino-button etc/thingino-button.conf; do
+	[ ! -e "$TARGET/$f" ] || die "$f: still in the image"
+done
+[ -x "$TARGET/usr/sbin/firstboot" ] || die "no /usr/sbin/firstboot (the button's factory reset runs it)"
 
 # No Wi-Fi configured: thingino opens its setup hotspot (THINGINO-xxxx, open,
 # 10 minutes after each boot) beside whitebox's setup code. Either brings the

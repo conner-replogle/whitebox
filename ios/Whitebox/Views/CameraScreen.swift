@@ -283,6 +283,13 @@ struct ModeBadge: View {
                     HStack(spacing: 5) {
                         Circle().fill(.red).frame(width: 7, height: 7)
                         Text("LIVE")
+                        if let ms = session.stats?.latencyMs {
+                            Text("·")
+                                .foregroundStyle(.white.opacity(0.5))
+                            Text(Fmt.latency(ms))
+                                .monospacedDigit()
+                                .foregroundStyle(Fmt.latencyColor(ms))
+                        }
                     }
                 } else {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -641,8 +648,23 @@ enum Fmt {
         return s < 60 ? "\(max(1, s))s" : "\(s / 60)m \(s % 60)s"
     }
 
+    static func latency(_ ms: Double) -> String {
+        ms >= 1000 ? String(format: "%.1fs", ms / 1000) : "\(Int(ms.rounded())) ms"
+    }
+
+    static func latencyColor(_ ms: Double) -> Color {
+        if ms >= 350 { return .orange }
+        if ms >= 150 { return .yellow }
+        return .white.opacity(0.85)
+    }
+
     static func stats(_ s: StreamStats) -> String {
-        let res = s.height.map { "\($0)p" } ?? ""
-        return "\(res) · \(Int(s.fps.rounded())) fps · \(s.kbps >= 1000 ? String(format: "%.1f Mbps", s.kbps / 1000) : "\(Int(s.kbps)) kbps") · end-to-end encrypted"
+        var parts: [String] = []
+        if let h = s.height { parts.append("\(h)p") }
+        parts.append("\(Int(s.fps.rounded())) fps")
+        parts.append(s.kbps >= 1000 ? String(format: "%.1f Mbps", s.kbps / 1000) : "\(Int(s.kbps)) kbps")
+        if let ms = s.latencyMs { parts.append(latency(ms)) }
+        parts.append("end-to-end encrypted")
+        return parts.joined(separator: " · ")
     }
 }

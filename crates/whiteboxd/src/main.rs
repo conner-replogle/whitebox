@@ -15,12 +15,14 @@
 #[global_allocator]
 static ALLOC: wb_os::ProbeAlloc = wb_os::ProbeAlloc;
 
+mod button;
 mod cloud;
 mod detect;
 mod devmode;
 mod media;
 mod motion;
 mod notify;
+mod onboard;
 mod ota;
 mod peer;
 mod playback;
@@ -30,6 +32,8 @@ mod setup;
 mod signaling;
 mod stun;
 mod thumbs;
+mod voice;
+mod wifi;
 
 use std::path::PathBuf;
 use std::time::Duration;
