@@ -33,6 +33,9 @@ install -D -m 0644 "$MODEL_DIR/yolo11n_int8.bin" "$TARGET/usr/share/whitebox/yol
 
 # Spoken setup prompts (whiteboxd voice.rs; made by `cargo xtask voice`).
 # Without them setup still works, with tones in place of speech.
+# Drop thingino's own .opus prompts (/usr/share/sounds): this image has no
+# `play` binary to play them, and they are ~150 KiB of incompressible audio.
+rm -rf "$TARGET/usr/share/sounds"
 VOICE="$ROOT/crates/whiteboxd/voice"
 rm -rf "$TARGET/usr/share/whitebox/voice"
 if ls "$VOICE"/*.wbv >/dev/null 2>&1; then
